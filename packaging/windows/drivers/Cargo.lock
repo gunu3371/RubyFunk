@@ -840,6 +840,7 @@ dependencies = [
  "nvidia-video-codec-sdk",
  "pf-driver-proto",
  "pf-frame",
+ "pf-packed444",
  "pyrowave-sys",
  "tracing",
 ]
@@ -853,6 +854,7 @@ dependencies = [
  "pf-driver-proto",
  "pf-encode-win",
  "pf-frame",
+ "pf-packed444",
  "tracing",
  "windows 0.62.2",
 ]
@@ -866,6 +868,7 @@ dependencies = [
  "nvidia-video-codec-sdk",
  "pf-encode-core",
  "pf-frame",
+ "pf-packed444",
  "pyrowave-sys",
  "tracing",
  "windows 0.62.2",
@@ -906,6 +909,10 @@ dependencies = [
  "wdk-build",
  "wdk-sys",
 ]
+
+[[package]]
+name = "pf-packed444"
+version = "0.48.0"
 
 [[package]]
 name = "pf-touchpad"

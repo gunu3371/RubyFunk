@@ -6,6 +6,8 @@
 //! through [`compile_shader`]. [`hdr_p010_selftest_at`] and [`reframe_selftest_at`]
 //! check the P010 converter and the scale pass on a real GPU.
 
+mod packed444;
+pub use packed444::Packed444Converter;
 mod cursor_blend;
 pub use cursor_blend::CursorBlendPass;
 mod reframe;

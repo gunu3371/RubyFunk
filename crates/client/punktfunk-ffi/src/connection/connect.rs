@@ -847,6 +847,10 @@ pub struct PunktfunkConnectOpts {
     pub display_width_mm: u16,
     /// See `display_width_mm`.
     pub display_height_mm: u16,
+    /// Packed-video decoder limits, as the 18-byte RubyFunk capability value; zeros disable.
+    /// Advertise only when the renderer restores v1 and the decoder accepts the coded size.
+    pub packed444: [u8; 18],
+    pub reserved8: [u8; 6],
 }
 
 /// [`PunktfunkProfileUnlock::kind`]: the account password as typed.
@@ -1034,7 +1038,7 @@ const _: () = {
     use core::mem::{offset_of, size_of};
     #[cfg(target_pointer_width = "64")]
     assert!(
-        size_of::<PunktfunkConnectOpts>() == 224
+        size_of::<PunktfunkConnectOpts>() == 248
             && offset_of!(PunktfunkConnectOpts, video_fit) == 100
             && offset_of!(PunktfunkConnectOpts, delivery_flags) == 121
             && offset_of!(PunktfunkConnectOpts, profile_id) == 128
@@ -1050,11 +1054,12 @@ const _: () = {
             && offset_of!(PunktfunkConnectOpts, host_screen) == 208
             && offset_of!(PunktfunkConnectOpts, refresh_mhz) == 216
             && offset_of!(PunktfunkConnectOpts, display_width_mm) == 220
+            && offset_of!(PunktfunkConnectOpts, packed444) == 224
             && size_of::<PunktfunkProfileUnlock>() == 40
     );
     #[cfg(target_pointer_width = "32")]
     assert!(
-        size_of::<PunktfunkConnectOpts>() == 160
+        size_of::<PunktfunkConnectOpts>() == 184
             && offset_of!(PunktfunkConnectOpts, video_fit) == 72
             && offset_of!(PunktfunkConnectOpts, delivery_flags) == 85
             && offset_of!(PunktfunkConnectOpts, profile_id) == 92
@@ -1070,6 +1075,7 @@ const _: () = {
             && offset_of!(PunktfunkConnectOpts, host_screen) == 148
             && offset_of!(PunktfunkConnectOpts, refresh_mhz) == 152
             && offset_of!(PunktfunkConnectOpts, display_width_mm) == 156
+            && offset_of!(PunktfunkConnectOpts, packed444) == 160
             && size_of::<PunktfunkProfileUnlock>() == 24
     );
 };
@@ -1129,6 +1135,8 @@ impl Default for PunktfunkConnectOpts {
             refresh_mhz: 0,
             display_width_mm: 0,
             display_height_mm: 0,
+            packed444: [0; 18],
+            reserved8: [0; 6],
         }
     }
 }
@@ -1259,7 +1267,7 @@ pub unsafe extern "C" fn punktfunk_connect_opts(
 }
 
 /// `opts` as this build lays it out: the caller's `struct_size` bytes over zeros, so a field past
-/// them reads as zero. Null is `NullPointer`, a size under the frozen minimum `InvalidArg`.
+/// them reads as zero. The packed offer is read only when its whole value fits.
 ///
 /// # Safety
 /// `opts` is null or readable for its own `struct_size` bytes, as [`punktfunk_connect_opts`].
@@ -1286,6 +1294,9 @@ unsafe fn opts_prefix(
             std::ptr::addr_of_mut!(o).cast::<u8>(),
             take,
         );
+    }
+    if take < std::mem::offset_of!(PunktfunkConnectOpts, packed444) + o.packed444.len() {
+        o.packed444.fill(0);
     }
     Ok(o)
 }
@@ -1440,6 +1451,8 @@ unsafe fn connect_params(
         view: (o.view_width > 0 && o.view_height > 0).then_some((o.view_width, o.view_height)),
         display_mm: (o.display_width_mm > 0 && o.display_height_mm > 0)
             .then_some((o.display_width_mm, o.display_height_mm)),
+        packed444: punktfunk_core::packed444::Capabilities::decode(&o.packed444)
+            .filter(|c| c.versions != 0 && c.modes != 0),
         prompts_unlock: o.prompts_unlock != 0,
         unlock,
         compositor,
@@ -1855,6 +1868,40 @@ mod tests {
         o.display_height_mm = 0;
         // SAFETY: as above.
         assert_eq!(unsafe { connect_params(&o) }.unwrap().display_mm, None);
+    }
+
+    #[test]
+    fn connect_opts_accept_only_a_complete_packed_offer() {
+        use punktfunk_core::packed444::{Capabilities, Limits, AV1_8};
+
+        let caps = Capabilities {
+            versions: 1,
+            modes: AV1_8,
+            limits: Limits {
+                max_width: 3840,
+                max_height: 4320,
+                max_pixels_per_second: 995_328_000,
+            },
+        };
+        let mut o = PunktfunkConnectOpts {
+            host: c"127.0.0.1".as_ptr(),
+            display_width_mm: 600,
+            display_height_mm: 340,
+            packed444: caps.encode(),
+            ..Default::default()
+        };
+        let prefix = std::mem::offset_of!(PunktfunkConnectOpts, packed444);
+        for (size, expected) in [
+            (prefix, None),
+            (prefix + 17, None),
+            (prefix + 18, Some(caps)),
+        ] {
+            o.struct_size = size as u32;
+            // SAFETY: the prefix fits in `o` and its only pointer is a static C string.
+            let params = unsafe { connect_params(&opts_prefix(&o).unwrap()) }.unwrap();
+            assert_eq!(params.display_mm, Some((600, 340)));
+            assert_eq!(params.packed444, expected);
+        }
     }
 
     /// `host_screen` reaches the dial as a wish; null, empty or another spelling is none, and

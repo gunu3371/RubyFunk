@@ -1573,14 +1573,15 @@ async fn negotiate_session(
         let per_client_mode_identity = crate::vdisplay::policy::prefs()
             .configured_effective()
             .is_some_and(|e| e.identity == crate::vdisplay::policy::Identity::PerClientMode);
-        reconfig_allowed(
-            n.terms.compositor,
-            per_client_mode_identity,
-            tenure.mirrors(),
-        )
+        n.terms.verdict.chroma.packing().is_none()
+            && reconfig_allowed(
+                n.terms.compositor,
+                per_client_mode_identity,
+                tenure.mirrors(),
+            )
     };
     let exact_rate_ok = handshake::runs_exact_rate(n.terms.compositor, tenure.mirrors());
-    let format_change_ok = tenure.may_change_format();
+    let format_change_ok = tenure.may_change_format() && n.terms.verdict.chroma.packing().is_none();
     let codec = crate::encode::codec_from_wire(n.welcome.codec);
     tracing::info!(
         peer = %scope.conn().remote_address(),
@@ -1903,6 +1904,7 @@ fn spawn_control(
         clock: conn.v2_session().clock.clone(),
         input_tx,
         stream_config: v2msg::StreamConfig {
+            packing: n.terms.verdict.chroma.packing(),
             stream: 0,
             epoch: 0,
             mode: welcome.mode,
@@ -2066,12 +2068,7 @@ async fn stream_session(
         hdr: welcome.color.is_hdr(),
         bit_depth: welcome.bit_depth,
         color: welcome.color,
-        // `Yuv444` only when the handshake gate passed.
-        chroma: if welcome.chroma_format == punktfunk_core::quic::CHROMA_IDC_444 {
-            crate::encode::ChromaFormat::Yuv444
-        } else {
-            crate::encode::ChromaFormat::Yuv420
-        },
+        chroma: n.terms.verdict.chroma,
     };
     // Explicit-rate PyroWave: the client's ramp closes with one lower pin.
     let fit_pin = hello.bitrate_kbps != 0 && codec == crate::encode::Codec::PyroWave;

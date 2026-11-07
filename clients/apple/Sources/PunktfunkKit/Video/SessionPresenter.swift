@@ -322,12 +322,10 @@ final class SessionPresenter {
                 onFrameHDR: onFrameHDR, adaptiveSync: adaptiveSync, screen: screen)
         }
 
-        // Explicit decode stays default so loss recovery and decode metering survive. The pacing
-        // comes from `PresenterChoice.platformDefault`; PUNKTFUNK_PRESENTER overrides it for A/B.
-        // The latency/smoothness intent selects zero buffering or an explicit FIFO. Stage-1 is
-        // the Metal-missing fallback.
-        let choice = PresenterChoice.resolve(
-            env: ProcessInfo.processInfo.environment["PUNKTFUNK_PRESENTER"])
+        // Packed video needs the Metal restoration pass.
+        let choice = connection.streamFormat.packing != nil
+            ? PresenterChoice.platformDefault
+            : PresenterChoice.resolve(env: ProcessInfo.processInfo.environment["PUNKTFUNK_PRESENTER"])
         let selectedPacing = Self.pacing(for: choice, codec: connection.videoCodec)
         let priority = PresentPriority.resolve(
             setting: connection.settings.presentPriority,
@@ -335,7 +333,7 @@ final class SessionPresenter {
         // Direct video presentation is the zero-buffer latency path. A user who asks for a
         // smoothness buffer keeps the existing deadline engine, where FrameStore owns that buffer.
         let effective = Self.effectivePacing(
-            selectedPacing, priority: priority, videoLayerCompatible: !connection.isChroma444)
+            selectedPacing, priority: priority, videoLayerCompatible: !connection.isChroma444 && connection.streamFormat.packing == nil)
         #if os(visionOS)
         // The curve's queue vends its own drawables: frames draw on arrival.
         let pacing = curve != nil ? PresentPacing.arrival : effective
@@ -407,6 +405,8 @@ final class SessionPresenter {
             pipeline.start(
                 connection: connection, onFrame: onFrame, onSessionEnd: onSessionEnd,
                 onDecodedSize: onDecodedSize, onFrameHDR: onFrameHDR, screen: screen)
+        } else if connection.streamFormat.packing != nil {
+            onSessionEnd?()
         } else if screen == 0 {
             let pump = StreamPump()
             pump.start(

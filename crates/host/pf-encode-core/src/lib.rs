@@ -16,6 +16,7 @@ mod au_wake;
 pub use au_wake::{AuWake, DoneWaiter};
 // Spent AU buffers, handed from the send side back to the encoders.
 pub mod au_pool;
+pub use pf_packed444 as packed444;
 
 // `NVENCSTATUS` → cause for both direct-NVENC backends. Splits the two
 // opposite failures the driver reports as the same `INVALID_VERSION`.

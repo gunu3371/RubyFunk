@@ -417,7 +417,7 @@ mod tests {
         assert_eq!(bytes[8..12], 2560u32.to_le_bytes());
         // v10's framing and v11's exact rate are additive, so a v9 driver still opens; v9's
         // slot layout is the floor.
-        assert_eq!(PROTOCOL_VERSION, 11);
+        assert_eq!(PROTOCOL_VERSION, 12);
         assert_eq!(MIN_DRIVER_PROTOCOL_VERSION, 9);
     }
 

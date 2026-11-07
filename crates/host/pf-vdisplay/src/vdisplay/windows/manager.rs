@@ -1058,6 +1058,13 @@ pub fn runs_exact_rates() -> bool {
     driver_protocol().is_none_or(|v| v >= pf_driver_proto::EXACT_RATE_SINCE)
 }
 
+/// Whether the live display driver accepts packed 4:4:4 before the host advertises it.
+pub fn packed444_capable() -> bool {
+    let m = init(Box::new(crate::driver::PfVdisplayDriver));
+    m.ensure_device().is_ok()
+        && m.driver_proto.load(Ordering::Relaxed) >= pf_driver_proto::PACKED444_SINCE
+}
+
 /// Whether this host has a pf-vdisplay driver that can run the hardware-cursor channel. Every
 /// driver this host accepts ([`pf_driver_proto::MIN_DRIVER_PROTOCOL_VERSION`] and up) can, so
 /// this is the handshake itself: it opens the control device once if nothing else has, so

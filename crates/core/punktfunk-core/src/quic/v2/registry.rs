@@ -286,6 +286,8 @@ pub const FEATURE_TOUCHPAD: u32 = 45;
 /// Without it a source with no button of its own makes its own clicks and retracts its taps.
 /// The client offers it to read it.
 pub const FEATURE_TOUCHPAD_TAPS: u32 = 46;
+/// RubyFunk packed v1; the hello also carries decoder limits.
+pub const FEATURE_PACKED444: u32 = 120;
 
 #[cfg(test)]
 mod tests {
@@ -332,6 +334,7 @@ mod tests {
         ("FEATURE_PCM_PARTS", FEATURE_PCM_PARTS),
         ("FEATURE_TOUCHPAD", FEATURE_TOUCHPAD),
         ("FEATURE_TOUCHPAD_TAPS", FEATURE_TOUCHPAD_TAPS),
+        ("FEATURE_PACKED444", FEATURE_PACKED444),
     ];
 
     /// Every close and stop code either wire uses: v1's live on, and v2 adds its own.

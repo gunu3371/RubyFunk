@@ -237,6 +237,19 @@ impl Resolved {
         imp::advertised(self)
     }
 
+    /// This backend has a packed-v1 RGB input path; open checks the coded size and rate.
+    pub fn can_pack444(&self, codec: Codec) -> bool {
+        #[cfg(target_os = "windows")]
+        {
+            self.backend() == WindowsBackend::Amf && matches!(codec, Codec::H265 | Codec::Av1)
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = (self, codec);
+            false
+        }
+    }
+
     /// Whether the backend can emit 4:4:4 for `codec`, asked before Welcome. 4:4:4 is HEVC and
     /// PyroWave only; VAAPI/AMF/QSV/VideoToolbox are probed, never assumed. A verdict whose probe
     /// could not ask is `false` for this call, and asked again once [`RETRY_AFTER`] has passed.

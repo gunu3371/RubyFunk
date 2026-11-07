@@ -347,6 +347,12 @@ pub fn send_set_encode(
     dev: &ControlDevice,
     req: &encode::SetEncodeRequest,
 ) -> Result<encode::SetEncodeReply> {
+    if req.chroma == 2 {
+        anyhow::ensure!(
+            get_info(dev)?.protocol_version >= pf_driver_proto::PACKED444_SINCE,
+            "packed video requires display driver protocol 12"
+        );
+    }
     let mut reply = encode::SetEncodeReply::zeroed();
     let res = ioctl(
         dev,

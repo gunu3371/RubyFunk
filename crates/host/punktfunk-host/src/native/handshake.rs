@@ -708,7 +708,8 @@ pub(super) async fn negotiate(
     let studio_asked = facts.studio_asked;
     // The range a joiner must stream: a shared capture's own, on a display lit either way.
     let owner_stream = joined.as_ref().map(|d| d.stream_hdr());
-    let verdict = negotiate_video_format(facts.clone(), codec, encoder.clone(), hello.mode).await?;
+    let mut verdict =
+        negotiate_video_format(facts.clone(), codec, encoder.clone(), hello.mode).await?;
     let Verdict {
         bit_depth,
         hdr: session_hdr,
@@ -737,6 +738,32 @@ pub(super) async fn negotiate(
         anyhow::bail!("join refused: this session can't take the shared capture's {gap:?}");
     }
 
+    if pf_host_config::config().four_four_four
+        && n.first
+            .features
+            .has(punktfunk_core::quic::v2::registry::FEATURE_PACKED444)
+        && n.first
+            .features
+            .has(punktfunk_core::quic::v2::registry::FEATURE_FORMAT_EPOCH)
+        && n.first
+            .features
+            .has(punktfunk_core::quic::v2::registry::FEATURE_STREAM_CONFIG)
+        && tenure.offers_screens()
+        && intent.framing().is_none()
+        && matches!(n.source, Punktfunk1Source::Virtual)
+    {
+        if let Some(packing) = packed_mode(
+            &encoder,
+            &hello,
+            codec_bit,
+            bit_depth,
+            session_hdr,
+            n.first.packed444,
+        ) {
+            verdict.chroma = crate::encode::ChromaFormat::Packed444(packing);
+        }
+    }
+
     // After depth + chroma: PyroWave Automatic is a ~bpp pin that scales with both, at the
     // client's quality when it sent one.
     let pyrowave_bpp = session_pyrowave_bpp(n.first.pyrowave_bpp_x100);
@@ -746,7 +773,7 @@ pub(super) async fn negotiate(
         codec,
         hello.bitrate_kbps,
         &intent.picture(),
-        chroma,
+        verdict.chroma,
         bit_depth,
         pyrowave_bpp,
         n.knobs.pyrowave_max_kbps,
@@ -978,6 +1005,39 @@ fn role_echo(
     Some(RoleEcho { role, reason })
 }
 
+/// A packed offer is honoured only for AMD eight-bit SDR with known decoder limits.
+fn packed_mode(
+    encoder: &crate::encode::Resolved,
+    hello: &Hello,
+    codec: u8,
+    depth: u8,
+    hdr: bool,
+    caps: Option<punktfunk_core::packed444::Capabilities>,
+) -> Option<punktfunk_core::packed444::Packing> {
+    let caps = caps?;
+    if !encoder.can_pack444(crate::encode::codec_from_wire(codec)) {
+        return None;
+    }
+    #[cfg(target_os = "windows")]
+    if !crate::vdisplay::manager::packed444_capable() {
+        return None;
+    }
+    let geometry = punktfunk_core::packed444::Geometry::new(hello.mode.width, hello.mode.height)?;
+    let mode = match codec {
+        punktfunk_core::quic::CODEC_HEVC => punktfunk_core::packed444::HEVC8,
+        punktfunk_core::quic::CODEC_AV1 => punktfunk_core::packed444::AV1_8,
+        _ => 0,
+    };
+    if !hdr && depth == 8 && caps.accepts(geometry, hello.mode.millihz().div_ceil(1000), mode) {
+        tracing::info!(source = ?geometry.source(), coded = ?geometry.coded(),
+            fps = hello.mode.refresh_hz, "packed 4:4:4 v1 selected");
+        Some(punktfunk_core::packed444::Packing(geometry))
+    } else {
+        tracing::info!("packed 4:4:4 offer declined; ordinary video selected");
+        None
+    }
+}
+
 /// The Welcome's shard payload. Before Welcome: a path a previous session proved jumbo is given
 /// a bounded moment to re-prove itself on this connection (`negotiated_shard_payload` awaits it).
 async fn shard_payload(n: &Negotiation<'_>, hello: &Hello) -> usize {
@@ -1106,6 +1166,7 @@ fn server_hello(n: &Negotiation<'_>, t: &SessionTerms, welcome: Welcome) -> Serv
     let session = n.conn.v2_session();
     session.settle(suite);
     let mut offered = punktfunk_core::quic::v2::features::FeatureSet::default()
+        .with(punktfunk_core::quic::v2::registry::FEATURE_PACKED444)
         .with(punktfunk_core::quic::v2::registry::FEATURE_STREAM_CONFIG)
         .with(punktfunk_core::quic::v2::registry::FEATURE_PAD_WRITES)
         .with(punktfunk_core::quic::v2::registry::FEATURE_PROFILES)
@@ -1123,7 +1184,8 @@ fn server_hello(n: &Negotiation<'_>, t: &SessionTerms, welcome: Welcome) -> Serv
     // Further screens only where this session builds displays of its own. gamescope has one
     // output: there the screen set holds them back until the session moves to a desktop, so a
     // session that can never leave gamescope is not offered them.
-    if matches!(n.source, Punktfunk1Source::Virtual)
+    if t.verdict.chroma.packing().is_none()
+        && matches!(n.source, Punktfunk1Source::Virtual)
         && t.compositor
             .is_some_and(|c| c != crate::vdisplay::Compositor::Gamescope || can_leave_gamescope())
         && t.tenure.offers_screens()
@@ -1134,9 +1196,13 @@ fn server_hello(n: &Negotiation<'_>, t: &SessionTerms, welcome: Welcome) -> Serv
     if !n.conn.is_web() {
         offered = offered.with(punktfunk_core::quic::v2::registry::FEATURE_PCM_PARTS);
     }
+    if t.verdict.chroma.packing().is_some() {
+        offered = offered.with(punktfunk_core::quic::v2::registry::FEATURE_PACKED444);
+    }
     ServerHello {
         // The picture the Welcome's rate was priced at.
         picture: t.intent.picture().wire(welcome.mode),
+        packing: t.verdict.chroma.packing(),
         welcome,
         session_id: session.session_id,
         clock_origin_ns: session.clock.origin_ns(),

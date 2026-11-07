@@ -401,7 +401,7 @@ pub struct SessionFacts {
 pub struct DriverEncodeParams {
     /// As `pf_driver_proto::encode::codec` numbers it.
     pub codec: u32,
-    /// `0` 4:2:0, `1` 4:4:4.
+    /// `0` 4:2:0, `1` native 4:4:4, `2` packed 4:4:4.
     pub chroma: u32,
     pub bit_depth: u32,
     /// The surface size: what a far side that reads no framing opens at.
@@ -436,12 +436,9 @@ pub struct DriverEncodeParams {
 }
 
 impl DriverEncodeParams {
-    /// `SET_ENCODE` for a session: the resolved backend first, then Media Foundation, so a
-    /// missing `amfrt64.dll` or a declined native open does not end an H.26x session. MF only
-    /// inside its 8-bit 4:2:0 ceiling: the plan is negotiated, so a wider one would open and
-    /// then refuse every frame. PyroWave pairs only with itself; software is refused. The
-    /// whole surface at its own size sends no framing, so that request is a v9 host's. The
-    /// heap's rate is the peak, or the opening rate when that is higher.
+    /// Build a remote encode request. Media Foundation can fall back only for ordinary 8-bit
+    /// 4:2:0. Packed video keeps its source size and AMF backend. Unframed requests use the
+    /// v9 prefix. The heap's rate is the greater of the opening and peak rates.
     pub fn for_session(facts: SessionFacts) -> Result<Self> {
         use pf_driver_proto::encode::{backend as be, codec as cc};
         let backend = match (facts.codec, facts.backend) {
@@ -451,7 +448,25 @@ impl DriverEncodeParams {
                 "driver encode: the resolved backend is software, which the driver cannot run"
             ),
         };
-        let mf_fits = !facts.hdr && !facts.chroma.is_444() && facts.bit_depth <= 8;
+        if let Some(packing) = facts.chroma.packing() {
+            anyhow::ensure!(
+                packing.0.source() == facts.size
+                    && facts.out == facts.size
+                    && facts.crop == [0, 0, facts.size.0, facts.size.1],
+                "packed video requires the negotiated source size without framing"
+            );
+            anyhow::ensure!(
+                !facts.hdr
+                    && facts.bit_depth == 8
+                    && backend == be::AMF
+                    && matches!(facts.codec, Codec::H265 | Codec::Av1),
+                "packed video session mode"
+            );
+        }
+        let mf_fits = !facts.hdr
+            && !facts.chroma.is_444()
+            && facts.chroma.packing().is_none()
+            && facts.bit_depth <= 8;
         let fallback =
             u32::from(!matches!(backend, be::PYROWAVE | be::MEDIA_FOUNDATION) && mf_fits)
                 * be::MEDIA_FOUNDATION;
@@ -470,7 +485,11 @@ impl DriverEncodeParams {
                 Codec::Av1 => cc::AV1,
                 Codec::PyroWave => cc::PYROWAVE,
             },
-            chroma: u32::from(facts.chroma.is_444()),
+            chroma: if facts.chroma.packing().is_some() {
+                2
+            } else {
+                u32::from(facts.chroma.is_444())
+            },
             bit_depth: u32::from(facts.bit_depth),
             width: w,
             height: h,
@@ -598,6 +617,34 @@ mod tests {
         assert_eq!((p.width, p.height), (3840, 2160));
         assert_eq!((p.encode_width, p.encode_height), (1920, 1080));
         assert_eq!(p.src_rect, [0, 0, 3840, 2160]);
+    }
+
+    #[test]
+    fn packed444_requests_keep_source_geometry_and_refuse_plain_fallback() {
+        let mut f = facts(Codec::Av1, Some(be::AMF), false, 8);
+        let packing = pf_encode_core::packed444::Packing(
+            pf_encode_core::packed444::Geometry::new(f.size.0, f.size.1).unwrap(),
+        );
+        f.chroma = ChromaFormat::Packed444(packing);
+        let request = DriverEncodeParams::for_session(f).unwrap();
+        assert_eq!(request.chroma, 2);
+        assert_eq!((request.width, request.height), f.size);
+        assert_eq!(request.backends, [be::AMF, 0, 0, 0]);
+        let mut wrong = f;
+        wrong.size.1 += 1;
+        assert!(DriverEncodeParams::for_session(wrong).is_err());
+        let mut wrong = f;
+        wrong.backend = Some(be::NVENC);
+        assert!(DriverEncodeParams::for_session(wrong).is_err());
+        wrong = f;
+        wrong.bit_depth = 10;
+        assert!(DriverEncodeParams::for_session(wrong).is_err());
+        wrong = f;
+        wrong.hdr = true;
+        assert!(DriverEncodeParams::for_session(wrong).is_err());
+        wrong = f;
+        wrong.codec = Codec::PyroWave;
+        assert!(DriverEncodeParams::for_session(wrong).is_err());
     }
 
     #[test]

@@ -761,11 +761,13 @@ public final class PunktfunkConnection: @unchecked Sendable {
     /// What the stream decodes as: the CICP transfer, depth and chroma of the newest AU `nextAU`
     /// handed out. The connect-time format until an AU with `newFormat` moves it, read live from
     /// the core; the last connect-time value once the session closed. The decoders read primaries,
-    /// matrix and range off the bitstream.
+    /// matrix and range off the bitstream for ordinary video. Packed video carries its source color.
     public struct StreamFormat: Sendable, Equatable {
         public var transfer: UInt8 = 1
         public var bitDepth: UInt8 = 8
         public var chromaFormat: UInt8 = 1
+        var packedFrameInfo: Packed444FrameInfo?
+        public var packing: Packed444Layout? { packedFrameInfo?.layout }
     }
 
     /// The format the session opened with, for the getters below once the handle is gone.
@@ -778,11 +780,21 @@ public final class PunktfunkConnection: @unchecked Sendable {
     }
 
     private static func readFormat(_ h: OpaquePointer) -> StreamFormat {
-        var trc: UInt8 = 1, depth: UInt8 = 8
-        _ = punktfunk_connection_color_info(h, nil, &trc, nil, nil, &depth)
+        var prim: UInt8 = 1, trc: UInt8 = 1, matrix: UInt8 = 1, fullRange: UInt8 = 0, depth: UInt8 = 8
+        _ = punktfunk_connection_color_info(h, &prim, &trc, &matrix, &fullRange, &depth)
         var chroma: UInt8 = 1
         _ = punktfunk_connection_chroma_format(h, &chroma)
-        return StreamFormat(transfer: trc, bitDepth: depth, chromaFormat: chroma)
+        let info = withUnsafeTemporaryAllocation(of: UInt8.self, capacity: 17) { bytes in
+            guard let out = bytes.baseAddress,
+                  punktfunk_connection_packing(h, out) == PUNKTFUNK_STATUS_OK,
+                  bytes[0] != 0,
+                  let layout = Packed444Layout(bytes: Array(bytes))
+            else { return nil as Packed444FrameInfo? }
+            return Packed444FrameInfo(layout: layout, depth: depth, primaries: prim,
+                                      transfer: trc, matrix: matrix, fullRange: fullRange != 0)
+        }
+        return StreamFormat(transfer: trc, bitDepth: depth, chromaFormat: chroma,
+                            packedFrameInfo: info)
     }
 
     /// The transfer the host encodes with now (CICP: 1=BT.709, 16=PQ, 18=HLG); BT.709 for an
@@ -1318,6 +1330,13 @@ public final class PunktfunkConnection: @unchecked Sendable {
         opts.gamepad = gamepad.rawValue
         opts.bitrate_kbps = bitrateKbps
         opts.pyrowave_bpp_x100 = settings.pyrowaveBppX100
+        #if os(macOS)
+        if settings.enable444, videoCaps & Self.videoCap10Bit == 0,
+           ProcessInfo.processInfo.environment["PUNKTFUNK_PRESENTER"] != "stage1" {
+            let caps = Packed444Probe.capabilities(width: Int(width), height: Int(height), fps: Int(refreshHz))
+            withUnsafeMutableBytes(of: &opts.packed444) { $0.copyBytes(from: caps) }
+        }
+        #endif
         // The stage-2 pump rebuilds its decoder on an AU flagged `newFormat`.
         opts.reformat = UInt8(PUNKTFUNK_REFORMAT_VIDEO)
         opts.video_caps = videoCaps

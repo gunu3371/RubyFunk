@@ -854,6 +854,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "pf-packed444"
+version = "0.48.0"
+
+[[package]]
 name = "pin-project-lite"
 version = "0.2.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -919,6 +923,7 @@ dependencies = [
  "if-addrs",
  "libc",
  "opus",
+ "pf-packed444",
  "quinn",
  "quinn-udp",
  "rcgen",
