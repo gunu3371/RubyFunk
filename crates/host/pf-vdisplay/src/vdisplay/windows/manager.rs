@@ -1318,9 +1318,8 @@ impl VirtualDisplayManager {
         Some(anyhow::anyhow!("seat adapter of {key} left the session"))
     }
 
-    /// Runs one acquire transition. Reconnect policy selects reuse or recreation for a kept
-    /// monitor. A departed adapter or rebuilt seat retires the device once; a preempt that
-    /// disconnects the seat leaves the next attempt to wait for its replacement adapter.
+    /// Kept monitors follow the reconnect policy. A departed adapter or rebuilt seat retires
+    /// the device once; a disconnected seat waits for its replacement on the next attempt.
     fn climb(
         &'static self,
         dev: &ControlDevice,
@@ -3270,6 +3269,7 @@ mod tests {
 
     #[test]
     fn kept_monitors_follow_the_reconnect_policy() {
+        use super::{found, Ask, Ladder, Next, SlotChange};
         use crate::policy::WindowsReconnect;
         let _turn = GENERATIONS.lock().unwrap_or_else(|e| e.into_inner());
         let mut inner = exclusive_group(&[0]);
