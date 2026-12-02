@@ -1,6 +1,6 @@
 ---
 title: Management API
-description: Drive a Punktfunk host over its REST API — a first call, credentials, the event stream, the TypeScript SDK, and how to add a route.
+description: Drive a RubyFunk host over its REST API — a first call, credentials, the event stream, the TypeScript SDK, and how to add a route.
 ---
 
 Every host serves a REST API, and everything that manages a host goes through it. Make a first
@@ -25,20 +25,20 @@ graph LR
 On the host, as the user that runs it:
 
 ```sh
-. ~/.config/punktfunk/mgmt-endpoint   # sets PUNKTFUNK_MGMT_URL
-. ~/.config/punktfunk/mgmt-token      # sets PUNKTFUNK_MGMT_TOKEN
-curl -k -H "Authorization: Bearer $PUNKTFUNK_MGMT_TOKEN" "$PUNKTFUNK_MGMT_URL/api/v1/status"
+. ~/.config/rubyfunk/mgmt-endpoint   # sets RUBYFUNK_MGMT_URL
+. ~/.config/rubyfunk/mgmt-token      # sets RUBYFUNK_MGMT_TOKEN
+curl -k -H "Authorization: Bearer $RUBYFUNK_MGMT_TOKEN" "$RUBYFUNK_MGMT_URL/api/v1/status"
 ```
 
 On Windows, from an elevated PowerShell:
 
 ```powershell
-$t = (Get-Content "$env:ProgramData\punktfunk\mgmt-token") -replace '^PUNKTFUNK_MGMT_TOKEN=', ''
+$t = (Get-Content "$env:ProgramData\rubyfunk\mgmt-token") -replace '^RUBYFUNK_MGMT_TOKEN=', ''
 curl.exe -k -H "Authorization: Bearer $t" https://127.0.0.1:47990/api/v1/status
 ```
 
 `-k` is needed because the certificate is self-signed and names no host. The SDK pins it instead.
-For shell scripts, [`punktfunk-host ctl`](/docs/host-cli#ctl) wraps the common calls and handles
+For shell scripts, [`rubyfunk-host ctl`](/docs/host-cli#ctl) wraps the common calls and handles
 the token and certificate for you.
 
 ## Where it listens
@@ -47,13 +47,13 @@ the token and certificate for you.
 
 - The listener binds all interfaces. Admin calls are accepted from loopback only; from the LAN,
   only a paired device gets in.
-- Move it with `--mgmt-bind <IP:PORT>` or `PUNKTFUNK_MGMT_BIND` in `host.env`
+- Move it with `--mgmt-bind <IP:PORT>` or `RUBYFUNK_MGMT_BIND` in `host.env`
   ([Host CLI](/docs/host-cli)). `127.0.0.1:47990` makes it loopback-only.
 - On every start the host writes the URL it bound to `<config>/mgmt-endpoint`, as
-  `PUNKTFUNK_MGMT_URL=https://127.0.0.1:<port>`. Read that instead of assuming 47990.
+  `RUBYFUNK_MGMT_URL=https://127.0.0.1:<port>`. Read that instead of assuming 47990.
 
-`<config>` is `~/.config/punktfunk` on Linux and `%ProgramData%\punktfunk` on Windows
-(`PUNKTFUNK_CONFIG_DIR` overrides it).
+`<config>` is `~/.config/rubyfunk` on Linux and `%ProgramData%\rubyfunk` on Windows
+(`RUBYFUNK_CONFIG_DIR` overrides it).
 
 ## Credentials
 
@@ -82,17 +82,17 @@ the profile list and pictures. It may also:
 - upload logs;
 - invoke an action it holds the grant for.
 
-The exact lists are code: `paired_may_access` in `crates/core/punktfunk-core/src/mgmt_routes.rs`
-and `plugin_may_access` in `crates/host/punktfunk-host/src/mgmt/auth.rs`.
+The exact lists are code: `paired_may_access` in `crates/core/rubyfunk-core/src/mgmt_routes.rs`
+and `plugin_may_access` in `crates/host/rubyfunk-host/src/mgmt/auth.rs`.
 
 `GET /api/v1/health`, `GET /api/v1/webtransport`, the device-key exchange
 (`POST /api/v1/auth/device/challenge` and `/token`), the spec and the reference UI need no
 credential.
 
-The token files hold one `KEY=<hex>` line (`PUNKTFUNK_MGMT_TOKEN=…`, `PUNKTFUNK_TRAY_TOKEN=…`),
+The token files hold one `KEY=<hex>` line (`RUBYFUNK_MGMT_TOKEN=…`, `RUBYFUNK_TRAY_TOKEN=…`),
 so a shell or a systemd `EnvironmentFile` can source them. Send only the value after `=`. The
 admin file is owner-only: your user on Linux, Administrators on Windows. To pin a token of your
-own, see `PUNKTFUNK_MGMT_TOKEN` in [Configuration](/docs/configuration).
+own, see `RUBYFUNK_MGMT_TOKEN` in [Configuration](/docs/configuration).
 
 Errors come back as `{"error": "<message>"}` with the HTTP status. A message written for a person
 also carries `code`, naming the host message `apierr_<code>`, and the `params` it is worded with.
@@ -110,17 +110,17 @@ unpaired or its access lapses.
 
 ## TypeScript SDK
 
-`@punktfunk/host` is a typed client for every endpoint plus the event stream, with reconnect and
-resume. It lives in [`sdk/`](https://git.unom.io/unom/punktfunk/src/branch/main/sdk) and is
+`@rubyfunk/host` is a typed client for every endpoint plus the event stream, with reconnect and
+resume. It lives in [`sdk/`](https://github.com/gunu3371/RubyFunk/blob/main/sdk) and is
 published to the unom npm registry:
 
 ```sh
-echo '@punktfunk:registry=https://git.unom.io/api/packages/unom/npm/' >> .npmrc
-bun add @punktfunk/host effect     # or: npm i @punktfunk/host effect
+echo '@rubyfunk:registry=https://git.unom.io/api/packages/unom/npm/' >> .npmrc
+bun add @rubyfunk/host effect     # or: npm i @rubyfunk/host effect
 ```
 
 ```ts
-import { connect } from "@punktfunk/host";
+import { connect } from "@rubyfunk/host";
 
 const pf = await connect();
 const host = await pf.api.getHostInfo();
@@ -137,12 +137,12 @@ pf.events.on("pairing.pending", async (e) => {
 
 | Setting | Order |
 |---|---|
-| URL | `{ url }`, `PUNKTFUNK_MGMT_URL`, `<config>/mgmt-endpoint`, `https://127.0.0.1:47990` |
-| Token | `{ token }`, `PUNKTFUNK_MGMT_TOKEN`, `PUNKTFUNK_PLUGIN_TOKEN`, `<config>/plugin-token` |
-| Certificate pin | `{ ca }`, `PUNKTFUNK_MGMT_CA` (a path), `<config>/native-cert.pem`, `<config>/cert.pem` |
+| URL | `{ url }`, `RUBYFUNK_MGMT_URL`, `<config>/mgmt-endpoint`, `https://127.0.0.1:47990` |
+| Token | `{ token }`, `RUBYFUNK_MGMT_TOKEN`, `RUBYFUNK_PLUGIN_TOKEN`, `<config>/plugin-token` |
+| Certificate pin | `{ ca }`, `RUBYFUNK_MGMT_CA` (a path), `<config>/native-cert.pem`, `<config>/cert.pem` |
 
 It never reads `mgmt-token` on its own. A script that needs admin routes, such as the pairing
-approval above, sets `PUNKTFUNK_MGMT_TOKEN` or passes `{ token }`.
+approval above, sets `RUBYFUNK_MGMT_TOKEN` or passes `{ token }`.
 
 `pf.events.on()` takes an event kind, a `domain.*` prefix or `*`, plus `dropped` (you missed
 events; re-read state over REST) and `unknown` (a kind newer than the SDK). It starts at the live
@@ -150,12 +150,12 @@ tail, and reconnects and resumes on its own.
 
 | Import | For |
 |---|---|
-| `@punktfunk/host` | Promise API: `connect()`, `pf.api.*`, `pf.events.on()`, `pf.request()` for an untyped call |
-| `@punktfunk/host/effect` | The same as Effect services, `Stream` events and typed errors |
-| `@punktfunk/host/core` | The Effect surface without Node, for a browser; `deviceKey()` signs in with a paired key |
+| `@rubyfunk/host` | Promise API: `connect()`, `pf.api.*`, `pf.events.on()`, `pf.request()` for an untyped call |
+| `@rubyfunk/host/effect` | The same as Effect services, `Stream` events and typed errors |
+| `@rubyfunk/host/core` | The Effect surface without Node, for a browser; `deviceKey()` signs in with a paired key |
 
 Runnable examples, from a one-screen event tail to a USB passthrough script:
-[`sdk/examples`](https://git.unom.io/unom/punktfunk/src/branch/main/sdk/examples). Run one from
+[`sdk/examples`](https://github.com/gunu3371/RubyFunk/blob/main/sdk/examples). Run one from
 `sdk/` with `bun install && bun examples/tail-events.ts`. To keep code running on the host, package
 it as a plugin ([Writing plugins](/docs/developers/writing-plugins)) or start the script from your
 own systemd unit or scheduled task.
@@ -165,7 +165,7 @@ own systemd unit or scheduled task.
 `POST /api/v1/game/launch` with `{ "app_id": "steam:570" }` starts a library title on the host's own
 screen, with no stream, as the owner profile. The admin token may call it. A paired device may with
 the **Launch games** grant, and only from the host's own machine: a call over the network is
-refused. `punktfunk-host ctl launch <ID>` calls it.
+refused. `rubyfunk-host ctl launch <ID>` calls it.
 
 | Answer | Means |
 |---|---|
@@ -187,7 +187,7 @@ that was refused late or died at the start, the row reads `exited` with an `outc
 it; a call with none leaves it. `GET /api/v1/host` says `local_play: true` when the host has a
 screen for this. [Play on this device](/docs/play-on-this-device) covers what the apps do with it.
 
-Game Mode adds routes for the Decky plugin and `punktfunk-host play`, on the admin token only:
+Game Mode adds routes for the Decky plugin and `rubyfunk-host play`, on the admin token only:
 `GET` and `PUT /api/v1/steam/entries` (the games that can become Steam entries, and the map from
 library ids to Steam's app ids) and `POST /api/v1/game/handoff` with
 `POST /api/v1/game/handoff/{token}` (an entry asks what to run, then reports that it started and
@@ -196,27 +196,27 @@ exited). A plugin token can't call them.
 ## Reference
 
 - [`/api`](/api) on this site: the interactive reference, built from
-  [`api/openapi.json`](https://git.unom.io/unom/punktfunk/src/branch/main/api/openapi.json).
+  [`api/openapi.json`](https://github.com/gunu3371/RubyFunk/blob/main/api/openapi.json).
 - On a running host: `/api/docs` (the same reference) and `/api/v1/openapi.json` (the spec).
-- `punktfunk-host openapi` prints the spec of that binary.
+- `rubyfunk-host openapi` prints the spec of that binary.
 
 ## Changing the API
 
-Handlers live in `crates/host/punktfunk-host/src/mgmt/`. Annotate a new handler with
-`#[utoipa::path]` and add it to `api_router_parts` in `crates/host/punktfunk-host/src/mgmt.rs`.
+Handlers live in `crates/host/rubyfunk-host/src/mgmt/`. Annotate a new handler with
+`#[utoipa::path]` and add it to `api_router_parts` in `crates/host/rubyfunk-host/src/mgmt.rs`.
 A route then needs a decision in each of these tables. A test pins every one of them to the API
 document, so a route nobody classified fails the build.
 
 | Decide | In | Pinned by |
 |---|---|---|
 | Whose the route is: the box's, one host's, or a profile's data or code | `SCOPES` in `mgmt/scope.rs` | `every_route_has_one_scope` |
-| Whether a plugin or a paired device may call it | `plugin_may_access` in `mgmt/auth.rs`, `paired_may_access` in `punktfunk-core`'s `mgmt_routes.rs` | `every_route_is_classified_for_the_plugin_and_cert_lanes` |
+| Whether a plugin or a paired device may call it | `plugin_may_access` in `mgmt/auth.rs`, `paired_may_access` in `rubyfunk-core`'s `mgmt_routes.rs` | `every_route_is_classified_for_the_plugin_and_cert_lanes` |
 | Which host answers it on a [door](/docs/developers/multi-seat-contract/door) | `DOOR` in `mgmt/owner.rs` | `every_route_has_a_side_on_the_door` |
 | Whether the console asks for its password before a call that changes something | `web/server/util/gates.ts` | `gates.test.ts` |
 
 The Rust tests are in `mgmt/tests/routes.rs`. The browser client's page server relays by
 `paired_may_access`. The scopes are defined in
-[`CONTEXT.md`](https://git.unom.io/unom/punktfunk/src/branch/main/CONTEXT.md).
+[`CONTEXT.md`](https://github.com/gunu3371/RubyFunk/blob/main/CONTEXT.md).
 
 Then:
 
@@ -224,13 +224,13 @@ Then:
 2. Regenerate the spec and every copy of it:
 
    ```sh
-   cargo run -p punktfunk-host -- openapi > api/openapi.json
+   cargo run -p rubyfunk-host -- openapi > api/openapi.json
    cp api/openapi.json docs-site/public/openapi.json
    (cd sdk && bun install && bun run gen)
-   cargo test -p punktfunk-host mgmt::
+   cargo test -p rubyfunk-host mgmt::
    ```
 
 3. Commit all three generated files. CI fails when `api/openapi.json` differs from what the binary
-   serves, when the docs-site copy differs, or when `sdk/src/gen/punktfunk.ts` is stale. The web
+   serves, when the docs-site copy differs, or when `sdk/src/gen/rubyfunk.ts` is stale. The web
    console regenerates its client on `bun run dev` and `bun run build`.
 4. Run the [`web/` and `sdk/` checks](/docs/developers/testing#javascript-packages) whole.

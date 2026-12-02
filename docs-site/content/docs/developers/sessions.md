@@ -5,7 +5,7 @@ description: What crosses the network in a punktfunk/2 session — pairing, the 
 
 Learn what a client and a host say to each other, from the first pairing to a lost packet, so you
 can change the protocol or debug a session. All of it is `punktfunk/2`, the native protocol, and
-all of it lives in `crates/core/punktfunk-core`. Moonlight's GameStream is a separate plane in
+all of it lives in `crates/core/rubyfunk-core`. Moonlight's GameStream is a separate plane in
 the host.
 
 ## Trust comes first
@@ -166,7 +166,7 @@ PyroWave skips steps 2 to 4: every frame is a keyframe, so a loss costs one fram
 
 ## Read the code
 
-Paths are under `crates/core/punktfunk-core/src/`.
+Paths are under `crates/core/rubyfunk-core/src/`.
 
 | Concept | Where |
 |---|---|
@@ -182,4 +182,4 @@ Paths are under `crates/core/punktfunk-core/src/`.
 | Loss recovery | `client/recovery.rs`, `reanchor.rs` |
 | Adaptive bitrate | `abr/` |
 | The client worker | `client/pump.rs` |
-| A session's phases on the host | `crates/host/punktfunk-host/src/native.rs` |
+| A session's phases on the host | `crates/host/rubyfunk-host/src/native.rs` |

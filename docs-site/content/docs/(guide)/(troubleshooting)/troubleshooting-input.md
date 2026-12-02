@@ -14,7 +14,7 @@ every client's shortcut is in [Getting your input back](/docs/shortcuts#getting-
 
 ### My keyboard types the wrong characters (`#` comes out as `\`)
 
-The host session's keyboard layout doesn't match your keyboard. Punktfunk sends the key you press,
+The host session's keyboard layout doesn't match your keyboard. RubyFunk sends the key you press,
 and the host's layout picks the character.
 
 - KDE, GNOME: set the layout in the desktop's keyboard settings.
@@ -24,7 +24,7 @@ and the host's layout picks the character.
   sudo localectl set-x11-keymap de pc105 nodeadkeys   # your layout, model, variant
   ```
 
-  Game Mode on an older `punktfunk-gamescope` still types US, and the host log warns
+  Game Mode on an older `rubyfunk-gamescope` still types US, and the host log warns
   `this build ignores XKB_DEFAULT_*`. [Update](/docs/updating) it.
 
 ### The pointer is too fast or too slow
@@ -38,8 +38,8 @@ On a Linux host the log line `asked the compositor whether it reads uinput devic
 whether the stream's mouse is in use. Two switches in [`host.env`](/docs/configuration), read
 when the host starts:
 
-- `PUNKTFUNK_MOUSE=0` moves the pointer one pixel a count again, with no acceleration.
-- `PUNKTFUNK_MOUSE=1` uses the mouse on a desktop that reads input devices and answered
+- `RUBYFUNK_MOUSE=0` moves the pointer one pixel a count again, with no acceleration.
+- `RUBYFUNK_MOUSE=1` uses the mouse on a desktop that reads input devices and answered
   `reads_uinput=false`. On a headless session it leaves the pointer dead.
 
 ## Controllers
@@ -56,12 +56,12 @@ sudo usermod -aG input "$USER"    # Bazzite: ujust add-user-to-input-group
 
 ### The pad works, but arrives as an Xbox 360 controller instead of a Steam Deck
 
-The virtual Steam Deck pad attaches through `vhci_hcd`, and only members of the `punktfunk` group may
+The virtual Steam Deck pad attaches through `vhci_hcd`, and only members of the `rubyfunk` group may
 attach it. The console's **Troubleshooting** page names what's missing under **USB/IP
 controllers**. Usually it's the group:
 
 ```sh
-sudo usermod -aG punktfunk "$USER"    # then restart the computer
+sudo usermod -aG rubyfunk "$USER"    # then restart the computer
 sudo modprobe vhci-hcd                # only if the check says the module isn't loaded
 ```
 
@@ -74,12 +74,12 @@ On an SELinux host, `steamos-manager` floods SELinux denials each time the virtu
 and `setroubleshootd` turns the flood into a CPU storm that outlasts the pad by minutes.
 
 ```sh
-sudo punktfunk-sysext reapply                 # Bazzite: installs the drop-in that silences it
+sudo rubyfunk-sysext reapply                 # Bazzite: installs the drop-in that silences it
 sudo systemctl mask --now setroubleshootd     # any host; nothing depends on it
 ```
 
 On a layered or bootc host, install the drop-in yourself:
-`sudo semodule -i /usr/share/punktfunk/selinux/punktfunk-ds-inhibit.cil`. Setting the client's
+`sudo semodule -i /usr/share/rubyfunk/selinux/rubyfunk-ds-inhibit.cil`. Setting the client's
 **Controller type** to **Xbox 360** avoids it too, without adaptive triggers, lightbar and touchpad.
 
 ### A Steam Controller 2 is captured, but Steam's controller list stays empty
@@ -87,12 +87,12 @@ On a layered or bootc host, install the drop-in yourself:
 Only Steam reads this pad, through its `hidraw` node, so the pad does nothing until Steam can open
 it.
 
-- Windows host: run the Punktfunk installer again with **Controller drivers** on; it reinstalls
+- Windows host: run the RubyFunk installer again with **Controller drivers** on; it reinstalls
   the gamepad driver.
 - Linux host: no `attached via usbip` in the host log means the pad never attached; fix
   [the Steam Deck pad](#the-pad-works-but-arrives-as-an-xbox-360-controller-instead-of-a-steam-deck)
   first. `attached via usbip` without a later `answering feature GET` means Steam can't open the
-  node: install the packaged udev rules (`60-punktfunk.rules`), run
+  node: install the packaged udev rules (`60-rubyfunk.rules`), run
   `sudo udevadm control --reload && sudo udevadm trigger`, and reconnect.
 
 The trackpads don't move the pointer while Steam is closed. That's normal while the pad is captured.
@@ -119,12 +119,12 @@ Check these in order:
 - A controller without a serial number is recognised by its USB port. Plug it back into the port
   it was in when you gave it.
 - Only USB controllers can be given. Bluetooth controllers paired to the PC aren't covered.
-- On Linux, on an older install, reinstall the `punktfunk-seats` package so its udev rule is
-  current. `sudo punktfunk-seats doctor` says when it isn't.
+- On Linux, on an older install, reinstall the `rubyfunk-seats` package so its udev rule is
+  current. `sudo rubyfunk-seats doctor` says when it isn't.
 
 ### A controller plugged into the PC shows up on a seat (Windows)
 
-Punktfunk marks every controller plugged into the PC for the console session, so seats don't
+RubyFunk marks every controller plugged into the PC for the console session, so seats don't
 list it. If a seat still does, the host isn't running on the PC: restart it from the console.
 What Windows does past that mark is under
 [Seats](/docs/windows-seats#a-controller-plugged-into-the-pc-appears-on-a-seat).

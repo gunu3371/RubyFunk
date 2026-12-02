@@ -11,14 +11,14 @@ node_modules/
 dist/
 # Swift package build artifacts + the locally-built xcframework (rebuild via scripts/build-xcframework.sh)
 clients/apple/.build/
-clients/apple/PunktfunkCore.xcframework/
+clients/apple/RubyFunkCore.xcframework/
 clients/apple/.swiftpm/
 # String Catalog + L10n.swift from l10n/messages (scripts/gen-l10n-apple.sh)
-clients/apple/Sources/PunktfunkShared/Generated/
+clients/apple/Sources/RubyFunkShared/Generated/
 # The macOS host UI package's build output and strings (scripts/gen-l10n-hostui.sh)
 packaging/macos/HostUI/.build/
 packaging/macos/HostUI/.swiftpm/
-packaging/macos/HostUI/Sources/PunktfunkHostUI/Generated/
+packaging/macos/HostUI/Sources/RubyFunkHostUI/Generated/
 # Generated App Store screenshots (tools/screenshots.sh output; uploaded as a CI artifact)
 clients/apple/screenshots/
 clients/linux/screenshots/
@@ -55,3 +55,7 @@ __pycache__/
 
 # Editor state; the VS Code Swift extension regenerates launch.json
 .vscode/
+
+# Legacy Apple project copies are not build inputs.
+clients/apple/Punktfunk.xcodeproj/
+clients/apple/App/punktfunk_Logo.icon/

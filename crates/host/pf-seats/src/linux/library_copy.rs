@@ -107,7 +107,7 @@ pub(super) fn refresh_box_library(
     reader: Reader,
 ) -> Result<bool, BackendError> {
     let io = |what: &str, e| io_err("box_library", what, e);
-    let config = safe_open::dir(home).and_then(|at| safe_open::walk(at, &[".config", "punktfunk"]));
+    let config = safe_open::dir(home).and_then(|at| safe_open::walk(at, &[".config", "rubyfunk"]));
     let src = match config {
         Ok(Some(src)) => src,
         Ok(None) => return Ok(false),
@@ -124,7 +124,7 @@ pub(super) fn refresh_box_library(
 }
 
 /// Brings the box's library in a seat's trust copy level with [`box_library_dir`]: the seat's
-/// `PUNKTFUNK_LIBRARY_DIR`. Of [`LIBRARY_PROFILES`] it holds only the folder of the profile the
+/// `RUBYFUNK_LIBRARY_DIR`. Of [`LIBRARY_PROFILES`] it holds only the folder of the profile the
 /// door's `profiles.json` in `box_dir` puts on this seat ([`seat_profile`]). Never the owner's
 /// row, whose host writes the library it reads.
 pub(super) fn refresh_seat_library(
@@ -514,7 +514,7 @@ pub(super) mod tests {
     fn the_box_library_follows_the_owner_into_each_seat() {
         let temp = tempfile::tempdir().unwrap();
         let (home, state) = (temp.path().join("home"), temp.path().join("state"));
-        let config = home.join(".config/punktfunk");
+        let config = home.join(".config/rubyfunk");
         std::fs::create_dir_all(config.join("library-metadata")).unwrap();
         std::fs::create_dir(&state).unwrap();
         std::fs::write(config.join("library.json"), r#"{"entries":[]}"#).unwrap();
@@ -661,7 +661,7 @@ pub(super) mod tests {
             temp.path().join("state"),
             temp.path().join("box"),
         );
-        let layer = home.join(".config/punktfunk").join(LIBRARY_PROFILES);
+        let layer = home.join(".config/rubyfunk").join(LIBRARY_PROFILES);
         for dir in [
             layer.join(ANNA),
             layer.join(BEN),
@@ -748,7 +748,7 @@ pub(super) mod tests {
             temp.path().join("state"),
             temp.path().join("box"),
         );
-        let layer = home.join(".config/punktfunk").join(LIBRARY_PROFILES);
+        let layer = home.join(".config/rubyfunk").join(LIBRARY_PROFILES);
         let (anna, secret) = (layer.join(ANNA), temp.path().join("secret"));
         for dir in [&anna, &state, &box_dir, &secret] {
             std::fs::create_dir_all(dir).unwrap();
@@ -840,7 +840,7 @@ pub(super) mod tests {
             temp.path().join("state"),
             temp.path().join("box"),
         );
-        let config = home.join(".config/punktfunk");
+        let config = home.join(".config/rubyfunk");
         std::fs::create_dir_all(&config).unwrap();
         std::fs::create_dir_all(&state).unwrap();
         std::fs::create_dir_all(&box_dir).unwrap();
@@ -877,7 +877,7 @@ pub(super) mod tests {
     fn the_box_library_survives_a_missing_home_and_refuses_a_link() {
         let temp = tempfile::tempdir().unwrap();
         let (home, state) = (temp.path().join("home"), temp.path().join("state"));
-        let config = home.join(".config/punktfunk");
+        let config = home.join(".config/rubyfunk");
         std::fs::create_dir_all(&config).unwrap();
         std::fs::create_dir(&state).unwrap();
         std::fs::write(config.join("library.json"), "{}").unwrap();
@@ -906,7 +906,7 @@ pub(super) mod tests {
     fn a_bad_library_file_keeps_its_copy_and_the_rest_follow() {
         let temp = tempfile::tempdir().unwrap();
         let (home, state) = (temp.path().join("home"), temp.path().join("state"));
-        let config = home.join(".config/punktfunk");
+        let config = home.join(".config/rubyfunk");
         let run = config.join("plugin-run");
         std::fs::create_dir_all(&run).unwrap();
         std::fs::create_dir(&state).unwrap();

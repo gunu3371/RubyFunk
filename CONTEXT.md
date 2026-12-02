@@ -1,4 +1,4 @@
-# Punktfunk
+# RubyFunk
 
 The words the code, the docs and the console use for who owns what.
 
@@ -28,7 +28,7 @@ desktop: its seat host trusts what its own token signed there, and only that wri
 hooks and own titles.
 
 **Device**: a paired client, proven by its certificate or a device token. It reaches the short
-list of routes in `punktfunk_core::mgmt_routes` and nothing else.
+list of routes in `rubyfunk_core::mgmt_routes` and nothing else.
 
 ## Seats
 
@@ -40,10 +40,10 @@ is `crates/host/pf-seats/README.md`.
 **Seat**: one player's own desktop on the box: an OS account, a session and a host process of
 its own. Not logind's seat; where the code means logind's, it says "logind seat".
 
-**Seat host**: the `punktfunk-host serve` that runs for one seat.
+**Seat host**: the `rubyfunk-host serve` that runs for one seat.
 
 **Supervisor**: the privileged process that creates, starts and stops seats. On Linux the root
-daemon `punktfunk-seats`; on Windows a part of the `PunktfunkHost` service.
+daemon `rubyfunk-seats`; on Windows a part of the `RubyFunkHost` service.
 
 **Row**, **ledger**: the supervisor's saved record of one seat, and its file of all of them.
 Code says "row" for the record and "seat" for the running thing.
@@ -57,7 +57,7 @@ on that account. The supervisor never changes the account itself.
 **A person's row**, **own account**: a seat on someone else's existing login. It opens only
 with that person's password or a key their device enrolled.
 
-**The door** (Linux): the box's own host as a system service under the `punktfunk` user. It
+**The door** (Linux): the box's own host as a system service under the `rubyfunk` user. It
 faces the network, pairs devices and sends each player to their seat. It never streams.
 
 **The desk**: the physical machine's own screen, keyboard and controllers. "At the desk" means

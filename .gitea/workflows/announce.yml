@@ -79,7 +79,7 @@ jobs:
             *-*) echo "pre-release tag $TAG — not publishing to the stable update feed"; exit 0 ;;
           esac
           VER="${TAG#v}"
-          URL="https://git.unom.io/unom/punktfunk/releases/download/${TAG}/punktfunk-host-setup-${VER}.exe"
+          URL="https://github.com/gunu3371/RubyFunk/releases/download/${TAG}/rubyfunk-host-setup-${VER}.exe"
           # Re-download and re-hash the real bytes; the sidecar is a cross-check, never the truth.
           curl -fsSL "$URL" -o /tmp/installer.exe
           curl -fsSL "$URL.sha256" -o /tmp/installer.sha256
@@ -133,7 +133,7 @@ jobs:
             exit 1
           fi
           # The arm64 installer is optional on a release; when present it carries the same leaf.
-          A64_URL="https://git.unom.io/unom/punktfunk/releases/download/${TAG}/punktfunk-host-setup-${VER}_arm64.exe"
+          A64_URL="https://github.com/gunu3371/RubyFunk/releases/download/${TAG}/rubyfunk-host-setup-${VER}_arm64.exe"
           if curl -fsSL "$A64_URL" -o /tmp/installer-arm64.exe; then
             A64_SHA="$(sha256sum /tmp/installer-arm64.exe | awk '{print $1}')"
             osslsigncode verify -CAfile "$ROOT" -TSA-CAfile "$ROOT" \
@@ -143,7 +143,7 @@ jobs:
             echo "no arm64 installer on ${TAG} - publishing the x64 leg only"; A64_URL=""; A64_SHA=""
           fi
           # The macOS host image is optional on a release too. A Mac host only links to it.
-          MAC_URL="https://git.unom.io/unom/punktfunk/releases/download/${TAG}/Punktfunk-Host-${VER}.dmg"
+          MAC_URL="https://github.com/gunu3371/RubyFunk/releases/download/${TAG}/RubyFunk-Host-${VER}.dmg"
           if curl -fsSL "$MAC_URL" -o /tmp/host.dmg; then
             MAC_SHA="$(sha256sum /tmp/host.dmg | awk '{print $1}')"
           else
@@ -154,7 +154,7 @@ jobs:
             WINDOWS_ARM64_URL="$A64_URL" WINDOWS_ARM64_SHA256="$A64_SHA" \
             MACOS_ARM64_URL="$MAC_URL" MACOS_ARM64_SHA256="$MAC_SHA" \
             AUTHENTICODE_SHA256="$LEAF_SHA" AUTHENTICODE_SUBJECT="$AUTHENTICODE_SUBJECT" \
-            NOTES_URL="https://git.unom.io/unom/punktfunk/releases/tag/${TAG}" \
+            NOTES_URL="https://github.com/gunu3371/RubyFunk/releases/tag/${TAG}" \
             bash scripts/ci/publish-update-manifest.sh
 
       # SteamOS installs build the `stable` branch on the device. It moves with the manifest

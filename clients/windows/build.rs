@@ -1,5 +1,5 @@
-//! Embed the Windows version-info + icon resources into `punktfunk-client-windows.exe` and
-//! `punktfunk-console.exe`; both bins share the one resource. The icon drives Explorer /
+//! Embed the Windows version-info + icon resources into `rubyfunk-client-windows.exe` and
+//! `rubyfunk-console.exe`; both bins share the one resource. The icon drives Explorer /
 //! Alt-Tab / the unpackaged taskbar, and `shell_window::set_icon` stamps it onto the WinUI
 //! window's title bar via `WM_SETICON` (the MSIX taskbar/Start icons come from the package
 //! assets instead).
@@ -30,17 +30,17 @@ fn main() {
             "/DELAYLOAD:api-ms-win-appmodel-runtime-l1-1-5.dll",
             "delayimp.lib",
         ] {
-            println!("cargo:rustc-link-arg-bin=punktfunk-client-windows={arg}");
+            println!("cargo:rustc-link-arg-bin=rubyfunk-client-windows={arg}");
         }
 
-        let icon = "../../packaging/windows/branding/punktfunk.ico";
+        let icon = "../../packaging/windows/branding/rubyfunk.ico";
         println!("cargo:rerun-if-changed={icon}");
         winresource::WindowsResource::new()
             // Ordinal 1 — shell_window.rs loads it by this id for WM_SETICON.
             .set_icon_with_id(icon, "1")
             // UAC, firewall prompts and Task Manager name the exe by FileDescription.
-            .set("FileDescription", "Punktfunk")
-            .set("ProductName", "Punktfunk")
+            .set("FileDescription", "RubyFunk")
+            .set("ProductName", "RubyFunk")
             .set("CompanyName", "unom")
             .compile()
             .expect("embed windows icon resource");

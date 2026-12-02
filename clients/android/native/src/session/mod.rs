@@ -18,8 +18,8 @@ mod planes;
 mod probe;
 mod slot;
 
-use punktfunk_core::client::NativeClient;
-use punktfunk_core::fp::{hex, parse_hex32};
+use rubyfunk_core::client::NativeClient;
+use rubyfunk_core::fp::{hex, parse_hex32};
 use std::collections::HashMap;
 use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
@@ -38,7 +38,7 @@ use slot::PlaneSlot;
 /// `Cargo.toml` leaves `panic = "abort"` off so it works.
 pub(crate) fn jni_guard<T>(default: T, f: impl FnOnce() -> T) -> T {
     std::panic::catch_unwind(AssertUnwindSafe(f)).unwrap_or_else(|_| {
-        log::error!("punktfunk JNI: caught a panic at the FFI boundary (returning default)");
+        log::error!("rubyfunk JNI: caught a panic at the FFI boundary (returning default)");
         default
     })
 }
@@ -302,13 +302,13 @@ impl Drop for VideoThread {
 /// client that is still reading. `pop` waits for its own timeout, which is the loop's only wait.
 pub(crate) fn drain_frames<T>(
     shutdown: &AtomicBool,
-    mut pop: impl FnMut() -> Result<T, punktfunk_core::PunktfunkError>,
+    mut pop: impl FnMut() -> Result<T, rubyfunk_core::RubyFunkError>,
 ) {
     while !shutdown.load(Ordering::Relaxed) {
         // `NoFrame` is the timeout: re-check the flag and poll again. Anything else is a closed
         // session, and there is nothing left to drain.
         match pop() {
-            Ok(_) | Err(punktfunk_core::PunktfunkError::NoFrame) => {}
+            Ok(_) | Err(rubyfunk_core::RubyFunkError::NoFrame) => {}
             Err(_) => break,
         }
     }
@@ -360,7 +360,7 @@ mod tests {
         drain_frames, pack_src_crop, pack_surface_size, unpack_src_crop, unpack_surface_size,
         HandleTable,
     };
-    use punktfunk_core::PunktfunkError;
+    use rubyfunk_core::RubyFunkError;
     use std::sync::atomic::{AtomicBool, Ordering};
 
     /// The drain takes frames and timeouts alike, ends on a closed session at once, and never
@@ -370,9 +370,9 @@ mod tests {
         let stop = AtomicBool::new(false);
         let mut script = vec![
             Ok(1),
-            Err(PunktfunkError::NoFrame),
+            Err(RubyFunkError::NoFrame),
             Ok(2),
-            Err(PunktfunkError::Closed),
+            Err(RubyFunkError::Closed),
             Ok(3),
         ]
         .into_iter();
@@ -390,7 +390,7 @@ mod tests {
             Ok(())
         });
         assert_eq!(pops, 1, "the flag ends the loop after the pop that saw it");
-        drain_frames(&stop, || -> Result<(), PunktfunkError> {
+        drain_frames(&stop, || -> Result<(), RubyFunkError> {
             panic!("a stopped drain pops nothing")
         });
     }

@@ -3,25 +3,25 @@ title: Linux seats
 description: The Linux half of the seat contract — the root daemon, a seat's user, the trust and library copies, shared games, and how a seat gets its controllers.
 ---
 
-On Linux the supervisor is the root daemon `punktfunk-seats` (`punktfunk-seats.service`), not part
-of the box host. Its state is `/var/lib/punktfunk-seats`, root's alone; the paths below are under
-it. The box host's directory, `/var/lib/punktfunk`, is the door's; the daemon reads it for the
-trust copies. It starts one `punktfunk-seat@<user>.service` per seat: a system-range user,
+On Linux the supervisor is the root daemon `rubyfunk-seats` (`rubyfunk-seats.service`), not part
+of the box host. Its state is `/var/lib/rubyfunk-seats`, root's alone; the paths below are under
+it. The box host's directory, `/var/lib/rubyfunk`, is the door's; the daemon reads it for the
+trust copies. It starts one `rubyfunk-seat@<user>.service` per seat: a system-range user,
 `pf-seat-<n>`, with a logind session of its own, a headless compositor (`kwin_wayland`, else
-gamescope) and a stock `punktfunk-host serve`, all run by `/usr/libexec/punktfunk/seat-session`.
-`punktfunk-seats doctor` checks systemd, logind, the groups, a GPU render node, a compositor and
+gamescope) and a stock `rubyfunk-host serve`, all run by `/usr/libexec/rubyfunk/seat-session`.
+`rubyfunk-seats doctor` checks systemd, logind, the groups, a GPU render node, a compositor and
 the installed unit.
 
 ## The package
 
-`punktfunk-seats` is its own package. The host's rpm, deb and pacman packages
+`rubyfunk-seats` is its own package. The host's rpm, deb and pacman packages
 depend on it at their own version, and it installs the units without enabling them. NixOS turns
-it on with `services.punktfunk.seats.enable`. The SteamOS on-device build lays the same files out
-under `/opt/punktfunk` and `/etc` (`scripts/steamdeck/door.sh`).
+it on with `services.rubyfunk.seats.enable`. The SteamOS on-device build lays the same files out
+under `/opt/rubyfunk` and `/etc` (`scripts/steamdeck/door.sh`).
 
 ## The CLI
 
-`punktfunk-seats list`, `create <name>`, `adopt-owner <user>`,
+`rubyfunk-seats list`, `create <name>`, `adopt-owner <user>`,
 `start|stop|delete <id>`, `doctor`, `seating`, `pads`, `lend <seat id> <key>` and
 `take-back <key>` send the [socket's](/docs/developers/multi-seat-contract/supervisor) requests;
 `release-owner` deletes the owner's row and `stop-all` stops every live seat.
@@ -45,12 +45,12 @@ from its GitHub releases, under `emulators/` in the state directory, or updates 
 there. `remove_emulator {id}` removes it. Both answer `emulator {id, row}`: `row` is hermir's
 record of the copy as JSON, and a removal has none.
 
-The system user `punktfunk-emulators` owns that folder, mode `0755`, and runs each change. The
-daemon makes the user at the first install and runs `punktfunk-seats install-emulator <id>` as it
+The system user `rubyfunk-emulators` owns that folder, mode `0755`, and runs each change. The
+daemon makes the user at the first install and runs `rubyfunk-seats install-emulator <id>` as it
 through `setpriv`. No download runs as root, nor an AppImage that unpacks itself, and neither the
 owner nor a seat can change what another account runs. hermir installs only a download it checks
 against the sha256 GitHub publishes. Whatever modes a release was packed with, each file of a copy
-ends up readable by every account, writable by `punktfunk-emulators` alone and never setuid. Run
+ends up readable by every account, writable by `rubyfunk-emulators` alone and never setuid. Run
 as root, the verb refuses.
 
 Each account finds the copies there (hermir's `machine_prefix`) and keeps its config and saves in
@@ -60,34 +60,34 @@ time: a second meanwhile answers `conflict`.
 
 ## The user
 
-Its comment is `punktfunk-seat=<id>`, and the daemon touches or deletes only an
+Its comment is `rubyfunk-seat=<id>`, and the daemon touches or deletes only an
 account whose comment matches exactly. The name is `pf-seat-1` to `pf-seat-8`; a create for
 any other is refused. The home is `seats/<id>/home`, mode `0700`. It joins `render` and
-`punktfunk-games`, the shared games folder's group, which the owner joins too. Never `punktfunk`,
+`rubyfunk-games`, the shared games folder's group, which the owner joins too. Never `rubyfunk`,
 which may power the box off, nor `input`, which reads every input device on the box.
 
 ## The environment
 
 The [variables](/docs/developers/multi-seat-contract/supervisor#the-environment-a-seat-host-is-started-with) go into
-`/run/punktfunk/seats/<user>.env` (root `0600`), which systemd reads as root. The seat's
-`mgmt-token` is owned by the `punktfunk` user (root without one); every seat user shares
-`punktfunk-games`, so no secret relies on group read.
+`/run/rubyfunk/seats/<user>.env` (root `0600`), which systemd reads as root. The seat's
+`mgmt-token` is owned by the `rubyfunk` user (root without one); every seat user shares
+`rubyfunk-games`, so no secret relies on group read.
 
 ## The trust copy
 
 The seat reads `trust/<id>/`, not the box directory:
-`punktfunk1-paired.json`, `profiles.json`, `display-settings.json` (from the library copy,
+`rubyfunk1-paired.json`, `profiles.json`, `display-settings.json` (from the library copy,
 the owner's), `seat-defaults.json` and `profiles/`, `root:<seat user>` `0640`, and the seat's
 [profile locks](/docs/developers/multi-seat-contract/profile-locks) when the box has any. The daemon recopies a file within 2
 seconds of its change while the seat runs. The box's key never crosses. A seat other than the owner's also finds the box's library there, its
-`PUNKTFUNK_LIBRARY_DIR`.
+`RUBYFUNK_LIBRARY_DIR`.
 
 ## The box's library
 
 The owner's host writes the library; its plugins scan the owner's home.
-From the owner's `~/.config/punktfunk` the daemon copies `library.json`, `library-hidden.json`,
+From the owner's `~/.config/rubyfunk` the daemon copies `library.json`, `library-hidden.json`,
 `library-metadata.json`, `library-overrides.json`, `library-picks.json`, `library-scanners.json`
-and `library-metadata/` to `library/`, `root:punktfunk-door` `0640`, within 2 seconds of a change,
+and `library-metadata/` to `library/`, `root:rubyfunk-door` `0640`, within 2 seconds of a change,
 and from there into each seat's trust copy. Each profile's layer, `library-profiles/<profile id>/`
 with `library-hidden.json`, `library-overrides.json`, `library-picks.json`,
 `library-scanners.json`, `own-titles.json` and `session-settings.json`, goes to `library/` for
@@ -111,7 +111,7 @@ supervisor also reads both under their first names, `level_library` and `leveled
 
 ## Games
 
-`games/steamapps/` is one library every seat writes (group `punktfunk-games`, setgid,
+`games/steamapps/` is one library every seat writes (group `rubyfunk-games`, setgid,
 default ACL). Each seat's own `compatdata`, `shadercache` and `downloading` under `seats/<id>/`
 are bind-mounted over the shared ones, so prefixes never cross. A seat other than the owner's
 sees an empty `/run/media`: Steam in Game Mode adopts every mounted drive with a `steamapps` as
@@ -126,7 +126,7 @@ and runs Proton from it as the seat user, and every file stays the owner's on di
 own `compatdata` and `shadercache` cover the owner's. A library is skipped, with a line in the
 daemon's log, when it is gone, its `steamapps` isn't the owner's, or its filesystem takes no
 idmapped mount (anything but btrfs, ext4, xfs and f2fs). With `library_writable` off
-(`PUNKTFUNK_SEAT_LIBRARY_WRITABLE`) the mount is read-only, and what a launch must write
+(`RUBYFUNK_SEAT_LIBRARY_WRITABLE`) the mount is read-only, and what a launch must write
 (`common/SteamLinuxRuntime_*/var`, `common/SteamLinuxRuntime_*/*/files/.ref`,
 `common/Proton*/dist.lock`) gets a private copy under `seats/<id>/private/<key>`. The owner's
 Steam settings are never changed.
@@ -167,7 +167,7 @@ person's.
 ## Pads
 
 A seat user can't open `/dev/uinput` or `/dev/uhid`: they are the console user's. A
-seat host that can't write the node asks the daemon's pad broker, `/run/punktfunk/pads.sock`,
+seat host that can't write the node asks the daemon's pad broker, `/run/rubyfunk/pads.sock`,
 for a pad by kind (`pf_inject::pad_broker::Request`). The daemon builds it from its own tables,
 keeps the kernel fd and hands the seat one end of a relay socket: a uinput pad's relay carries
 the seat's `input_event` frames down and rumble back, and a uhid pad's carries the
@@ -177,9 +177,9 @@ daemon's. The pad lives until the seat hangs up. The socket admits a running sea
 
 ## Who owns a pad's device nodes
 
-The daemon stamps each pad's `phys` `punktfunk-seat:…` and records the device in
-`/run/punktfunk/pads/vouched`, root's alone. `65-punktfunk-seats.rules` runs
-`punktfunk-seats node-owner` on every stamped `input` and `hidraw` node: a recorded device's node
+The daemon stamps each pad's `phys` `rubyfunk-seat:…` and records the device in
+`/run/rubyfunk/pads/vouched`, root's alone. `65-rubyfunk-seats.rules` runs
+`rubyfunk-seats node-owner` on every stamped `input` and `hidraw` node: a recorded device's node
 becomes that seat user's, `0600`, on a seat of its own, so neither the box's own Steam nor
 another seat sees it, and any other stamped node is root's. While the daemon runs, every other
 hidraw node keeps its group and seat0's ACL but loses `other` access.
@@ -193,14 +193,14 @@ and pointer handlers, which serve the box's console.
 
 The operator lends a controller plugged into the box to a seat: the seat's
 ledger row keeps it, up to four, each key on one row. While a lend exists the daemon records it
-under `/run/punktfunk/pads/lent/`, root's alone, one file per controller: the seat's user, or a
+under `/run/rubyfunk/pads/lent/`, root's alone, one file per controller: the seat's user, or a
 mark for parked. A record goes live before the seat's unit starts and parks when the seat
 stops or fails; a deleted row gives the controller back to the desk. The key is the
 controller's vendor, product and serial, found in any port, or its vendor, product and USB port
 when it has no serial. A record also holds the port the lend found the controller in: while a
 second device that carries the same key is plugged in, only the one in that port is the lent
-one. While that directory exists, `65-punktfunk-seats.rules` runs
-`punktfunk-seats node-owner` on every node of a real USB device. A lent controller's nodes become
+one. While that directory exists, `65-rubyfunk-seats.rules` runs
+`rubyfunk-seats node-owner` on every node of a real USB device. A lent controller's nodes become
 the seat user's as udev creates them, `0600`, without `uaccess`, on a seat name of its own, or
 root's alone while parked; its keyboard and mouse nodes are root's alone always, so a Steam
 Controller's desktop mode reaches nobody, and so is the device's own node under
@@ -228,7 +228,7 @@ answers `supported: false`.
 ## `/dev/uinput`
 
 Before a seat's unit starts, the daemon serves it a CUSE device,
-`/dev/punktfunk/uinput-<user>` (the user's, `0600`), and the unit binds it over `/dev/uinput`
+`/dev/rubyfunk/uinput-<user>` (the user's, `0600`), and the unit binds it over `/dev/uinput`
 for the seat's Steam Input. Each open is one real uinput device the daemon makes, 16 per seat.
 Only gamepad capabilities pass: `EV_SYN`, `EV_KEY` for joystick and gamepad buttons,
 `BTN_DPAD_*` and `BTN_TRIGGER_HAPPY*`, `EV_ABS` without pressure, tilt, tool or multitouch axes,
@@ -241,8 +241,8 @@ A seat's USB/IP pad (the virtual Deck, the Steam Controllers, the DualSense, the
 Switch 2) is served by the daemon, never by the seat. A seat that can't write vhci's `attach`
 sends a `Serve` with the pad kind, and the client pad's identity for a Steam Controller, whose
 serial passes as 1–16 letters and digits. The daemon starts a pad server,
-`punktfunk-seats serve-usb`, which answers every descriptor and control transfer from
-`pf-inject`'s tables, records the vhci port in `/run/punktfunk/pads/vhci/<port>` and writes
+`rubyfunk-seats serve-usb`, which answers every descriptor and control transfer from
+`pf-inject`'s tables, records the vhci port in `/run/rubyfunk/pads/vhci/<port>` and writes
 `attach`, four ports per seat. The seat gets one end of a relay and sends only input reports,
 by interface. Closing the relay ends the pad server and the device.
 
@@ -255,5 +255,5 @@ which `steamosctl` and Steam call; `steamos-session-select` and `steamos-desktop
 on the seat's `PATH`, call it too. A switch never reaches the box's login. On the owner's row
 only the headless host plays the seat's mode; the owner's own host at the desk leaves Game Mode,
 its bus name and its gamescope to the box. A seat never updates the box: the supervisor binds
-`/run/punktfunk/seat-no-update` over each of `steamos-polkit-helpers/steamos-update`,
+`/run/rubyfunk/seat-no-update` over each of `steamos-polkit-helpers/steamos-update`,
 `steamos-polkit-helpers/jupiter-biosupdate` and `jupiter-initial-firmware-update` the box has.

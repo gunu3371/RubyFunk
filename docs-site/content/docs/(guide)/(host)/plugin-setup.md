@@ -29,8 +29,8 @@ uses an existing Linux account. On an existing Windows account it adds no emulat
 
 Add folders and servers on the console's **ROM Manager** page, under **Sources**. A server signs
 in with a code you approve in RomM. Without the console, write
-`plugin-state/rom-manager/config.json` in the config directory (`~/.config/punktfunk` or
-`%ProgramData%\punktfunk`):
+`plugin-state/rom-manager/config.json` in the config directory (`~/.config/rubyfunk` or
+`%ProgramData%\rubyfunk`):
 
 ```jsonc
 {
@@ -51,8 +51,8 @@ paths as `D:\\roms`. Options:
 Mirrors your [Playnite](https://playnite.link) library; launching a title hands it back to
 Playnite. It has two parts, both on the Windows host:
 
-1. The plugin, from an elevated PowerShell: `punktfunk-host plugins add playnite`.
-2. The **Punktfunk Sync** extension in Playnite: download `punktfunk-sync.pext` from the
+1. The plugin, from an elevated PowerShell: `rubyfunk-host plugins add playnite`.
+2. The **RubyFunk Sync** extension in Playnite: download `rubyfunk-sync.pext` from the
    [plugin's builds](https://git.unom.io/unom/punktfunk-plugin-playnite/actions), double-click it
    and restart Playnite.
 
@@ -65,7 +65,7 @@ library change. Filters are on that page. Details:
 Hands a physical USB device on your couch machine (a wheel, HOTAS, pedals, an arcade stick) to the
 host while you play, so the game sees the real device. It drives
 [VirtualHere](https://www.virtualhere.com/), a commercial product you buy and install yourself;
-Punktfunk bundles none of it and isn't affiliated with it.
+RubyFunk bundles none of it and isn't affiliated with it.
 
 You need both halves of VirtualHere running first:
 
@@ -75,7 +75,7 @@ You need both halves of VirtualHere running first:
 - **The USB Client on the host**, ideally as a service.
 
 ```sh
-punktfunk-host plugins add virtualhere
+rubyfunk-host plugins add virtualhere
 ```
 
 On the console's **VirtualHere** page, **Devices** lists what the couch shares; pick one to add a
@@ -132,12 +132,12 @@ the game's config instead, or turn Steam Cloud off for that game. Details:
 
 Caps the game at the refresh rate the client streams at, through
 [RivaTuner Statistics Server](https://www.guru3d.com/download/rtss-rivatuner-statistics-server-download/),
-and puts your own limit back when the stream ends. RTSS is a separate download; Punktfunk bundles
+and puts your own limit back when the stream ends. RTSS is a separate download; RubyFunk bundles
 none of it.
 
 1. Install RTSS and turn on **Start with Windows** in its main window. RTSS enforces the cap
    inside the game, so it must be running when the game starts.
-2. Install **RTSS Frame Cap** from **Plugins**, or run `punktfunk-host plugins add rtss`.
+2. Install **RTSS Frame Cap** from **Plugins**, or run `rubyfunk-host plugins add rtss`.
 3. Let the plugin write RTSS's profiles. Once, from an elevated PowerShell:
 
    ```powershell

@@ -1,4 +1,4 @@
-// Eight vertical bars on the screen named `Punktfunk`, drawn in extended linear sRGB through an
+// Eight vertical bars on the screen named `RubyFunk`, drawn in extended linear sRGB through an
 // EDR Metal layer: black, 18% grey, white (1.0), then 2, 4 and 8 times white, sRGB red and
 // Display P3 red. `scripts/macos-hdr-check.sh` reads them back out of a session's stream.
 //
@@ -79,7 +79,7 @@ var pattern: Pattern?
 var drawer: Timer?
 var waited = 0.0
 
-/// Put the pattern on the Punktfunk screen as it is now.
+/// Put the pattern on the RubyFunk screen as it is now.
 func show(_ screen: NSScreen) {
     print(String(format: "screen %@ %.0fx%.0f: HDR headroom %.2f", screen.localizedName, screen.frame.width,
                  screen.frame.height, screen.maximumPotentialExtendedDynamicRangeColorComponentValue))
@@ -89,12 +89,12 @@ func show(_ screen: NSScreen) {
     pattern = p
     drawer = Timer.scheduledTimer(timeInterval: 1.0 / 30, target: p, selector: #selector(Pattern.draw), userInfo: nil, repeats: true)
 }
-func ours() -> NSScreen? { NSScreen.screens.first { $0.localizedName == "Punktfunk" } }
+func ours() -> NSScreen? { NSScreen.screens.first { $0.localizedName == "RubyFunk" } }
 
 Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { timer in
     waited += 0.1
     guard let screen = ours() else {
-        if waited > 20 { print("no screen named Punktfunk appeared"); exit(1) }
+        if waited > 20 { print("no screen named RubyFunk appeared"); exit(1) }
         return
     }
     timer.invalidate()

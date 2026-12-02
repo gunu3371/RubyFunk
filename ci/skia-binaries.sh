@@ -7,7 +7,7 @@
 # previous image; with the archives present it only checks their digests.
 #
 # Bump the pins with skia-safe in crates/client/pf-console-ui/Cargo.toml. Same archives and sums as
-# packaging/flatpak/io.unom.punktfunk.yml.
+# packaging/flatpak/io.github.gunu3371.rubyfunk.yml.
 #
 # Usage: sh ci/skia-binaries.sh <target-triple>...
 set -e
@@ -31,7 +31,7 @@ for triple in "$@"; do
     x86_64-unknown-linux-gnu) sha=ecf807d76752d141f3c2ba2d00da72011b6d99382cd9b954a512a1ddb6e1fb01 ;;
     aarch64-unknown-linux-gnu) sha=de0dd2a85506e52349d10bbee0832d4dfc8a7783f5208950f5da476e2e75095c ;;
     # rust-skia's wasm archive uses emscripten exceptions, which Rust's wasm std cannot link.
-    # This one is built with -fwasm-exceptions by punktfunk/client-web's build.sh.
+    # This one is built with -fwasm-exceptions by rubyfunk/client-web's build.sh.
     wasm32-unknown-emscripten)
       sha=a64815c995701c7491f0d0492666b5c9557777da64ffbd9529681831ca05fd50
       features=ganesh-gl-jpegd-jpege-pdf-textlayout

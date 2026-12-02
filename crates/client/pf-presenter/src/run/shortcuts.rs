@@ -306,7 +306,7 @@ impl Shell {
         let (addr, mgmt, port) = (st.params.host.clone(), conn.mgmt_port(), st.params.port);
         let (fp, id, label) = (st.fp_hex.clone(), id.to_string(), label.to_string());
         std::thread::Builder::new()
-            .name("punktfunk-hostaction".into())
+            .name("rubyfunk-hostaction".into())
             .spawn(move || {
                 let said = match pf_client_core::trust::load_or_create_identity() {
                     Ok(identity) => pf_client_core::host_actions::run(

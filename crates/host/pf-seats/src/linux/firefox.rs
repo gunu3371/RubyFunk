@@ -16,7 +16,7 @@ use super::session::write_if_changed;
 use std::io::{Error, ErrorKind};
 use std::path::{Path, PathBuf};
 
-const CERT: &str = "punktfunk-console.der";
+const CERT: &str = "rubyfunk-console.der";
 
 /// Each `policies` directory a Firefox on this box reads, and that directory as it sees it.
 fn targets() -> Vec<(PathBuf, &'static str)> {
@@ -191,7 +191,7 @@ mod tests {
 
     #[test]
     fn the_policy_joins_what_is_there() {
-        let path = "/app/etc/firefox/policies/punktfunk-console.der";
+        let path = "/app/etc/firefox/policies/rubyfunk-console.der";
         let fresh = with_cert(None, path).unwrap().unwrap();
         let v: serde_json::Value = serde_json::from_str(&fresh).unwrap();
         assert_eq!(

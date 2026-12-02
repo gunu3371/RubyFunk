@@ -1,4 +1,4 @@
-"""Punktfunk Decky plugin: the backend bridge the Gaming-Mode panel calls (``src/backend.ts``).
+"""RubyFunk Decky plugin: the backend bridge the Gaming-Mode panel calls (``src/backend.ts``).
 
 Each method delegates to ``py_modules/pf_decky``. The method names, their parameters and
 defaults, and the result shapes are the frontend's contract. Decky appends ``py_modules`` to
@@ -6,7 +6,7 @@ defaults, and the result shapes are the frontend's contract. Decky appends ``py_
 not: nothing may import ``main``.
 
 The stream never starts here. The frontend runs it through Steam (``RunGame`` on a hidden
-shortcut to ``bin/punktfunkrun.sh``), because gamescope only focuses and fullscreens windows
+shortcut to ``bin/rubyfunkrun.sh``), because gamescope only focuses and fullscreens windows
 Steam launched via ``reaper`` (gamescope#484). Settings, add-host-by-address and preset editing
 live in the client's own console home.
 """
@@ -70,7 +70,7 @@ class Plugin:
     async def save_icon(self, appid: int, png_base64: str) -> dict:
         return await art.save_icon(appid, png_base64)
 
-    async def apply_controller_config(self, name: str = "Punktfunk") -> dict:
+    async def apply_controller_config(self, name: str = "RubyFunk") -> dict:
         return await steam_input.apply_controller_config(name)
 
     async def runner_info(self) -> dict:
@@ -115,10 +115,10 @@ class Plugin:
     # Decky lifecycle.
 
     async def _main(self):
-        decky.logger.info("punktfunk plugin loaded (runner=%s)", client._runner_path())
+        decky.logger.info("rubyfunk plugin loaded (runner=%s)", client._runner_path())
 
     async def _unload(self):
-        decky.logger.info("punktfunk plugin unloading")
+        decky.logger.info("rubyfunk plugin unloading")
 
     async def _uninstall(self):
-        decky.logger.info("punktfunk plugin uninstalled")
+        decky.logger.info("rubyfunk plugin uninstalled")

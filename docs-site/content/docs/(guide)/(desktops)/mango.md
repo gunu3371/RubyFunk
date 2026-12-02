@@ -29,7 +29,7 @@ against 0.18.6.
 Nothing is required: the host finds mango on every connect, so you don't export
 `MANGO_INSTANCE_SIGNATURE`.
 
-Leave `PUNKTFUNK_COMPOSITOR` unset: a pin turns off detection and session following. It accepts
+Leave `RUBYFUNK_COMPOSITOR` unset: a pin turns off detection and session following. It accepts
 `mango` if you need it. Every other option is in [Configuration](/docs/configuration).
 
 ## Start the host
@@ -37,8 +37,8 @@ Leave `PUNKTFUNK_COMPOSITOR` unset: a pin turns off detection and session follow
 Pick **mango** in your display manager, or run `mango` from a TTY. From inside that session:
 
 ```sh
-systemctl --user enable --now punktfunk-host
-journalctl --user -u punktfunk-host -f    # watch it start and print its fingerprint
+systemctl --user enable --now rubyfunk-host
+journalctl --user -u rubyfunk-host -f    # watch it start and print its fingerprint
 ```
 
 Open [the web console](/docs/web-console) to pair a [client](/docs/clients).
@@ -60,7 +60,7 @@ Open [the web console](/docs/web-console) to pair a [client](/docs/clients).
 ### "no running mango IPC socket"
 
 The host found no running mango for its user: it started outside your mango session, or
-`PUNKTFUNK_COMPOSITOR` pins mango while another desktop runs. Start the host from inside the
+`RUBYFUNK_COMPOSITOR` pins mango while another desktop runs. Start the host from inside the
 session, as above, and leave the pin unset.
 
 ### "This mango session can't be captured directly; the stream needs a GPU encoder" [#no-direct-capture]

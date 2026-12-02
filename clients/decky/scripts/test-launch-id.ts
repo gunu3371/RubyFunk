@@ -67,11 +67,11 @@ for (const id of [
 }
 
 for (const bin of [
-  "/usr/bin/punktfunk-client",
-  "/home/deck/.local/bin/punktfunk-client",
-  "/home/deck/.local/share/punktfunk/bin/punktfunk-gtk",
+  "/usr/bin/rubyfunk-client",
+  "/home/deck/.local/bin/rubyfunk-client",
+  "/home/deck/.local/share/rubyfunk/bin/rubyfunk-gtk",
   "/run/media/mmcblk0p1/apps/c++/client-1.2.3",
-  "/opt/punktfunk@1/bin/client",
+  "/opt/rubyfunk@1/bin/client",
 ]) {
   assert.equal(isSafeClientBin(bin), true, `real path refused: ${bin}`);
 }
@@ -110,22 +110,22 @@ console.log("launch id tests passed");
 
 // The options string: PF_REF first, the client path only when given, each extra in a fixed
 // order, and the wrapper behind %command% as a quoted argument.
-const runner = "/home/deck/homebrew/plugins/punktfunk/bin/punktfunkrun.sh";
+const runner = "/home/deck/homebrew/plugins/rubyfunk/bin/rubyfunkrun.sh";
 const tail = `%command% "${runner}"`;
 const host = "11111111-2222-4333-8444-555555555555";
 assert.equal(launchOptions(host, runner, "", {}), `PF_REF=${host} ${tail}`, "plain stream");
 assert.equal(
-  launchOptions(host, runner, "/usr/bin/punktfunk-client", {}),
-  `PF_REF=${host} PF_CLIENT_BIN=/usr/bin/punktfunk-client ${tail}`,
+  launchOptions(host, runner, "/usr/bin/rubyfunk-client", {}),
+  `PF_REF=${host} PF_CLIENT_BIN=/usr/bin/rubyfunk-client ${tail}`,
   "native client",
 );
 assert.equal(
-  launchOptions(host, runner, "/usr/bin/punktfunk-client", {
+  launchOptions(host, runner, "/usr/bin/rubyfunk-client", {
     profileId: "0a1b2c3d4e5f",
     gameId: "steam:570",
     presetId: "f5e4d3c2b1a0",
   }),
-  `PF_REF=${host} PF_CLIENT_BIN=/usr/bin/punktfunk-client PF_PRESET=f5e4d3c2b1a0 ` +
+  `PF_REF=${host} PF_CLIENT_BIN=/usr/bin/rubyfunk-client PF_PRESET=f5e4d3c2b1a0 ` +
     `PF_GAME=steam:570 PF_AS=0a1b2c3d4e5f ${tail}`,
   "every extra, in the wrapper's order",
 );
@@ -155,10 +155,10 @@ console.log("launch options tests passed");
 // A synced title of this device's library: the host binary rides as PF_HOST_BIN, every place
 // host_bin() finds one passes, and no library id ever rides the options.
 for (const bin of [
-  "/usr/bin/punktfunk-host",
-  "/home/deck/punktfunk/target-steamos/release/punktfunk-host",
-  "/var/lib/extensions/punktfunk/usr/bin/punktfunk-host",
-  "/home/deck/.local/bin/punktfunk-host",
+  "/usr/bin/rubyfunk-host",
+  "/home/deck/rubyfunk/target-steamos/release/rubyfunk-host",
+  "/var/lib/extensions/rubyfunk/usr/bin/rubyfunk-host",
+  "/home/deck/.local/bin/rubyfunk-host",
 ]) {
   assert.equal(
     localLaunchOptions(runner, bin),
@@ -166,8 +166,8 @@ for (const bin of [
     `host binary ${bin}`,
   );
 }
-for (const bin of ["", "punktfunk-host", "/home/deck/my games/punktfunk-host", "/a;id", "/a$(id)"]) {
+for (const bin of ["", "rubyfunk-host", "/home/deck/my games/rubyfunk-host", "/a;id", "/a$(id)"]) {
   assert.throws(() => localLaunchOptions(runner, bin), /host path/, `unsafe host path ${JSON.stringify(bin)}`);
 }
-assert.ok(!localLaunchOptions(runner, "/usr/bin/punktfunk-host").includes("PF_GAME"), "no library id");
+assert.ok(!localLaunchOptions(runner, "/usr/bin/rubyfunk-host").includes("PF_GAME"), "no library id");
 console.log("local launch options tests passed");

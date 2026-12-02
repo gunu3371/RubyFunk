@@ -1,16 +1,16 @@
 ---
 title: Developers
-description: Run Punktfunk from source in two terminals, see how it fits together, and pick where to change it or build on it.
+description: Run RubyFunk from source in two terminals, see how it fits together, and pick where to change it or build on it.
 ---
 
 import { Cards, Card } from 'fumadocs-ui/components/card'
 
-Punktfunk is a streaming stack you can read end to end: a host that turns a GPU frame into
+RubyFunk is a streaming stack you can read end to end: a host that turns a GPU frame into
 packets, one shared core that carries them, and clients that put them on a screen. Start here to
 run it from source, change it, or build on it. To install and stream instead, start at the
 [Quick start](/docs/quickstart).
 
-```mermaid The parts of Punktfunk and who talks to whom
+```mermaid The parts of RubyFunk and who talks to whom
 graph LR
   subgraph Clients
     NAT[Native apps]
@@ -27,7 +27,7 @@ graph LR
   EXT[Scripts and plugins] --> API
 ```
 
-The host and every native client link the same Rust crate, `punktfunk-core`, for the protocol.
+The host and every native client link the same Rust crate, `rubyfunk-core`, for the protocol.
 Everything that manages a host (the web console, the CLI, the tray, plugins) goes through its
 REST API.
 
@@ -39,14 +39,14 @@ frames, and the probe client checks every byte that arrives. You need Rust from
 [workspace packages](/docs/developers/build-from-source#workspace-prerequisites).
 
 ```sh
-git clone https://git.unom.io/unom/punktfunk.git && cd punktfunk
-cargo run -rp punktfunk-host -- punktfunk1-host --source synthetic --allow-tofu
+git clone https://github.com/gunu3371/RubyFunk.git && cd rubyfunk
+cargo run -rp rubyfunk-host -- rubyfunk1-host --source synthetic --allow-tofu
 ```
 
 In a second terminal:
 
 ```sh
-cargo run -rp punktfunk-probe -- --connect 127.0.0.1:9777
+cargo run -rp rubyfunk-probe -- --connect 127.0.0.1:9777
 ```
 
 That is the QUIC handshake, sealed video with error correction, and reassembly on the far side.
@@ -86,10 +86,10 @@ files you never touched.
 
 | You want | Build | Already out there |
 |---|---|---|
-| A client for another device | A front-end over the C ABI, or over `punktfunk-core` in Rust | The browser, LG webOS, Nintendo Switch and PlayStation 5 clients, each in its own repository |
+| A client for another device | A front-end over the C ABI, or over `rubyfunk-core` in Rust | The browser, LG webOS, Nintendo Switch and PlayStation 5 clients, each in its own repository |
 | Games from another launcher in every client's library | A library plugin | [Steam](https://git.unom.io/unom/punktfunk-plugin-steam), [ROM Manager](https://git.unom.io/unom/punktfunk-plugin-rom-manager) |
 | Covers and details for every game | A metadata plugin | [SteamGridDB](https://git.unom.io/unom/punktfunk-plugin-steamgriddb) |
-| Something to happen when a device connects or a game starts | A script on the event stream | [`sdk/examples`](https://git.unom.io/unom/punktfunk/src/branch/main/sdk/examples) |
+| Something to happen when a device connects or a game starts | A script on the event stream | [`sdk/examples`](https://github.com/gunu3371/RubyFunk/blob/main/sdk/examples) |
 
 ## Before you start
 

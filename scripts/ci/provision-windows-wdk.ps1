@@ -10,7 +10,7 @@
 # Invoked by scripts/ci/ensure-windows-toolchain.ps1, the shared self-provision step the Windows
 # CI workflows that need a toolchain run at job start (windows-drivers.yml, windows-client.yml,
 # windows-host.yml), on top of the generic runner unom/infra provisions (windows-runner/) and
-# provision-windows-punktfunk-extras.ps1's ARM64-target layer. Run as the
+# provision-windows-rubyfunk-extras.ps1's ARM64-target layer. Run as the
 # runner's account (SYSTEM) with admin rights.
 [CmdletBinding()]
 param(

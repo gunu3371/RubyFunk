@@ -6,7 +6,7 @@
 //! The host's screen echo is a reason code this app words itself ([`screen_wish_line`]).
 //! `clients/shared/host-text-vectors.json` pins the sentences for the Kotlin and Swift copies.
 
-use punktfunk_core::quic::v2::hello::{RoleReason, ScreenWish};
+use rubyfunk_core::quic::v2::hello::{RoleReason, ScreenWish};
 
 /// What a host may ask this app to say: its API errors, seat lines, launch verdicts and
 /// refusals. Any other message is the app's own.

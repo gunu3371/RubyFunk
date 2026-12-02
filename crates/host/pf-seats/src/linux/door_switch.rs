@@ -1,8 +1,8 @@
-//! Switching the door on and off: the root verb `punktfunk-seats door on|off|ports <user>`,
+//! Switching the door on and off: the root verb `rubyfunk-seats door on|off|ports <user>`,
 //! which `door-helper` runs.
 //!
 //! With the door off, the box's host runs as the owner. With the door on, it runs as the
-//! `punktfunk` system user and the owner plays on a seat. A switch moves the box's identity,
+//! `rubyfunk` system user and the owner plays on a seat. A switch moves the box's identity,
 //! pairing store and console password between the owner's folder and the door's directory, and
 //! starts or stops the door's units. [`admit`] decides who may switch now, [`port_lines`] which
 //! of the owner's port settings the door takes, and [`main`] runs the switch. It needs no running
@@ -29,9 +29,9 @@ use std::path::{Path, PathBuf};
 
 /// The keys the door takes from the owner's files, in the order it writes them.
 const PORT_KEYS: [&str; 3] = [
-    "PUNKTFUNK_MGMT_BIND",
-    "PUNKTFUNK_NATIVE_PORT",
-    "PUNKTFUNK_UI_BIND",
+    "RUBYFUNK_MGMT_BIND",
+    "RUBYFUNK_NATIVE_PORT",
+    "RUBYFUNK_UI_BIND",
 ];
 
 /// The most [`ports`] reads: the owner's two env files, theirs to make any size.
@@ -167,19 +167,19 @@ fn ports(input: impl Read, to: &Path) -> Result<(), BackendError> {
 }
 
 /// The door's directory. `install -d` makes it; only the door opens a path inside it.
-const BOX_DIR: &str = "/var/lib/punktfunk";
+const BOX_DIR: &str = "/var/lib/rubyfunk";
 /// Held for a whole on or off. `ports` runs inside the door's start, which an on waits for while
 /// it holds this lock, so `ports` never takes it.
-const LOCK: &str = "/run/punktfunk-door.lock";
-const DOOR: &str = "punktfunk";
-/// The door's primary group. Never `punktfunk`, which owns the usbip attach nodes and passes
+const LOCK: &str = "/run/rubyfunk-door.lock";
+const DOOR: &str = "rubyfunk";
+/// The door's primary group. Never `rubyfunk`, which owns the usbip attach nodes and passes
 /// pf-dm-helper: the door opens no device.
-const DOOR_GROUP: &str = "punktfunk-door";
+const DOOR_GROUP: &str = "rubyfunk-door";
 /// The shared games folder's group; the owner's Steam moves games into it at their next login.
-const GAMES_GROUP: &str = "punktfunk-games";
-const SEATS_UNIT: &str = "punktfunk-seats.service";
-const DOOR_UNIT: &str = "punktfunk-door.service";
-const WEB_DOOR_UNIT: &str = "punktfunk-web-door.service";
+const GAMES_GROUP: &str = "rubyfunk-games";
+const SEATS_UNIT: &str = "rubyfunk-seats.service";
+const DOOR_UNIT: &str = "rubyfunk-door.service";
+const WEB_DOOR_UNIT: &str = "rubyfunk-web-door.service";
 /// What the box's host keeps: identity, id, pairings, profiles, the console's password hash and
 /// what seals its sessions, so a signed-in console stays signed in across a switch. `profiles/`
 /// holds the avatars. The display policy and the hooks stay the owner's host's.
@@ -187,15 +187,15 @@ const FILES: [&str; 8] = [
     "native-cert.pem",
     "native-key.pem",
     "uniqueid",
-    "punktfunk1-paired.json",
+    "rubyfunk1-paired.json",
     "profiles.json",
     "web-password",
     "web-session-key",
     "web-session-epoch",
 ];
 /// SteamOS keeps the console's password in `web.env`, beside its session secret and bind.
-const PASSWORD_LINE: &str = "^[[:space:]]*PUNKTFUNK_UI_PASSWORD(_HASH)?=";
-const SECRET_LINE: &str = "^[[:space:]]*PUNKTFUNK_UI_SECRET=";
+const PASSWORD_LINE: &str = "^[[:space:]]*RUBYFUNK_UI_PASSWORD(_HASH)?=";
+const SECRET_LINE: &str = "^[[:space:]]*RUBYFUNK_UI_SECRET=";
 /// The value root hands back from the door's `web-password`: bare shell-safe characters, or
 /// single quotes with no quote inside. The owner's console loads the file as an environment
 /// file and SteamOS sources it in a shell, so no other variable and no shell syntax comes back.
@@ -203,7 +203,7 @@ const SAFE_VALUE: &str = "=([A-Za-z0-9_.,:=+/@%^-]{0,255}|'[^'[:cntrl:]]{0,255}'
 
 /// `grep -E`'s pattern for the lines of `keys`, an alternation, that carry a [`SAFE_VALUE`].
 fn safe_pattern(keys: &str) -> String {
-    format!("^[[:blank:]]*PUNKTFUNK_UI_({keys}){SAFE_VALUE}")
+    format!("^[[:blank:]]*RUBYFUNK_UI_({keys}){SAFE_VALUE}")
 }
 
 /// Root's `grep` over the door's bytes for [`safe_pattern`]'s lines of `keys`.
@@ -244,7 +244,7 @@ mod hands {
 
         /// The owner's config folder under `home`.
         pub(super) fn config(home: &Path) -> Self {
-            Theirs(home.join(".config/punktfunk"))
+            Theirs(home.join(".config/rubyfunk"))
         }
 
         pub(super) fn join(&self, name: &str) -> Self {
@@ -835,7 +835,7 @@ struct Door {
     seats: String,
 }
 
-/// `punktfunk-seats door on|off <user>` and `door ports`: the switch, as root, with the refusals,
+/// `rubyfunk-seats door on|off <user>` and `door ports`: the switch, as root, with the refusals,
 /// lines and exit codes `door-helper` has. Returns the exit code.
 pub fn main(args: &[String]) -> u8 {
     let verb = args.first().map_or("", String::as_str);
@@ -849,9 +849,9 @@ pub fn main(args: &[String]) -> u8 {
     let seats = match std::env::current_exe().map(|p| p.into_os_string().into_string()) {
         Ok(Ok(seats)) => seats,
         Ok(Err(path)) => {
-            return die(&format!("find punktfunk-seats: {}", path.to_string_lossy())).0;
+            return die(&format!("find rubyfunk-seats: {}", path.to_string_lossy())).0;
         }
-        Err(e) => return die(&format!("find punktfunk-seats: {e}")).0,
+        Err(e) => return die(&format!("find rubyfunk-seats: {e}")).0,
     };
     let door = Door {
         state: super::STATE_DIR.into(),
@@ -1068,8 +1068,8 @@ impl Door {
         undo.disarm();
         // The box's ports are the door's from here, so the user's console and host leave them
         // first. The host restarts on the owner row's contract: its own ports, the box's identity.
-        status(owner.ctl(&["stop", "punktfunk-web.service"]));
-        status(owner.ctl(&["try-restart", "punktfunk-host.service"]));
+        status(owner.ctl(&["stop", "rubyfunk-web.service"]));
+        status(owner.ctl(&["try-restart", "rubyfunk-host.service"]));
         must(&[Cmd::root(&[
             "systemctl",
             "restart",
@@ -1148,10 +1148,10 @@ impl Door {
         held &= unwire(&[WEB_DOOR_UNIT, DOOR_UNIT, SEATS_UNIT]);
         // A contract that stays would bring their host back as the box's.
         if unbound && let Some(owner) = owner {
-            status(owner.ctl(&["try-restart", "punktfunk-host.service"]));
+            status(owner.ctl(&["try-restart", "rubyfunk-host.service"]));
             // Their console comes back only if it was theirs to begin with.
-            if ok(owner.ctl(&["is-enabled", "--quiet", "punktfunk-web.service"])) {
-                status(owner.ctl(&["start", "punktfunk-web.service"]));
+            if ok(owner.ctl(&["is-enabled", "--quiet", "rubyfunk-web.service"])) {
+                status(owner.ctl(&["start", "rubyfunk-web.service"]));
             }
         }
         held && unbound
@@ -1258,7 +1258,7 @@ mod tests {
         }
     }
 
-    /// `switchable` over a fixed box: alice and bob in `punktfunk-update`, carol who left it,
+    /// `switchable` over a fixed box: alice and bob in `rubyfunk-update`, carol who left it,
     /// dave gone from a box whose accounts are all local, erin behind a directory service.
     fn look(name: &str, on: bool) -> Result<Switchable, BackendError> {
         super::super::accounts::check_name(name)?;
@@ -1395,84 +1395,84 @@ mod tests {
         let rows: [(&str, &[u8], &str); 24] = [
             (
                 "the three keys, in the door's order (9c97fefed)",
-                b"PUNKTFUNK_UI_BIND=127.0.0.1:47990\nPUNKTFUNK_NATIVE_PORT=48000\nPUNKTFUNK_MGMT_BIND=0.0.0.0:48001\n",
-                "PUNKTFUNK_MGMT_BIND=0.0.0.0:48001\nPUNKTFUNK_NATIVE_PORT=48000\nPUNKTFUNK_UI_BIND=127.0.0.1:47990\n",
+                b"RUBYFUNK_UI_BIND=127.0.0.1:47990\nRUBYFUNK_NATIVE_PORT=48000\nRUBYFUNK_MGMT_BIND=0.0.0.0:48001\n",
+                "RUBYFUNK_MGMT_BIND=0.0.0.0:48001\nRUBYFUNK_NATIVE_PORT=48000\nRUBYFUNK_UI_BIND=127.0.0.1:47990\n",
             ),
             (
                 "no other key",
-                b"PUNKTFUNK_LOG=debug\nRUST_LOG=trace\nPUNKTFUNK_NATIVE_PORT=48000\nPUNKTFUNK_UI_PASSWORD=x\n",
-                "PUNKTFUNK_NATIVE_PORT=48000\n",
+                b"RUBYFUNK_LOG=debug\nRUST_LOG=trace\nRUBYFUNK_NATIVE_PORT=48000\nRUBYFUNK_UI_PASSWORD=x\n",
+                "RUBYFUNK_NATIVE_PORT=48000\n",
             ),
             (
                 "the last line wins",
-                b"PUNKTFUNK_NATIVE_PORT=48000\nPUNKTFUNK_NATIVE_PORT=49000\n",
-                "PUNKTFUNK_NATIVE_PORT=49000\n",
+                b"RUBYFUNK_NATIVE_PORT=48000\nRUBYFUNK_NATIVE_PORT=49000\n",
+                "RUBYFUNK_NATIVE_PORT=49000\n",
             ),
             (
                 "a dropped last line drops the key",
-                b"PUNKTFUNK_NATIVE_PORT=48000\nPUNKTFUNK_NATIVE_PORT=48 000\n",
+                b"RUBYFUNK_NATIVE_PORT=48000\nRUBYFUNK_NATIVE_PORT=48 000\n",
                 "",
             ),
             (
                 "an empty last line drops the key",
-                b"PUNKTFUNK_NATIVE_PORT=48000\nPUNKTFUNK_NATIVE_PORT=\n",
+                b"RUBYFUNK_NATIVE_PORT=48000\nRUBYFUNK_NATIVE_PORT=\n",
                 "",
             ),
-            ("double quotes off", b"PUNKTFUNK_NATIVE_PORT=\"48000\"\n", "PUNKTFUNK_NATIVE_PORT=48000\n"),
-            ("single quotes off", b"PUNKTFUNK_MGMT_BIND='[::1]:48001'\n", "PUNKTFUNK_MGMT_BIND=[::1]:48001\n"),
-            ("one pair only", b"PUNKTFUNK_NATIVE_PORT=\"\"48000\"\"\n", ""),
-            ("quotes that don't match stay", b"PUNKTFUNK_NATIVE_PORT=\"48000'\n", ""),
-            ("a lone quote", b"PUNKTFUNK_NATIVE_PORT=\"\n", ""),
-            ("empty quotes are an empty value", b"PUNKTFUNK_NATIVE_PORT=\"\"\n", ""),
+            ("double quotes off", b"RUBYFUNK_NATIVE_PORT=\"48000\"\n", "RUBYFUNK_NATIVE_PORT=48000\n"),
+            ("single quotes off", b"RUBYFUNK_MGMT_BIND='[::1]:48001'\n", "RUBYFUNK_MGMT_BIND=[::1]:48001\n"),
+            ("one pair only", b"RUBYFUNK_NATIVE_PORT=\"\"48000\"\"\n", ""),
+            ("quotes that don't match stay", b"RUBYFUNK_NATIVE_PORT=\"48000'\n", ""),
+            ("a lone quote", b"RUBYFUNK_NATIVE_PORT=\"\n", ""),
+            ("empty quotes are an empty value", b"RUBYFUNK_NATIVE_PORT=\"\"\n", ""),
             (
                 "blanks around the key and the value, and a CR",
-                b" \tPUNKTFUNK_NATIVE_PORT \t= 48000 \r\n",
-                "PUNKTFUNK_NATIVE_PORT=48000\n",
+                b" \tRUBYFUNK_NATIVE_PORT \t= 48000 \r\n",
+                "RUBYFUNK_NATIVE_PORT=48000\n",
             ),
             (
                 "blanks outside the quotes go, inside they stay",
-                b"PUNKTFUNK_NATIVE_PORT= \"48000\" \nPUNKTFUNK_UI_BIND=\" 127.0.0.1:47990\"\n",
-                "PUNKTFUNK_NATIVE_PORT=48000\n",
+                b"RUBYFUNK_NATIVE_PORT= \"48000\" \nRUBYFUNK_UI_BIND=\" 127.0.0.1:47990\"\n",
+                "RUBYFUNK_NATIVE_PORT=48000\n",
             ),
             (
                 "VT and FF are blanks",
-                b"\x0bPUNKTFUNK_NATIVE_PORT\x0c=\x0b48000\x0c\n",
-                "PUNKTFUNK_NATIVE_PORT=48000\n",
+                b"\x0bRUBYFUNK_NATIVE_PORT\x0c=\x0b48000\x0c\n",
+                "RUBYFUNK_NATIVE_PORT=48000\n",
             ),
             (
                 "address characters",
-                b"PUNKTFUNK_MGMT_BIND=fe80::1%eth0\nPUNKTFUNK_UI_BIND=box-1.lan_x:47990\n",
-                "PUNKTFUNK_MGMT_BIND=fe80::1%eth0\nPUNKTFUNK_UI_BIND=box-1.lan_x:47990\n",
+                b"RUBYFUNK_MGMT_BIND=fe80::1%eth0\nRUBYFUNK_UI_BIND=box-1.lan_x:47990\n",
+                "RUBYFUNK_MGMT_BIND=fe80::1%eth0\nRUBYFUNK_UI_BIND=box-1.lan_x:47990\n",
             ),
             (
                 "anything else drops the line",
-                b"PUNKTFUNK_NATIVE_PORT=$(reboot)\nPUNKTFUNK_MGMT_BIND=0.0.0.0:48001 # lan\nPUNKTFUNK_UI_BIND=a=b\n",
+                b"RUBYFUNK_NATIVE_PORT=$(reboot)\nRUBYFUNK_MGMT_BIND=0.0.0.0:48001 # lan\nRUBYFUNK_UI_BIND=a=b\n",
                 "",
             ),
-            ("a byte past ASCII drops the line", "PUNKTFUNK_UI_BIND=b\u{fc}:1\n".as_bytes(), ""),
+            ("a byte past ASCII drops the line", "RUBYFUNK_UI_BIND=b\u{fc}:1\n".as_bytes(), ""),
             (
                 "only a line that is the key",
-                b"export PUNKTFUNK_NATIVE_PORT=1\n#PUNKTFUNK_NATIVE_PORT=2\nPUNKTFUNK_NATIVE_PORTS=3\npunktfunk_native_port=4\nPUNKTFUNK NATIVE_PORT=5\n",
+                b"export RUBYFUNK_NATIVE_PORT=1\n#RUBYFUNK_NATIVE_PORT=2\nRUBYFUNK_NATIVE_PORTS=3\nrubyfunk_native_port=4\nRUBYFUNK NATIVE_PORT=5\n",
                 "",
             ),
             (
                 "web.env is read after host.env (9c97fefed)",
-                b"PUNKTFUNK_UI_BIND=0.0.0.0:47990\nPUNKTFUNK_UI_BIND=127.0.0.1:47990\n",
-                "PUNKTFUNK_UI_BIND=127.0.0.1:47990\n",
+                b"RUBYFUNK_UI_BIND=0.0.0.0:47990\nRUBYFUNK_UI_BIND=127.0.0.1:47990\n",
+                "RUBYFUNK_UI_BIND=127.0.0.1:47990\n",
             ),
             (
                 "web.env without host.env",
-                b"PUNKTFUNK_UI_PASSWORD_HASH=x\nPUNKTFUNK_UI_BIND=127.0.0.1:47990\n",
-                "PUNKTFUNK_UI_BIND=127.0.0.1:47990\n",
+                b"RUBYFUNK_UI_PASSWORD_HASH=x\nRUBYFUNK_UI_BIND=127.0.0.1:47990\n",
+                "RUBYFUNK_UI_BIND=127.0.0.1:47990\n",
             ),
             (
                 "a host.env without its last newline joins web.env's first line",
-                b"PUNKTFUNK_NATIVE_PORT=48000PUNKTFUNK_UI_BIND=127.0.0.1:47990\n",
+                b"RUBYFUNK_NATIVE_PORT=48000RUBYFUNK_UI_BIND=127.0.0.1:47990\n",
                 "",
             ),
-            ("a last line without a newline", b"PUNKTFUNK_NATIVE_PORT=48000", "PUNKTFUNK_NATIVE_PORT=48000\n"),
+            ("a last line without a newline", b"RUBYFUNK_NATIVE_PORT=48000", "RUBYFUNK_NATIVE_PORT=48000\n"),
             ("nothing, an empty file", b"", ""),
-            ("a NUL anywhere: grep passes no line", b"PUNKTFUNK_NATIVE_PORT=48000\n\0\n", ""),
+            ("a NUL anywhere: grep passes no line", b"RUBYFUNK_NATIVE_PORT=48000\n\0\n", ""),
         ];
         for (row, input, want) in rows {
             assert_eq!(port_lines(input), want, "{row}");
@@ -1485,7 +1485,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let to = dir.path().join("host.env");
-        let kept = "PUNKTFUNK_NATIVE_PORT=48000\n";
+        let kept = "RUBYFUNK_NATIVE_PORT=48000\n";
         ports(kept.as_bytes(), &to).unwrap();
         assert_eq!(std::fs::read_to_string(&to).unwrap(), kept);
         let mode = std::fs::metadata(&to).unwrap().permissions().mode();
@@ -1537,20 +1537,17 @@ mod tests {
     }
 
     const ALL_HAS: [&str; 3] = [
-        "passwd punktfunk",
-        "group punktfunk-door",
-        "group punktfunk-games",
+        "passwd rubyfunk",
+        "group rubyfunk-door",
+        "group rubyfunk-games",
     ];
     const ALICE: [(&str, &str); 9] = [
         ("native-cert.pem", "cert-alice"),
         ("native-key.pem", "key-alice"),
         ("uniqueid", "id-alice"),
-        ("web-password", "PUNKTFUNK_UI_PASSWORD_HASH=alice-1"),
+        ("web-password", "RUBYFUNK_UI_PASSWORD_HASH=alice-1"),
         ("host-settings.json", "{\"alice\":1}"),
-        (
-            "host.env",
-            "PUNKTFUNK_NATIVE_PORT=48100\nPUNKTFUNK_LOG=debug",
-        ),
+        ("host.env", "RUBYFUNK_NATIVE_PORT=48100\nRUBYFUNK_LOG=debug"),
         ("profiles/alice.png", "png-alice"),
         ("profiles/a b.png", "png-ab"),
         ("profiles/c%d.png", "png-cd"),
@@ -1559,16 +1556,16 @@ mod tests {
         ("native-cert.pem", "cert-door"),
         ("native-key.pem", "key-door"),
         ("uniqueid", "id-door"),
-        ("punktfunk1-paired.json", "[]"),
+        ("rubyfunk1-paired.json", "[]"),
         (
             "web-password",
-            "PUNKTFUNK_UI_PASSWORD_HASH=door-1\nPUNKTFUNK_UI_SECRET=s-1\nPUNKTFUNK_UI_PASSWORD_HASH=door-2",
+            "RUBYFUNK_UI_PASSWORD_HASH=door-1\nRUBYFUNK_UI_SECRET=s-1\nRUBYFUNK_UI_PASSWORD_HASH=door-2",
         ),
         ("web-session-epoch", "7"),
         ("profiles/alice.png", "png-door"),
         ("profiles/c%d.png", "png-cd"),
     ];
-    const STEAMOS_WEB_ENV: &str = "PUNKTFUNK_UI_BIND=127.0.0.1:47990\nPUNKTFUNK_UI_PASSWORD_HASH=alice-1\n  PUNKTFUNK_UI_SECRET=s-1\nPUNKTFUNK_LOG=debug";
+    const STEAMOS_WEB_ENV: &str = "RUBYFUNK_UI_BIND=127.0.0.1:47990\nRUBYFUNK_UI_PASSWORD_HASH=alice-1\n  RUBYFUNK_UI_SECRET=s-1\nRUBYFUNK_LOG=debug";
 
     fn world(has: &[&str], active: bool) -> World {
         World {
@@ -1623,7 +1620,7 @@ mod tests {
         world.home = "/home/bob";
         world.owner = vec![("uniqueid", "id-bob"), ("profiles.json", "{\"bob\":1}")];
         world.door = vec![("door-on", "")];
-        world.door_gid = "punktfunk";
+        world.door_gid = "rubyfunk";
         Scenario {
             record: Some("dave"),
             mark: true,
@@ -1655,7 +1652,7 @@ mod tests {
         let mut world = world(&ALL_HAS, true);
         world.owner = vec![(
             "web.env",
-            "PUNKTFUNK_UI_BIND=127.0.0.1:47990\nPUNKTFUNK_UI_PASSWORD_HASH=alice-1\nPUNKTFUNK_UI_SECRET=s-1",
+            "RUBYFUNK_UI_BIND=127.0.0.1:47990\nRUBYFUNK_UI_PASSWORD_HASH=alice-1\nRUBYFUNK_UI_SECRET=s-1",
         )];
         world.door = DOOR_FILES.to_vec();
         Scenario {
@@ -1679,10 +1676,10 @@ mod tests {
     fn ports_owner() -> Scenario {
         let mut world = world(&ALL_HAS, true);
         world.owner = vec![
-            ("host.env", "PUNKTFUNK_NATIVE_PORT=48100"),
-            ("web.env", "PUNKTFUNK_UI_BIND=127.0.0.1:47990"),
+            ("host.env", "RUBYFUNK_NATIVE_PORT=48100"),
+            ("web.env", "RUBYFUNK_UI_BIND=127.0.0.1:47990"),
         ];
-        world.door = vec![("host.env", "PUNKTFUNK_MGMT_BIND=0.0.0.0:48001")];
+        world.door = vec![("host.env", "RUBYFUNK_MGMT_BIND=0.0.0.0:48001")];
         Scenario {
             record: Some("alice"),
             port_file: true,
@@ -1693,8 +1690,8 @@ mod tests {
     /// The first door start since the port file: the box directory still holds the last copy.
     fn ports_legacy() -> Scenario {
         let mut world = world(&ALL_HAS, true);
-        world.owner = vec![("host.env", "PUNKTFUNK_NATIVE_PORT=48100")];
-        world.door = vec![("host.env", "PUNKTFUNK_MGMT_BIND=0.0.0.0:48001")];
+        world.owner = vec![("host.env", "RUBYFUNK_NATIVE_PORT=48100")];
+        world.door = vec![("host.env", "RUBYFUNK_MGMT_BIND=0.0.0.0:48001")];
         Scenario {
             record: Some("alice"),
             ..scenario("ports", "", world)
@@ -1703,7 +1700,7 @@ mod tests {
 
     fn ports_gone() -> Scenario {
         let mut world = world(&ALL_HAS, true);
-        world.door = vec![("host.env", "PUNKTFUNK_MGMT_BIND=0.0.0.0:48001")];
+        world.door = vec![("host.env", "RUBYFUNK_MGMT_BIND=0.0.0.0:48001")];
         Scenario {
             record: Some("dave"),
             ..scenario("ports", "", world)
@@ -1756,11 +1753,11 @@ mod tests {
                 }
                 ("runuser", ["-u", _, "--", command @ ..]) => self.by(command),
                 ("tail", _) => {
-                    let lines = self.tree("/var/lib/punktfunk/web-password").unwrap_or("");
+                    let lines = self.tree("/var/lib/rubyfunk/web-password").unwrap_or("");
                     let last = lines.lines().rev().find(|l| {
                         let l = l.trim_start();
-                        l.starts_with("PUNKTFUNK_UI_PASSWORD=")
-                            || l.starts_with("PUNKTFUNK_UI_PASSWORD_HASH=")
+                        l.starts_with("RUBYFUNK_UI_PASSWORD=")
+                            || l.starts_with("RUBYFUNK_UI_PASSWORD_HASH=")
                     });
                     (0, last.map(|l| format!("{l}\n")).unwrap_or_default())
                 }
@@ -1793,7 +1790,7 @@ mod tests {
 
         /// Which folder `path` is in, and its name there.
         fn rel<'p>(&self, path: &'p str) -> (bool, &'p str) {
-            let own = format!("{}/.config/punktfunk", self.home);
+            let own = format!("{}/.config/rubyfunk", self.home);
             match path.strip_prefix(&own) {
                 Some(rel) => (true, rel.trim_start_matches('/')),
                 None => (
@@ -1866,14 +1863,14 @@ mod tests {
             std::fs::create_dir(state.join("library")).unwrap();
         }
         if scenario.port_file {
-            std::fs::write(state.join("host.env"), "PUNKTFUNK_NATIVE_PORT=1\n").unwrap();
+            std::fs::write(state.join("host.env"), "RUBYFUNK_NATIVE_PORT=1\n").unwrap();
         }
         let path = |p: PathBuf| p.into_os_string().into_string().unwrap();
         let door = Door {
             state: path(state.clone()),
             lock: path(dir.path().join("lock")),
             contracts: path(dir.path().join("run")),
-            seats: "punktfunk-seats".into(),
+            seats: "rubyfunk-seats".into(),
         };
         let world = Rc::new(scenario.world);
         let fake = Rc::clone(&world);
@@ -1886,7 +1883,7 @@ mod tests {
             .into_iter()
             .map(|c| {
                 c.replace(&door.state, STATE)
-                    .replace(&door.contracts, "/run/punktfunk/seats")
+                    .replace(&door.contracts, "/run/rubyfunk/seats")
             })
             .collect();
         let read = |name| std::fs::read_to_string(state.join(name)).ok();
@@ -1903,7 +1900,7 @@ mod tests {
         }
     }
 
-    const STATE: &str = "/var/lib/punktfunk-seats";
+    const STATE: &str = "/var/lib/rubyfunk-seats";
 
     /// A recorded table, with this machine's `nologin` where the recording's machine had its own.
     fn recorded(table: &[&str]) -> Vec<String> {
@@ -1944,23 +1941,23 @@ mod tests {
         use std::io::Write as _;
         use std::process::{Command, Stdio};
         let rows = [
-            ("PUNKTFUNK_UI_PASSWORD=Ab3dEf9hIjKlMnOpQrSt", true),
+            ("RUBYFUNK_UI_PASSWORD=Ab3dEf9hIjKlMnOpQrSt", true),
             (
-                "PUNKTFUNK_UI_PASSWORD_HASH='$argon2id$v=19$m=65536,t=2,p=1$c2FsdA$aGFzaA+/='",
+                "RUBYFUNK_UI_PASSWORD_HASH='$argon2id$v=19$m=65536,t=2,p=1$c2FsdA$aGFzaA+/='",
                 true,
             ),
-            ("  PUNKTFUNK_UI_SECRET=s3cret \t", true),
-            ("LD_PRELOAD=/var/lib/punktfunk/x.so", false),
-            ("PUNKTFUNK_UI_BIND=0.0.0.0", false),
-            ("PUNKTFUNK_UI_PASSWORD_EXTRA=1", false),
-            ("PUNKTFUNK_UI_PASSWORD_HASH=x;touch /tmp/planted", false),
-            ("PUNKTFUNK_UI_PASSWORD=$(id)", false),
-            ("PUNKTFUNK_UI_PASSWORD=`id`", false),
-            ("PUNKTFUNK_UI_PASSWORD=a b", false),
-            ("PUNKTFUNK_UI_PASSWORD=\"$(id)\"", false),
-            ("PUNKTFUNK_UI_PASSWORD='a' LD_PRELOAD=x", false),
-            ("PUNKTFUNK_UI_PASSWORD='a'\\''b'", false),
-            ("PUNKTFUNK_UI_PASSWORD='a\u{1}b'", false),
+            ("  RUBYFUNK_UI_SECRET=s3cret \t", true),
+            ("LD_PRELOAD=/var/lib/rubyfunk/x.so", false),
+            ("RUBYFUNK_UI_BIND=0.0.0.0", false),
+            ("RUBYFUNK_UI_PASSWORD_EXTRA=1", false),
+            ("RUBYFUNK_UI_PASSWORD_HASH=x;touch /tmp/planted", false),
+            ("RUBYFUNK_UI_PASSWORD=$(id)", false),
+            ("RUBYFUNK_UI_PASSWORD=`id`", false),
+            ("RUBYFUNK_UI_PASSWORD=a b", false),
+            ("RUBYFUNK_UI_PASSWORD=\"$(id)\"", false),
+            ("RUBYFUNK_UI_PASSWORD='a' LD_PRELOAD=x", false),
+            ("RUBYFUNK_UI_PASSWORD='a'\\''b'", false),
+            ("RUBYFUNK_UI_PASSWORD='a\u{1}b'", false),
         ];
         let input: String = rows.iter().map(|(line, _)| format!("{line}\n")).collect();
         let mut grep = Command::new("grep")
@@ -2005,19 +2002,19 @@ mod tests {
                 "the owner's, over the last copy",
                 ports_owner,
                 PORTS,
-                Some("PUNKTFUNK_NATIVE_PORT=48100\nPUNKTFUNK_UI_BIND=127.0.0.1:47990\n"),
+                Some("RUBYFUNK_NATIVE_PORT=48100\nRUBYFUNK_UI_BIND=127.0.0.1:47990\n"),
             ),
             (
                 "the box's legacy copy, then the owner's",
                 ports_legacy,
                 PORTS_LEGACY,
-                Some("PUNKTFUNK_NATIVE_PORT=48100\n"),
+                Some("RUBYFUNK_NATIVE_PORT=48100\n"),
             ),
             (
                 "a gone owner: the legacy copy only",
                 ports_gone,
                 PORTS_GONE,
-                Some("PUNKTFUNK_MGMT_BIND=0.0.0.0:48001\n"),
+                Some("RUBYFUNK_MGMT_BIND=0.0.0.0:48001\n"),
             ),
             ("no record: the account only", ports_none, PORTS_NONE, None),
         ];
@@ -2126,16 +2123,16 @@ mod tests {
     /// nothing moves, and the on is put back.
     #[test]
     fn a_take_whose_read_fails_replaces_nothing() {
-        let own = "/home/alice/.config/punktfunk/native-key.pem";
-        let theirs = "/var/lib/punktfunk/native-key.pem";
+        let own = "/home/alice/.config/rubyfunk/native-key.pem";
+        let theirs = "/var/lib/rubyfunk/native-key.pem";
         let mut scenario = on_fresh();
         scenario.world.fail_at = Some(nth(
             &switch(on_fresh()).calls,
             &format!("runuser -u alice -- cat -- {own}"),
         ));
         let ran = switch(scenario);
-        let drop = format!(r#"runuser -u punktfunk -- sh -c rm -f "$1.tmp" sh {theirs}"#);
-        let moved = format!(r#"runuser -u punktfunk -- sh -c mv -f "$1.tmp" "$1" sh {theirs}"#);
+        let drop = format!(r#"runuser -u rubyfunk -- sh -c rm -f "$1.tmp" sh {theirs}"#);
+        let moved = format!(r#"runuser -u rubyfunk -- sh -c mv -f "$1.tmp" "$1" sh {theirs}"#);
         assert!(ran.calls.contains(&drop), "{:#?}", ran.calls);
         assert!(!ran.calls.contains(&moved), "{:#?}", ran.calls);
         assert_eq!(
@@ -2150,7 +2147,7 @@ mod tests {
     #[test]
     fn an_on_cut_short_leaves_the_door_held() {
         let mut scenario = on_takeover();
-        let read = "runuser -u bob -- cat -- /home/bob/.config/punktfunk/profiles.json";
+        let read = "runuser -u bob -- cat -- /home/bob/.config/rubyfunk/profiles.json";
         scenario.world.fail_at = Some(nth(&switch(on_takeover()).calls, read));
         let ran = switch(scenario);
         assert_eq!(
@@ -2174,9 +2171,9 @@ mod tests {
         let fresh = recorded(ON_FRESH);
         let from = nth(
             &fresh,
-            "runuser -u alice -- test -f /home/alice/.config/punktfunk/native-cert.pem",
+            "runuser -u alice -- test -f /home/alice/.config/rubyfunk/native-cert.pem",
         );
-        let to = nth(&fresh, "systemctl enable punktfunk-seats.service");
+        let to = nth(&fresh, "systemctl enable rubyfunk-seats.service");
         let copy = &fresh[from - 1..to - 1];
         let copied = ran.calls.windows(copy.len()).any(|w| w == copy);
         assert!(copied, "{:#?}", ran.calls);
@@ -2222,7 +2219,7 @@ mod tests {
     /// the units off, the owner's host and console back.
     fn stand_down() -> Vec<String> {
         let all = recorded(OFF_OWNER);
-        let from = nth(&all, "systemctl is-active --quiet punktfunk-seats.service");
+        let from = nth(&all, "systemctl is-active --quiet rubyfunk-seats.service");
         all[from - 1..].to_vec()
     }
 
@@ -2230,9 +2227,9 @@ mod tests {
     /// mark and the hold, and leaves the door off and the owner's host back.
     #[test]
     fn a_give_whose_read_fails_replaces_nothing() {
-        let own = "/home/alice/.config/punktfunk/uniqueid";
+        let own = "/home/alice/.config/rubyfunk/uniqueid";
         let mut scenario = off_owner();
-        let read = "runuser -u punktfunk -- cat -- /var/lib/punktfunk/uniqueid";
+        let read = "runuser -u rubyfunk -- cat -- /var/lib/rubyfunk/uniqueid";
         scenario.world.fail_at = Some(nth(&switch(off_owner()).calls, read));
         let ran = switch(scenario);
         let drop = format!(r#"runuser -u alice -- sh -c rm -f "$1.tmp" sh {own}"#);
@@ -2253,18 +2250,18 @@ mod tests {
     /// goes from the box before theirs arrive. Over a gone owner, what they lack stays.
     #[test]
     fn a_first_on_drops_the_box_files_the_owner_lacks() {
-        let rm = |name: &str| format!("runuser -u punktfunk -- rm -f {BOX_DIR}/{name}");
-        let avatars = format!("runuser -u punktfunk -- rm -rf {BOX_DIR}/profiles");
+        let rm = |name: &str| format!("runuser -u rubyfunk -- rm -f {BOX_DIR}/{name}");
+        let avatars = format!("runuser -u rubyfunk -- rm -rf {BOX_DIR}/profiles");
         let mut stale = on_fresh();
         stale.world.door = vec![
-            ("punktfunk1-paired.json", "[\"carol's phone\"]"),
+            ("rubyfunk1-paired.json", "[\"carol's phone\"]"),
             ("web-session-key", "carol"),
             ("profiles/carol.png", "png-carol"),
         ];
         let ran = switch(stale);
         assert_eq!(ran.exit, 0);
         let lacks = [
-            "punktfunk1-paired.json",
+            "rubyfunk1-paired.json",
             "profiles.json",
             "web-session-key",
             "web-session-epoch",
@@ -2275,7 +2272,7 @@ mod tests {
             assert_eq!(lacks.contains(&name), !has, "{name}");
         }
         let emptied = nth(&ran.calls, &avatars);
-        let made = format!("runuser -u punktfunk -- mkdir -p -m 0700 {BOX_DIR}/profiles");
+        let made = format!("runuser -u rubyfunk -- mkdir -p -m 0700 {BOX_DIR}/profiles");
         assert!(emptied < nth(&ran.calls, &made), "{:#?}", ran.calls);
 
         let over_gone = switch(on_takeover());
@@ -2312,343 +2309,343 @@ mod tests {
     // hand-over's write and its move are separate calls.
     // A first on also removes the box files the owner lacks.
     const ON_FRESH: &[&str] = &[
-        "systemctl is-active --quiet punktfunk-seats.service",
-        "getent group punktfunk-door",
-        "groupadd --system punktfunk-door",
-        "getent passwd punktfunk",
-        "useradd --system --no-user-group --gid punktfunk-door --home-dir /var/lib/punktfunk --shell /usr/sbin/nologin punktfunk",
-        "install -d -m 0711 -o punktfunk -g punktfunk-door /var/lib/punktfunk",
-        "getent passwd punktfunk",
-        "getent group punktfunk-door",
-        "id -gn punktfunk",
-        "runuser -u punktfunk -- find /var/lib/punktfunk -xdev -user punktfunk ! -group punktfunk-door -exec chgrp -h punktfunk-door {} +",
-        "getent group punktfunk-games",
-        "groupadd --system punktfunk-games",
-        "usermod -aG punktfunk-games alice",
-        "install -d -m 0711 -o root -g root /var/lib/punktfunk-seats",
-        "getent passwd punktfunk",
-        "runuser -u punktfunk -- rm -f /var/lib/punktfunk/door-on",
-        "runuser -u alice -- test -f /home/alice/.config/punktfunk/native-cert.pem",
-        "runuser -u alice -- cat -- /home/alice/.config/punktfunk/native-cert.pem",
-        r#"runuser -u punktfunk -- sh -c umask 077; cat >"$1.tmp" sh /var/lib/punktfunk/native-cert.pem"#,
-        r#"runuser -u punktfunk -- sh -c mv -f "$1.tmp" "$1" sh /var/lib/punktfunk/native-cert.pem"#,
-        "runuser -u alice -- test -f /home/alice/.config/punktfunk/native-key.pem",
-        "runuser -u alice -- cat -- /home/alice/.config/punktfunk/native-key.pem",
-        r#"runuser -u punktfunk -- sh -c umask 077; cat >"$1.tmp" sh /var/lib/punktfunk/native-key.pem"#,
-        r#"runuser -u punktfunk -- sh -c mv -f "$1.tmp" "$1" sh /var/lib/punktfunk/native-key.pem"#,
-        "runuser -u alice -- test -f /home/alice/.config/punktfunk/uniqueid",
-        "runuser -u alice -- cat -- /home/alice/.config/punktfunk/uniqueid",
-        r#"runuser -u punktfunk -- sh -c umask 077; cat >"$1.tmp" sh /var/lib/punktfunk/uniqueid"#,
-        r#"runuser -u punktfunk -- sh -c mv -f "$1.tmp" "$1" sh /var/lib/punktfunk/uniqueid"#,
-        "runuser -u alice -- test -f /home/alice/.config/punktfunk/punktfunk1-paired.json",
-        "runuser -u punktfunk -- rm -f /var/lib/punktfunk/punktfunk1-paired.json",
-        "runuser -u alice -- test -f /home/alice/.config/punktfunk/profiles.json",
-        "runuser -u punktfunk -- rm -f /var/lib/punktfunk/profiles.json",
-        "runuser -u alice -- test -f /home/alice/.config/punktfunk/web-password",
-        "runuser -u alice -- cat -- /home/alice/.config/punktfunk/web-password",
-        r#"runuser -u punktfunk -- sh -c umask 077; cat >"$1.tmp" sh /var/lib/punktfunk/web-password"#,
-        r#"runuser -u punktfunk -- sh -c mv -f "$1.tmp" "$1" sh /var/lib/punktfunk/web-password"#,
-        "runuser -u alice -- test -f /home/alice/.config/punktfunk/web-session-key",
-        "runuser -u punktfunk -- rm -f /var/lib/punktfunk/web-session-key",
-        "runuser -u alice -- test -f /home/alice/.config/punktfunk/web-session-epoch",
-        "runuser -u punktfunk -- rm -f /var/lib/punktfunk/web-session-epoch",
-        "runuser -u alice -- test -f /home/alice/.config/punktfunk/host-settings.json",
-        "runuser -u alice -- cat -- /home/alice/.config/punktfunk/host-settings.json",
-        r#"runuser -u punktfunk -- sh -c umask 077; cat >"$1.tmp" sh /var/lib/punktfunk/host-settings.json"#,
-        r#"runuser -u punktfunk -- sh -c mv -f "$1.tmp" "$1" sh /var/lib/punktfunk/host-settings.json"#,
-        "runuser -u alice -- test -f /home/alice/.config/punktfunk/web.env",
-        "runuser -u punktfunk -- rm -rf /var/lib/punktfunk/profiles",
-        "runuser -u punktfunk -- mkdir -p -m 0700 /var/lib/punktfunk/profiles",
-        "runuser -u alice -- ls -1 -- /home/alice/.config/punktfunk/profiles",
-        "runuser -u alice -- test -f /home/alice/.config/punktfunk/profiles/a",
-        "runuser -u alice -- test -f /home/alice/.config/punktfunk/profiles/b.png",
-        "runuser -u alice -- test -f /home/alice/.config/punktfunk/profiles/alice.png",
-        "runuser -u alice -- cat -- /home/alice/.config/punktfunk/profiles/alice.png",
-        r#"runuser -u punktfunk -- sh -c umask 077; cat >"$1.tmp" sh /var/lib/punktfunk/profiles/alice.png"#,
-        r#"runuser -u punktfunk -- sh -c mv -f "$1.tmp" "$1" sh /var/lib/punktfunk/profiles/alice.png"#,
-        "systemctl enable punktfunk-seats.service",
-        "systemctl start punktfunk-seats.service",
-        "punktfunk-seats adopt-owner alice",
-        "systemctl enable punktfunk-door.service",
-        "systemctl enable punktfunk-web-door.service",
-        "runuser -u alice -- env XDG_RUNTIME_DIR=/run/user/1000 systemctl --user stop punktfunk-web.service",
-        "runuser -u alice -- env XDG_RUNTIME_DIR=/run/user/1000 systemctl --user try-restart punktfunk-host.service",
-        "systemctl restart punktfunk-door.service punktfunk-web-door.service",
+        "systemctl is-active --quiet rubyfunk-seats.service",
+        "getent group rubyfunk-door",
+        "groupadd --system rubyfunk-door",
+        "getent passwd rubyfunk",
+        "useradd --system --no-user-group --gid rubyfunk-door --home-dir /var/lib/rubyfunk --shell /usr/sbin/nologin rubyfunk",
+        "install -d -m 0711 -o rubyfunk -g rubyfunk-door /var/lib/rubyfunk",
+        "getent passwd rubyfunk",
+        "getent group rubyfunk-door",
+        "id -gn rubyfunk",
+        "runuser -u rubyfunk -- find /var/lib/rubyfunk -xdev -user rubyfunk ! -group rubyfunk-door -exec chgrp -h rubyfunk-door {} +",
+        "getent group rubyfunk-games",
+        "groupadd --system rubyfunk-games",
+        "usermod -aG rubyfunk-games alice",
+        "install -d -m 0711 -o root -g root /var/lib/rubyfunk-seats",
+        "getent passwd rubyfunk",
+        "runuser -u rubyfunk -- rm -f /var/lib/rubyfunk/door-on",
+        "runuser -u alice -- test -f /home/alice/.config/rubyfunk/native-cert.pem",
+        "runuser -u alice -- cat -- /home/alice/.config/rubyfunk/native-cert.pem",
+        r#"runuser -u rubyfunk -- sh -c umask 077; cat >"$1.tmp" sh /var/lib/rubyfunk/native-cert.pem"#,
+        r#"runuser -u rubyfunk -- sh -c mv -f "$1.tmp" "$1" sh /var/lib/rubyfunk/native-cert.pem"#,
+        "runuser -u alice -- test -f /home/alice/.config/rubyfunk/native-key.pem",
+        "runuser -u alice -- cat -- /home/alice/.config/rubyfunk/native-key.pem",
+        r#"runuser -u rubyfunk -- sh -c umask 077; cat >"$1.tmp" sh /var/lib/rubyfunk/native-key.pem"#,
+        r#"runuser -u rubyfunk -- sh -c mv -f "$1.tmp" "$1" sh /var/lib/rubyfunk/native-key.pem"#,
+        "runuser -u alice -- test -f /home/alice/.config/rubyfunk/uniqueid",
+        "runuser -u alice -- cat -- /home/alice/.config/rubyfunk/uniqueid",
+        r#"runuser -u rubyfunk -- sh -c umask 077; cat >"$1.tmp" sh /var/lib/rubyfunk/uniqueid"#,
+        r#"runuser -u rubyfunk -- sh -c mv -f "$1.tmp" "$1" sh /var/lib/rubyfunk/uniqueid"#,
+        "runuser -u alice -- test -f /home/alice/.config/rubyfunk/rubyfunk1-paired.json",
+        "runuser -u rubyfunk -- rm -f /var/lib/rubyfunk/rubyfunk1-paired.json",
+        "runuser -u alice -- test -f /home/alice/.config/rubyfunk/profiles.json",
+        "runuser -u rubyfunk -- rm -f /var/lib/rubyfunk/profiles.json",
+        "runuser -u alice -- test -f /home/alice/.config/rubyfunk/web-password",
+        "runuser -u alice -- cat -- /home/alice/.config/rubyfunk/web-password",
+        r#"runuser -u rubyfunk -- sh -c umask 077; cat >"$1.tmp" sh /var/lib/rubyfunk/web-password"#,
+        r#"runuser -u rubyfunk -- sh -c mv -f "$1.tmp" "$1" sh /var/lib/rubyfunk/web-password"#,
+        "runuser -u alice -- test -f /home/alice/.config/rubyfunk/web-session-key",
+        "runuser -u rubyfunk -- rm -f /var/lib/rubyfunk/web-session-key",
+        "runuser -u alice -- test -f /home/alice/.config/rubyfunk/web-session-epoch",
+        "runuser -u rubyfunk -- rm -f /var/lib/rubyfunk/web-session-epoch",
+        "runuser -u alice -- test -f /home/alice/.config/rubyfunk/host-settings.json",
+        "runuser -u alice -- cat -- /home/alice/.config/rubyfunk/host-settings.json",
+        r#"runuser -u rubyfunk -- sh -c umask 077; cat >"$1.tmp" sh /var/lib/rubyfunk/host-settings.json"#,
+        r#"runuser -u rubyfunk -- sh -c mv -f "$1.tmp" "$1" sh /var/lib/rubyfunk/host-settings.json"#,
+        "runuser -u alice -- test -f /home/alice/.config/rubyfunk/web.env",
+        "runuser -u rubyfunk -- rm -rf /var/lib/rubyfunk/profiles",
+        "runuser -u rubyfunk -- mkdir -p -m 0700 /var/lib/rubyfunk/profiles",
+        "runuser -u alice -- ls -1 -- /home/alice/.config/rubyfunk/profiles",
+        "runuser -u alice -- test -f /home/alice/.config/rubyfunk/profiles/a",
+        "runuser -u alice -- test -f /home/alice/.config/rubyfunk/profiles/b.png",
+        "runuser -u alice -- test -f /home/alice/.config/rubyfunk/profiles/alice.png",
+        "runuser -u alice -- cat -- /home/alice/.config/rubyfunk/profiles/alice.png",
+        r#"runuser -u rubyfunk -- sh -c umask 077; cat >"$1.tmp" sh /var/lib/rubyfunk/profiles/alice.png"#,
+        r#"runuser -u rubyfunk -- sh -c mv -f "$1.tmp" "$1" sh /var/lib/rubyfunk/profiles/alice.png"#,
+        "systemctl enable rubyfunk-seats.service",
+        "systemctl start rubyfunk-seats.service",
+        "rubyfunk-seats adopt-owner alice",
+        "systemctl enable rubyfunk-door.service",
+        "systemctl enable rubyfunk-web-door.service",
+        "runuser -u alice -- env XDG_RUNTIME_DIR=/run/user/1000 systemctl --user stop rubyfunk-web.service",
+        "runuser -u alice -- env XDG_RUNTIME_DIR=/run/user/1000 systemctl --user try-restart rubyfunk-host.service",
+        "systemctl restart rubyfunk-door.service rubyfunk-web-door.service",
     ];
 
     const ON_REPEAT: &[&str] = &[
-        "systemctl is-active --quiet punktfunk-seats.service",
-        "getent group punktfunk-door",
-        "getent passwd punktfunk",
-        "install -d -m 0711 -o punktfunk -g punktfunk-door /var/lib/punktfunk",
-        "getent passwd punktfunk",
-        "getent group punktfunk-door",
-        "id -gn punktfunk",
-        "runuser -u punktfunk -- find /var/lib/punktfunk -xdev -user punktfunk ! -group punktfunk-door -exec chgrp -h punktfunk-door {} +",
-        "getent group punktfunk-games",
-        "usermod -aG punktfunk-games alice",
-        "install -d -m 0711 -o root -g root /var/lib/punktfunk-seats",
-        "getent passwd punktfunk",
-        "runuser -u punktfunk -- test -f /var/lib/punktfunk/door-on",
-        "runuser -u punktfunk -- rm -f /var/lib/punktfunk/door-on",
-        "systemctl enable punktfunk-seats.service",
-        "systemctl start punktfunk-seats.service",
-        "punktfunk-seats adopt-owner alice",
-        "systemctl enable punktfunk-door.service",
-        "systemctl enable punktfunk-web-door.service",
-        "runuser -u alice -- env XDG_RUNTIME_DIR=/run/user/1000 systemctl --user stop punktfunk-web.service",
-        "runuser -u alice -- env XDG_RUNTIME_DIR=/run/user/1000 systemctl --user try-restart punktfunk-host.service",
-        "systemctl restart punktfunk-door.service punktfunk-web-door.service",
+        "systemctl is-active --quiet rubyfunk-seats.service",
+        "getent group rubyfunk-door",
+        "getent passwd rubyfunk",
+        "install -d -m 0711 -o rubyfunk -g rubyfunk-door /var/lib/rubyfunk",
+        "getent passwd rubyfunk",
+        "getent group rubyfunk-door",
+        "id -gn rubyfunk",
+        "runuser -u rubyfunk -- find /var/lib/rubyfunk -xdev -user rubyfunk ! -group rubyfunk-door -exec chgrp -h rubyfunk-door {} +",
+        "getent group rubyfunk-games",
+        "usermod -aG rubyfunk-games alice",
+        "install -d -m 0711 -o root -g root /var/lib/rubyfunk-seats",
+        "getent passwd rubyfunk",
+        "runuser -u rubyfunk -- test -f /var/lib/rubyfunk/door-on",
+        "runuser -u rubyfunk -- rm -f /var/lib/rubyfunk/door-on",
+        "systemctl enable rubyfunk-seats.service",
+        "systemctl start rubyfunk-seats.service",
+        "rubyfunk-seats adopt-owner alice",
+        "systemctl enable rubyfunk-door.service",
+        "systemctl enable rubyfunk-web-door.service",
+        "runuser -u alice -- env XDG_RUNTIME_DIR=/run/user/1000 systemctl --user stop rubyfunk-web.service",
+        "runuser -u alice -- env XDG_RUNTIME_DIR=/run/user/1000 systemctl --user try-restart rubyfunk-host.service",
+        "systemctl restart rubyfunk-door.service rubyfunk-web-door.service",
     ];
 
     const ON_TAKEOVER: &[&str] = &[
-        "systemctl is-active --quiet punktfunk-seats.service",
-        "getent group punktfunk-door",
-        "getent passwd punktfunk",
-        "install -d -m 0711 -o punktfunk -g punktfunk-door /var/lib/punktfunk",
-        "getent passwd punktfunk",
-        "getent group punktfunk-door",
-        "id -gn punktfunk",
-        "usermod -g punktfunk-door punktfunk",
-        "runuser -u punktfunk -- find /var/lib/punktfunk -xdev -user punktfunk ! -group punktfunk-door -exec chgrp -h punktfunk-door {} +",
-        "find /var/lib/punktfunk-seats/library -xdev ! -group punktfunk-door -exec chgrp -h punktfunk-door {} +",
-        "getent group punktfunk-games",
-        "usermod -aG punktfunk-games bob",
-        "install -d -m 0711 -o root -g root /var/lib/punktfunk-seats",
-        "getent passwd punktfunk",
-        "runuser -u punktfunk -- test -f /var/lib/punktfunk/door-on",
-        "runuser -u punktfunk -- rm -f /var/lib/punktfunk/door-on",
-        "runuser -u bob -- test -f /home/bob/.config/punktfunk/native-cert.pem",
-        "runuser -u bob -- test -f /home/bob/.config/punktfunk/native-key.pem",
-        "runuser -u bob -- test -f /home/bob/.config/punktfunk/uniqueid",
-        "runuser -u bob -- cat -- /home/bob/.config/punktfunk/uniqueid",
-        r#"runuser -u punktfunk -- sh -c umask 077; cat >"$1.tmp" sh /var/lib/punktfunk/uniqueid"#,
-        r#"runuser -u punktfunk -- sh -c mv -f "$1.tmp" "$1" sh /var/lib/punktfunk/uniqueid"#,
-        "runuser -u bob -- test -f /home/bob/.config/punktfunk/punktfunk1-paired.json",
-        "runuser -u bob -- test -f /home/bob/.config/punktfunk/profiles.json",
-        "runuser -u bob -- cat -- /home/bob/.config/punktfunk/profiles.json",
-        r#"runuser -u punktfunk -- sh -c umask 077; cat >"$1.tmp" sh /var/lib/punktfunk/profiles.json"#,
-        r#"runuser -u punktfunk -- sh -c mv -f "$1.tmp" "$1" sh /var/lib/punktfunk/profiles.json"#,
-        "runuser -u bob -- test -f /home/bob/.config/punktfunk/web-password",
-        "runuser -u bob -- test -f /home/bob/.config/punktfunk/web-session-key",
-        "runuser -u bob -- test -f /home/bob/.config/punktfunk/web-session-epoch",
-        "runuser -u bob -- test -f /home/bob/.config/punktfunk/host-settings.json",
-        "runuser -u bob -- test -f /home/bob/.config/punktfunk/web.env",
-        "runuser -u punktfunk -- mkdir -p -m 0700 /var/lib/punktfunk/profiles",
-        "runuser -u bob -- ls -1 -- /home/bob/.config/punktfunk/profiles",
-        "systemctl enable punktfunk-seats.service",
-        "systemctl start punktfunk-seats.service",
-        "punktfunk-seats adopt-owner bob",
-        "systemctl enable punktfunk-door.service",
-        "systemctl enable punktfunk-web-door.service",
-        "runuser -u bob -- env XDG_RUNTIME_DIR=/run/user/1001 systemctl --user stop punktfunk-web.service",
-        "runuser -u bob -- env XDG_RUNTIME_DIR=/run/user/1001 systemctl --user try-restart punktfunk-host.service",
-        "systemctl restart punktfunk-door.service punktfunk-web-door.service",
+        "systemctl is-active --quiet rubyfunk-seats.service",
+        "getent group rubyfunk-door",
+        "getent passwd rubyfunk",
+        "install -d -m 0711 -o rubyfunk -g rubyfunk-door /var/lib/rubyfunk",
+        "getent passwd rubyfunk",
+        "getent group rubyfunk-door",
+        "id -gn rubyfunk",
+        "usermod -g rubyfunk-door rubyfunk",
+        "runuser -u rubyfunk -- find /var/lib/rubyfunk -xdev -user rubyfunk ! -group rubyfunk-door -exec chgrp -h rubyfunk-door {} +",
+        "find /var/lib/rubyfunk-seats/library -xdev ! -group rubyfunk-door -exec chgrp -h rubyfunk-door {} +",
+        "getent group rubyfunk-games",
+        "usermod -aG rubyfunk-games bob",
+        "install -d -m 0711 -o root -g root /var/lib/rubyfunk-seats",
+        "getent passwd rubyfunk",
+        "runuser -u rubyfunk -- test -f /var/lib/rubyfunk/door-on",
+        "runuser -u rubyfunk -- rm -f /var/lib/rubyfunk/door-on",
+        "runuser -u bob -- test -f /home/bob/.config/rubyfunk/native-cert.pem",
+        "runuser -u bob -- test -f /home/bob/.config/rubyfunk/native-key.pem",
+        "runuser -u bob -- test -f /home/bob/.config/rubyfunk/uniqueid",
+        "runuser -u bob -- cat -- /home/bob/.config/rubyfunk/uniqueid",
+        r#"runuser -u rubyfunk -- sh -c umask 077; cat >"$1.tmp" sh /var/lib/rubyfunk/uniqueid"#,
+        r#"runuser -u rubyfunk -- sh -c mv -f "$1.tmp" "$1" sh /var/lib/rubyfunk/uniqueid"#,
+        "runuser -u bob -- test -f /home/bob/.config/rubyfunk/rubyfunk1-paired.json",
+        "runuser -u bob -- test -f /home/bob/.config/rubyfunk/profiles.json",
+        "runuser -u bob -- cat -- /home/bob/.config/rubyfunk/profiles.json",
+        r#"runuser -u rubyfunk -- sh -c umask 077; cat >"$1.tmp" sh /var/lib/rubyfunk/profiles.json"#,
+        r#"runuser -u rubyfunk -- sh -c mv -f "$1.tmp" "$1" sh /var/lib/rubyfunk/profiles.json"#,
+        "runuser -u bob -- test -f /home/bob/.config/rubyfunk/web-password",
+        "runuser -u bob -- test -f /home/bob/.config/rubyfunk/web-session-key",
+        "runuser -u bob -- test -f /home/bob/.config/rubyfunk/web-session-epoch",
+        "runuser -u bob -- test -f /home/bob/.config/rubyfunk/host-settings.json",
+        "runuser -u bob -- test -f /home/bob/.config/rubyfunk/web.env",
+        "runuser -u rubyfunk -- mkdir -p -m 0700 /var/lib/rubyfunk/profiles",
+        "runuser -u bob -- ls -1 -- /home/bob/.config/rubyfunk/profiles",
+        "systemctl enable rubyfunk-seats.service",
+        "systemctl start rubyfunk-seats.service",
+        "rubyfunk-seats adopt-owner bob",
+        "systemctl enable rubyfunk-door.service",
+        "systemctl enable rubyfunk-web-door.service",
+        "runuser -u bob -- env XDG_RUNTIME_DIR=/run/user/1001 systemctl --user stop rubyfunk-web.service",
+        "runuser -u bob -- env XDG_RUNTIME_DIR=/run/user/1001 systemctl --user try-restart rubyfunk-host.service",
+        "systemctl restart rubyfunk-door.service rubyfunk-web-door.service",
     ];
 
     const ON_STEAMOS: &[&str] = &[
-        "systemctl is-active --quiet punktfunk-seats.service",
-        "getent group punktfunk-door",
-        "getent passwd punktfunk",
-        "install -d -m 0711 -o punktfunk -g punktfunk-door /var/lib/punktfunk",
-        "getent passwd punktfunk",
-        "getent group punktfunk-door",
-        "id -gn punktfunk",
-        "runuser -u punktfunk -- find /var/lib/punktfunk -xdev -user punktfunk ! -group punktfunk-door -exec chgrp -h punktfunk-door {} +",
-        "getent group punktfunk-games",
-        "usermod -aG punktfunk-games alice",
-        "install -d -m 0711 -o root -g root /var/lib/punktfunk-seats",
-        "getent passwd punktfunk",
-        "runuser -u punktfunk -- rm -f /var/lib/punktfunk/door-on",
-        "runuser -u alice -- test -f /home/alice/.config/punktfunk/native-cert.pem",
-        "runuser -u punktfunk -- rm -f /var/lib/punktfunk/native-cert.pem",
-        "runuser -u alice -- test -f /home/alice/.config/punktfunk/native-key.pem",
-        "runuser -u punktfunk -- rm -f /var/lib/punktfunk/native-key.pem",
-        "runuser -u alice -- test -f /home/alice/.config/punktfunk/uniqueid",
-        "runuser -u alice -- cat -- /home/alice/.config/punktfunk/uniqueid",
-        r#"runuser -u punktfunk -- sh -c umask 077; cat >"$1.tmp" sh /var/lib/punktfunk/uniqueid"#,
-        r#"runuser -u punktfunk -- sh -c mv -f "$1.tmp" "$1" sh /var/lib/punktfunk/uniqueid"#,
-        "runuser -u alice -- test -f /home/alice/.config/punktfunk/punktfunk1-paired.json",
-        "runuser -u punktfunk -- rm -f /var/lib/punktfunk/punktfunk1-paired.json",
-        "runuser -u alice -- test -f /home/alice/.config/punktfunk/profiles.json",
-        "runuser -u punktfunk -- rm -f /var/lib/punktfunk/profiles.json",
-        "runuser -u alice -- test -f /home/alice/.config/punktfunk/web-password",
-        "runuser -u punktfunk -- rm -f /var/lib/punktfunk/web-password",
-        "runuser -u alice -- test -f /home/alice/.config/punktfunk/web-session-key",
-        "runuser -u punktfunk -- rm -f /var/lib/punktfunk/web-session-key",
-        "runuser -u alice -- test -f /home/alice/.config/punktfunk/web-session-epoch",
-        "runuser -u punktfunk -- rm -f /var/lib/punktfunk/web-session-epoch",
-        "runuser -u alice -- test -f /home/alice/.config/punktfunk/host-settings.json",
-        "runuser -u punktfunk -- rm -f /var/lib/punktfunk/host-settings.json",
-        "runuser -u alice -- test -f /home/alice/.config/punktfunk/web.env",
-        "runuser -u alice -- test -f /home/alice/.config/punktfunk/web-password",
-        "runuser -u alice -- cat -- /home/alice/.config/punktfunk/web.env",
-        "grep -E ^[[:space:]]*PUNKTFUNK_UI_PASSWORD(_HASH)?=|^[[:space:]]*PUNKTFUNK_UI_SECRET=",
-        r#"runuser -u punktfunk -- sh -c umask 077; cat >"$1.tmp" sh /var/lib/punktfunk/web-password"#,
-        r#"runuser -u punktfunk -- sh -c mv -f "$1.tmp" "$1" sh /var/lib/punktfunk/web-password"#,
-        "runuser -u punktfunk -- rm -rf /var/lib/punktfunk/profiles",
-        "runuser -u punktfunk -- mkdir -p -m 0700 /var/lib/punktfunk/profiles",
-        "runuser -u alice -- ls -1 -- /home/alice/.config/punktfunk/profiles",
-        "systemctl enable punktfunk-seats.service",
-        "systemctl start punktfunk-seats.service",
-        "punktfunk-seats adopt-owner alice",
-        "systemctl enable punktfunk-door.service",
-        "systemctl enable punktfunk-web-door.service",
-        "runuser -u alice -- env XDG_RUNTIME_DIR=/run/user/1000 systemctl --user stop punktfunk-web.service",
-        "runuser -u alice -- env XDG_RUNTIME_DIR=/run/user/1000 systemctl --user try-restart punktfunk-host.service",
-        "systemctl restart punktfunk-door.service punktfunk-web-door.service",
+        "systemctl is-active --quiet rubyfunk-seats.service",
+        "getent group rubyfunk-door",
+        "getent passwd rubyfunk",
+        "install -d -m 0711 -o rubyfunk -g rubyfunk-door /var/lib/rubyfunk",
+        "getent passwd rubyfunk",
+        "getent group rubyfunk-door",
+        "id -gn rubyfunk",
+        "runuser -u rubyfunk -- find /var/lib/rubyfunk -xdev -user rubyfunk ! -group rubyfunk-door -exec chgrp -h rubyfunk-door {} +",
+        "getent group rubyfunk-games",
+        "usermod -aG rubyfunk-games alice",
+        "install -d -m 0711 -o root -g root /var/lib/rubyfunk-seats",
+        "getent passwd rubyfunk",
+        "runuser -u rubyfunk -- rm -f /var/lib/rubyfunk/door-on",
+        "runuser -u alice -- test -f /home/alice/.config/rubyfunk/native-cert.pem",
+        "runuser -u rubyfunk -- rm -f /var/lib/rubyfunk/native-cert.pem",
+        "runuser -u alice -- test -f /home/alice/.config/rubyfunk/native-key.pem",
+        "runuser -u rubyfunk -- rm -f /var/lib/rubyfunk/native-key.pem",
+        "runuser -u alice -- test -f /home/alice/.config/rubyfunk/uniqueid",
+        "runuser -u alice -- cat -- /home/alice/.config/rubyfunk/uniqueid",
+        r#"runuser -u rubyfunk -- sh -c umask 077; cat >"$1.tmp" sh /var/lib/rubyfunk/uniqueid"#,
+        r#"runuser -u rubyfunk -- sh -c mv -f "$1.tmp" "$1" sh /var/lib/rubyfunk/uniqueid"#,
+        "runuser -u alice -- test -f /home/alice/.config/rubyfunk/rubyfunk1-paired.json",
+        "runuser -u rubyfunk -- rm -f /var/lib/rubyfunk/rubyfunk1-paired.json",
+        "runuser -u alice -- test -f /home/alice/.config/rubyfunk/profiles.json",
+        "runuser -u rubyfunk -- rm -f /var/lib/rubyfunk/profiles.json",
+        "runuser -u alice -- test -f /home/alice/.config/rubyfunk/web-password",
+        "runuser -u rubyfunk -- rm -f /var/lib/rubyfunk/web-password",
+        "runuser -u alice -- test -f /home/alice/.config/rubyfunk/web-session-key",
+        "runuser -u rubyfunk -- rm -f /var/lib/rubyfunk/web-session-key",
+        "runuser -u alice -- test -f /home/alice/.config/rubyfunk/web-session-epoch",
+        "runuser -u rubyfunk -- rm -f /var/lib/rubyfunk/web-session-epoch",
+        "runuser -u alice -- test -f /home/alice/.config/rubyfunk/host-settings.json",
+        "runuser -u rubyfunk -- rm -f /var/lib/rubyfunk/host-settings.json",
+        "runuser -u alice -- test -f /home/alice/.config/rubyfunk/web.env",
+        "runuser -u alice -- test -f /home/alice/.config/rubyfunk/web-password",
+        "runuser -u alice -- cat -- /home/alice/.config/rubyfunk/web.env",
+        "grep -E ^[[:space:]]*RUBYFUNK_UI_PASSWORD(_HASH)?=|^[[:space:]]*RUBYFUNK_UI_SECRET=",
+        r#"runuser -u rubyfunk -- sh -c umask 077; cat >"$1.tmp" sh /var/lib/rubyfunk/web-password"#,
+        r#"runuser -u rubyfunk -- sh -c mv -f "$1.tmp" "$1" sh /var/lib/rubyfunk/web-password"#,
+        "runuser -u rubyfunk -- rm -rf /var/lib/rubyfunk/profiles",
+        "runuser -u rubyfunk -- mkdir -p -m 0700 /var/lib/rubyfunk/profiles",
+        "runuser -u alice -- ls -1 -- /home/alice/.config/rubyfunk/profiles",
+        "systemctl enable rubyfunk-seats.service",
+        "systemctl start rubyfunk-seats.service",
+        "rubyfunk-seats adopt-owner alice",
+        "systemctl enable rubyfunk-door.service",
+        "systemctl enable rubyfunk-web-door.service",
+        "runuser -u alice -- env XDG_RUNTIME_DIR=/run/user/1000 systemctl --user stop rubyfunk-web.service",
+        "runuser -u alice -- env XDG_RUNTIME_DIR=/run/user/1000 systemctl --user try-restart rubyfunk-host.service",
+        "systemctl restart rubyfunk-door.service rubyfunk-web-door.service",
     ];
 
     const OFF_OWNER: &[&str] = &[
-        "systemctl stop punktfunk-web-door.service punktfunk-door.service",
-        "getent passwd punktfunk",
-        "runuser -u punktfunk -- test -f /var/lib/punktfunk/door-on",
-        "runuser -u punktfunk -- rm -f /var/lib/punktfunk/door-on",
-        "runuser -u punktfunk -- test -f /var/lib/punktfunk/native-cert.pem",
-        "runuser -u punktfunk -- cat -- /var/lib/punktfunk/native-cert.pem",
-        r#"runuser -u alice -- sh -c umask 077; mkdir -p "$(dirname "$1")"; head -c "$(($2 + 1))" >"$1.tmp" && test "$(wc -c <"$1.tmp")" -le "$2" sh /home/alice/.config/punktfunk/native-cert.pem 8388608"#,
-        r#"runuser -u alice -- sh -c mv -f "$1.tmp" "$1" sh /home/alice/.config/punktfunk/native-cert.pem"#,
-        "runuser -u punktfunk -- test -f /var/lib/punktfunk/native-key.pem",
-        "runuser -u punktfunk -- cat -- /var/lib/punktfunk/native-key.pem",
-        r#"runuser -u alice -- sh -c umask 077; mkdir -p "$(dirname "$1")"; head -c "$(($2 + 1))" >"$1.tmp" && test "$(wc -c <"$1.tmp")" -le "$2" sh /home/alice/.config/punktfunk/native-key.pem 8388608"#,
-        r#"runuser -u alice -- sh -c mv -f "$1.tmp" "$1" sh /home/alice/.config/punktfunk/native-key.pem"#,
-        "runuser -u punktfunk -- test -f /var/lib/punktfunk/uniqueid",
-        "runuser -u punktfunk -- cat -- /var/lib/punktfunk/uniqueid",
-        r#"runuser -u alice -- sh -c umask 077; mkdir -p "$(dirname "$1")"; head -c "$(($2 + 1))" >"$1.tmp" && test "$(wc -c <"$1.tmp")" -le "$2" sh /home/alice/.config/punktfunk/uniqueid 8388608"#,
-        r#"runuser -u alice -- sh -c mv -f "$1.tmp" "$1" sh /home/alice/.config/punktfunk/uniqueid"#,
-        "runuser -u punktfunk -- test -f /var/lib/punktfunk/punktfunk1-paired.json",
-        "runuser -u punktfunk -- cat -- /var/lib/punktfunk/punktfunk1-paired.json",
-        r#"runuser -u alice -- sh -c umask 077; mkdir -p "$(dirname "$1")"; head -c "$(($2 + 1))" >"$1.tmp" && test "$(wc -c <"$1.tmp")" -le "$2" sh /home/alice/.config/punktfunk/punktfunk1-paired.json 8388608"#,
-        r#"runuser -u alice -- sh -c mv -f "$1.tmp" "$1" sh /home/alice/.config/punktfunk/punktfunk1-paired.json"#,
-        "runuser -u punktfunk -- test -f /var/lib/punktfunk/profiles.json",
-        "runuser -u punktfunk -- test -f /var/lib/punktfunk/web-session-key",
-        "runuser -u punktfunk -- test -f /var/lib/punktfunk/web-session-epoch",
-        "runuser -u punktfunk -- cat -- /var/lib/punktfunk/web-session-epoch",
-        r#"runuser -u alice -- sh -c umask 077; mkdir -p "$(dirname "$1")"; head -c "$(($2 + 1))" >"$1.tmp" && test "$(wc -c <"$1.tmp")" -le "$2" sh /home/alice/.config/punktfunk/web-session-epoch 8388608"#,
-        r#"runuser -u alice -- sh -c mv -f "$1.tmp" "$1" sh /home/alice/.config/punktfunk/web-session-epoch"#,
-        "runuser -u alice -- test -f /home/alice/.config/punktfunk/web.env",
-        "runuser -u punktfunk -- test -f /var/lib/punktfunk/web-password",
-        "runuser -u punktfunk -- cat -- /var/lib/punktfunk/web-password",
-        "grep -aq -E ^[[:blank:]]*PUNKTFUNK_UI_(PASSWORD(_HASH)?|SECRET)=([A-Za-z0-9_.,:=+/@%^-]{0,255}|'[^'[:cntrl:]]{0,255}')[[:blank:]]*$",
-        "runuser -u punktfunk -- cat -- /var/lib/punktfunk/web-password",
-        "grep -a -E ^[[:blank:]]*PUNKTFUNK_UI_(PASSWORD(_HASH)?|SECRET)=([A-Za-z0-9_.,:=+/@%^-]{0,255}|'[^'[:cntrl:]]{0,255}')[[:blank:]]*$",
-        r#"runuser -u alice -- sh -c umask 077; mkdir -p "$(dirname "$1")"; head -c "$(($2 + 1))" >"$1.tmp" && test "$(wc -c <"$1.tmp")" -le "$2" sh /home/alice/.config/punktfunk/web-password 8388608"#,
-        r#"runuser -u alice -- sh -c mv -f "$1.tmp" "$1" sh /home/alice/.config/punktfunk/web-password"#,
-        "runuser -u punktfunk -- ls -1 -- /var/lib/punktfunk/profiles",
-        "runuser -u punktfunk -- test -f /var/lib/punktfunk/profiles/alice.png",
-        "runuser -u punktfunk -- cat -- /var/lib/punktfunk/profiles/alice.png",
-        r#"runuser -u alice -- sh -c umask 077; mkdir -p "$(dirname "$1")"; head -c "$(($2 + 1))" >"$1.tmp" && test "$(wc -c <"$1.tmp")" -le "$2" sh /home/alice/.config/punktfunk/profiles/alice.png 8388608"#,
-        r#"runuser -u alice -- sh -c mv -f "$1.tmp" "$1" sh /home/alice/.config/punktfunk/profiles/alice.png"#,
-        "systemctl is-active --quiet punktfunk-seats.service",
-        "punktfunk-seats stop-all",
-        "punktfunk-seats release-owner",
-        "systemctl disable --now punktfunk-web-door.service punktfunk-door.service punktfunk-seats.service",
-        "runuser -u alice -- env XDG_RUNTIME_DIR=/run/user/1000 systemctl --user try-restart punktfunk-host.service",
-        "runuser -u alice -- env XDG_RUNTIME_DIR=/run/user/1000 systemctl --user is-enabled --quiet punktfunk-web.service",
-        "runuser -u alice -- env XDG_RUNTIME_DIR=/run/user/1000 systemctl --user start punktfunk-web.service",
+        "systemctl stop rubyfunk-web-door.service rubyfunk-door.service",
+        "getent passwd rubyfunk",
+        "runuser -u rubyfunk -- test -f /var/lib/rubyfunk/door-on",
+        "runuser -u rubyfunk -- rm -f /var/lib/rubyfunk/door-on",
+        "runuser -u rubyfunk -- test -f /var/lib/rubyfunk/native-cert.pem",
+        "runuser -u rubyfunk -- cat -- /var/lib/rubyfunk/native-cert.pem",
+        r#"runuser -u alice -- sh -c umask 077; mkdir -p "$(dirname "$1")"; head -c "$(($2 + 1))" >"$1.tmp" && test "$(wc -c <"$1.tmp")" -le "$2" sh /home/alice/.config/rubyfunk/native-cert.pem 8388608"#,
+        r#"runuser -u alice -- sh -c mv -f "$1.tmp" "$1" sh /home/alice/.config/rubyfunk/native-cert.pem"#,
+        "runuser -u rubyfunk -- test -f /var/lib/rubyfunk/native-key.pem",
+        "runuser -u rubyfunk -- cat -- /var/lib/rubyfunk/native-key.pem",
+        r#"runuser -u alice -- sh -c umask 077; mkdir -p "$(dirname "$1")"; head -c "$(($2 + 1))" >"$1.tmp" && test "$(wc -c <"$1.tmp")" -le "$2" sh /home/alice/.config/rubyfunk/native-key.pem 8388608"#,
+        r#"runuser -u alice -- sh -c mv -f "$1.tmp" "$1" sh /home/alice/.config/rubyfunk/native-key.pem"#,
+        "runuser -u rubyfunk -- test -f /var/lib/rubyfunk/uniqueid",
+        "runuser -u rubyfunk -- cat -- /var/lib/rubyfunk/uniqueid",
+        r#"runuser -u alice -- sh -c umask 077; mkdir -p "$(dirname "$1")"; head -c "$(($2 + 1))" >"$1.tmp" && test "$(wc -c <"$1.tmp")" -le "$2" sh /home/alice/.config/rubyfunk/uniqueid 8388608"#,
+        r#"runuser -u alice -- sh -c mv -f "$1.tmp" "$1" sh /home/alice/.config/rubyfunk/uniqueid"#,
+        "runuser -u rubyfunk -- test -f /var/lib/rubyfunk/rubyfunk1-paired.json",
+        "runuser -u rubyfunk -- cat -- /var/lib/rubyfunk/rubyfunk1-paired.json",
+        r#"runuser -u alice -- sh -c umask 077; mkdir -p "$(dirname "$1")"; head -c "$(($2 + 1))" >"$1.tmp" && test "$(wc -c <"$1.tmp")" -le "$2" sh /home/alice/.config/rubyfunk/rubyfunk1-paired.json 8388608"#,
+        r#"runuser -u alice -- sh -c mv -f "$1.tmp" "$1" sh /home/alice/.config/rubyfunk/rubyfunk1-paired.json"#,
+        "runuser -u rubyfunk -- test -f /var/lib/rubyfunk/profiles.json",
+        "runuser -u rubyfunk -- test -f /var/lib/rubyfunk/web-session-key",
+        "runuser -u rubyfunk -- test -f /var/lib/rubyfunk/web-session-epoch",
+        "runuser -u rubyfunk -- cat -- /var/lib/rubyfunk/web-session-epoch",
+        r#"runuser -u alice -- sh -c umask 077; mkdir -p "$(dirname "$1")"; head -c "$(($2 + 1))" >"$1.tmp" && test "$(wc -c <"$1.tmp")" -le "$2" sh /home/alice/.config/rubyfunk/web-session-epoch 8388608"#,
+        r#"runuser -u alice -- sh -c mv -f "$1.tmp" "$1" sh /home/alice/.config/rubyfunk/web-session-epoch"#,
+        "runuser -u alice -- test -f /home/alice/.config/rubyfunk/web.env",
+        "runuser -u rubyfunk -- test -f /var/lib/rubyfunk/web-password",
+        "runuser -u rubyfunk -- cat -- /var/lib/rubyfunk/web-password",
+        "grep -aq -E ^[[:blank:]]*RUBYFUNK_UI_(PASSWORD(_HASH)?|SECRET)=([A-Za-z0-9_.,:=+/@%^-]{0,255}|'[^'[:cntrl:]]{0,255}')[[:blank:]]*$",
+        "runuser -u rubyfunk -- cat -- /var/lib/rubyfunk/web-password",
+        "grep -a -E ^[[:blank:]]*RUBYFUNK_UI_(PASSWORD(_HASH)?|SECRET)=([A-Za-z0-9_.,:=+/@%^-]{0,255}|'[^'[:cntrl:]]{0,255}')[[:blank:]]*$",
+        r#"runuser -u alice -- sh -c umask 077; mkdir -p "$(dirname "$1")"; head -c "$(($2 + 1))" >"$1.tmp" && test "$(wc -c <"$1.tmp")" -le "$2" sh /home/alice/.config/rubyfunk/web-password 8388608"#,
+        r#"runuser -u alice -- sh -c mv -f "$1.tmp" "$1" sh /home/alice/.config/rubyfunk/web-password"#,
+        "runuser -u rubyfunk -- ls -1 -- /var/lib/rubyfunk/profiles",
+        "runuser -u rubyfunk -- test -f /var/lib/rubyfunk/profiles/alice.png",
+        "runuser -u rubyfunk -- cat -- /var/lib/rubyfunk/profiles/alice.png",
+        r#"runuser -u alice -- sh -c umask 077; mkdir -p "$(dirname "$1")"; head -c "$(($2 + 1))" >"$1.tmp" && test "$(wc -c <"$1.tmp")" -le "$2" sh /home/alice/.config/rubyfunk/profiles/alice.png 8388608"#,
+        r#"runuser -u alice -- sh -c mv -f "$1.tmp" "$1" sh /home/alice/.config/rubyfunk/profiles/alice.png"#,
+        "systemctl is-active --quiet rubyfunk-seats.service",
+        "rubyfunk-seats stop-all",
+        "rubyfunk-seats release-owner",
+        "systemctl disable --now rubyfunk-web-door.service rubyfunk-door.service rubyfunk-seats.service",
+        "runuser -u alice -- env XDG_RUNTIME_DIR=/run/user/1000 systemctl --user try-restart rubyfunk-host.service",
+        "runuser -u alice -- env XDG_RUNTIME_DIR=/run/user/1000 systemctl --user is-enabled --quiet rubyfunk-web.service",
+        "runuser -u alice -- env XDG_RUNTIME_DIR=/run/user/1000 systemctl --user start rubyfunk-web.service",
     ];
 
     const OFF_STEAMOS: &[&str] = &[
-        "systemctl stop punktfunk-web-door.service punktfunk-door.service",
-        "getent passwd punktfunk",
-        "runuser -u punktfunk -- test -f /var/lib/punktfunk/door-on",
-        "runuser -u punktfunk -- rm -f /var/lib/punktfunk/door-on",
-        "runuser -u punktfunk -- test -f /var/lib/punktfunk/native-cert.pem",
-        "runuser -u punktfunk -- cat -- /var/lib/punktfunk/native-cert.pem",
-        r#"runuser -u alice -- sh -c umask 077; mkdir -p "$(dirname "$1")"; head -c "$(($2 + 1))" >"$1.tmp" && test "$(wc -c <"$1.tmp")" -le "$2" sh /home/alice/.config/punktfunk/native-cert.pem 8388608"#,
-        r#"runuser -u alice -- sh -c mv -f "$1.tmp" "$1" sh /home/alice/.config/punktfunk/native-cert.pem"#,
-        "runuser -u punktfunk -- test -f /var/lib/punktfunk/native-key.pem",
-        "runuser -u punktfunk -- cat -- /var/lib/punktfunk/native-key.pem",
-        r#"runuser -u alice -- sh -c umask 077; mkdir -p "$(dirname "$1")"; head -c "$(($2 + 1))" >"$1.tmp" && test "$(wc -c <"$1.tmp")" -le "$2" sh /home/alice/.config/punktfunk/native-key.pem 8388608"#,
-        r#"runuser -u alice -- sh -c mv -f "$1.tmp" "$1" sh /home/alice/.config/punktfunk/native-key.pem"#,
-        "runuser -u punktfunk -- test -f /var/lib/punktfunk/uniqueid",
-        "runuser -u punktfunk -- cat -- /var/lib/punktfunk/uniqueid",
-        r#"runuser -u alice -- sh -c umask 077; mkdir -p "$(dirname "$1")"; head -c "$(($2 + 1))" >"$1.tmp" && test "$(wc -c <"$1.tmp")" -le "$2" sh /home/alice/.config/punktfunk/uniqueid 8388608"#,
-        r#"runuser -u alice -- sh -c mv -f "$1.tmp" "$1" sh /home/alice/.config/punktfunk/uniqueid"#,
-        "runuser -u punktfunk -- test -f /var/lib/punktfunk/punktfunk1-paired.json",
-        "runuser -u punktfunk -- cat -- /var/lib/punktfunk/punktfunk1-paired.json",
-        r#"runuser -u alice -- sh -c umask 077; mkdir -p "$(dirname "$1")"; head -c "$(($2 + 1))" >"$1.tmp" && test "$(wc -c <"$1.tmp")" -le "$2" sh /home/alice/.config/punktfunk/punktfunk1-paired.json 8388608"#,
-        r#"runuser -u alice -- sh -c mv -f "$1.tmp" "$1" sh /home/alice/.config/punktfunk/punktfunk1-paired.json"#,
-        "runuser -u punktfunk -- test -f /var/lib/punktfunk/profiles.json",
-        "runuser -u punktfunk -- test -f /var/lib/punktfunk/web-session-key",
-        "runuser -u punktfunk -- test -f /var/lib/punktfunk/web-session-epoch",
-        "runuser -u punktfunk -- cat -- /var/lib/punktfunk/web-session-epoch",
-        r#"runuser -u alice -- sh -c umask 077; mkdir -p "$(dirname "$1")"; head -c "$(($2 + 1))" >"$1.tmp" && test "$(wc -c <"$1.tmp")" -le "$2" sh /home/alice/.config/punktfunk/web-session-epoch 8388608"#,
-        r#"runuser -u alice -- sh -c mv -f "$1.tmp" "$1" sh /home/alice/.config/punktfunk/web-session-epoch"#,
-        "runuser -u alice -- test -f /home/alice/.config/punktfunk/web.env",
-        "runuser -u alice -- test -f /home/alice/.config/punktfunk/web-password",
-        "runuser -u punktfunk -- cat -- /var/lib/punktfunk/web-password",
-        "grep -a -E ^[[:blank:]]*PUNKTFUNK_UI_(PASSWORD(_HASH)?)=([A-Za-z0-9_.,:=+/@%^-]{0,255}|'[^'[:cntrl:]]{0,255}')[[:blank:]]*$",
+        "systemctl stop rubyfunk-web-door.service rubyfunk-door.service",
+        "getent passwd rubyfunk",
+        "runuser -u rubyfunk -- test -f /var/lib/rubyfunk/door-on",
+        "runuser -u rubyfunk -- rm -f /var/lib/rubyfunk/door-on",
+        "runuser -u rubyfunk -- test -f /var/lib/rubyfunk/native-cert.pem",
+        "runuser -u rubyfunk -- cat -- /var/lib/rubyfunk/native-cert.pem",
+        r#"runuser -u alice -- sh -c umask 077; mkdir -p "$(dirname "$1")"; head -c "$(($2 + 1))" >"$1.tmp" && test "$(wc -c <"$1.tmp")" -le "$2" sh /home/alice/.config/rubyfunk/native-cert.pem 8388608"#,
+        r#"runuser -u alice -- sh -c mv -f "$1.tmp" "$1" sh /home/alice/.config/rubyfunk/native-cert.pem"#,
+        "runuser -u rubyfunk -- test -f /var/lib/rubyfunk/native-key.pem",
+        "runuser -u rubyfunk -- cat -- /var/lib/rubyfunk/native-key.pem",
+        r#"runuser -u alice -- sh -c umask 077; mkdir -p "$(dirname "$1")"; head -c "$(($2 + 1))" >"$1.tmp" && test "$(wc -c <"$1.tmp")" -le "$2" sh /home/alice/.config/rubyfunk/native-key.pem 8388608"#,
+        r#"runuser -u alice -- sh -c mv -f "$1.tmp" "$1" sh /home/alice/.config/rubyfunk/native-key.pem"#,
+        "runuser -u rubyfunk -- test -f /var/lib/rubyfunk/uniqueid",
+        "runuser -u rubyfunk -- cat -- /var/lib/rubyfunk/uniqueid",
+        r#"runuser -u alice -- sh -c umask 077; mkdir -p "$(dirname "$1")"; head -c "$(($2 + 1))" >"$1.tmp" && test "$(wc -c <"$1.tmp")" -le "$2" sh /home/alice/.config/rubyfunk/uniqueid 8388608"#,
+        r#"runuser -u alice -- sh -c mv -f "$1.tmp" "$1" sh /home/alice/.config/rubyfunk/uniqueid"#,
+        "runuser -u rubyfunk -- test -f /var/lib/rubyfunk/rubyfunk1-paired.json",
+        "runuser -u rubyfunk -- cat -- /var/lib/rubyfunk/rubyfunk1-paired.json",
+        r#"runuser -u alice -- sh -c umask 077; mkdir -p "$(dirname "$1")"; head -c "$(($2 + 1))" >"$1.tmp" && test "$(wc -c <"$1.tmp")" -le "$2" sh /home/alice/.config/rubyfunk/rubyfunk1-paired.json 8388608"#,
+        r#"runuser -u alice -- sh -c mv -f "$1.tmp" "$1" sh /home/alice/.config/rubyfunk/rubyfunk1-paired.json"#,
+        "runuser -u rubyfunk -- test -f /var/lib/rubyfunk/profiles.json",
+        "runuser -u rubyfunk -- test -f /var/lib/rubyfunk/web-session-key",
+        "runuser -u rubyfunk -- test -f /var/lib/rubyfunk/web-session-epoch",
+        "runuser -u rubyfunk -- cat -- /var/lib/rubyfunk/web-session-epoch",
+        r#"runuser -u alice -- sh -c umask 077; mkdir -p "$(dirname "$1")"; head -c "$(($2 + 1))" >"$1.tmp" && test "$(wc -c <"$1.tmp")" -le "$2" sh /home/alice/.config/rubyfunk/web-session-epoch 8388608"#,
+        r#"runuser -u alice -- sh -c mv -f "$1.tmp" "$1" sh /home/alice/.config/rubyfunk/web-session-epoch"#,
+        "runuser -u alice -- test -f /home/alice/.config/rubyfunk/web.env",
+        "runuser -u alice -- test -f /home/alice/.config/rubyfunk/web-password",
+        "runuser -u rubyfunk -- cat -- /var/lib/rubyfunk/web-password",
+        "grep -a -E ^[[:blank:]]*RUBYFUNK_UI_(PASSWORD(_HASH)?)=([A-Za-z0-9_.,:=+/@%^-]{0,255}|'[^'[:cntrl:]]{0,255}')[[:blank:]]*$",
         "tail -n1",
-        r#"runuser -u alice -- sh -c umask 077; { grep -vE "$3" "$1" || true; } >"$1.tmp" && printf "%s\n" "$2" >>"$1.tmp" && mv -f "$1.tmp" "$1" sh /home/alice/.config/punktfunk/web.env PUNKTFUNK_UI_PASSWORD_HASH=door-2 ^[[:space:]]*PUNKTFUNK_UI_PASSWORD(_HASH)?="#,
-        "runuser -u punktfunk -- ls -1 -- /var/lib/punktfunk/profiles",
-        "runuser -u punktfunk -- test -f /var/lib/punktfunk/profiles/alice.png",
-        "runuser -u punktfunk -- cat -- /var/lib/punktfunk/profiles/alice.png",
-        r#"runuser -u alice -- sh -c umask 077; mkdir -p "$(dirname "$1")"; head -c "$(($2 + 1))" >"$1.tmp" && test "$(wc -c <"$1.tmp")" -le "$2" sh /home/alice/.config/punktfunk/profiles/alice.png 8388608"#,
-        r#"runuser -u alice -- sh -c mv -f "$1.tmp" "$1" sh /home/alice/.config/punktfunk/profiles/alice.png"#,
-        "systemctl is-active --quiet punktfunk-seats.service",
-        "punktfunk-seats stop-all",
-        "punktfunk-seats release-owner",
-        "systemctl disable --now punktfunk-web-door.service punktfunk-door.service punktfunk-seats.service",
-        "runuser -u alice -- env XDG_RUNTIME_DIR=/run/user/1000 systemctl --user try-restart punktfunk-host.service",
-        "runuser -u alice -- env XDG_RUNTIME_DIR=/run/user/1000 systemctl --user is-enabled --quiet punktfunk-web.service",
+        r#"runuser -u alice -- sh -c umask 077; { grep -vE "$3" "$1" || true; } >"$1.tmp" && printf "%s\n" "$2" >>"$1.tmp" && mv -f "$1.tmp" "$1" sh /home/alice/.config/rubyfunk/web.env RUBYFUNK_UI_PASSWORD_HASH=door-2 ^[[:space:]]*RUBYFUNK_UI_PASSWORD(_HASH)?="#,
+        "runuser -u rubyfunk -- ls -1 -- /var/lib/rubyfunk/profiles",
+        "runuser -u rubyfunk -- test -f /var/lib/rubyfunk/profiles/alice.png",
+        "runuser -u rubyfunk -- cat -- /var/lib/rubyfunk/profiles/alice.png",
+        r#"runuser -u alice -- sh -c umask 077; mkdir -p "$(dirname "$1")"; head -c "$(($2 + 1))" >"$1.tmp" && test "$(wc -c <"$1.tmp")" -le "$2" sh /home/alice/.config/rubyfunk/profiles/alice.png 8388608"#,
+        r#"runuser -u alice -- sh -c mv -f "$1.tmp" "$1" sh /home/alice/.config/rubyfunk/profiles/alice.png"#,
+        "systemctl is-active --quiet rubyfunk-seats.service",
+        "rubyfunk-seats stop-all",
+        "rubyfunk-seats release-owner",
+        "systemctl disable --now rubyfunk-web-door.service rubyfunk-door.service rubyfunk-seats.service",
+        "runuser -u alice -- env XDG_RUNTIME_DIR=/run/user/1000 systemctl --user try-restart rubyfunk-host.service",
+        "runuser -u alice -- env XDG_RUNTIME_DIR=/run/user/1000 systemctl --user is-enabled --quiet rubyfunk-web.service",
     ];
 
     const OFF_GONE: &[&str] = &[
-        "systemctl stop punktfunk-web-door.service punktfunk-door.service",
-        "getent passwd punktfunk",
-        "runuser -u punktfunk -- test -f /var/lib/punktfunk/door-on",
-        "runuser -u punktfunk -- rm -f /var/lib/punktfunk/door-on",
-        "systemctl is-active --quiet punktfunk-seats.service",
-        "systemctl disable --now punktfunk-web-door.service punktfunk-door.service punktfunk-seats.service",
+        "systemctl stop rubyfunk-web-door.service rubyfunk-door.service",
+        "getent passwd rubyfunk",
+        "runuser -u rubyfunk -- test -f /var/lib/rubyfunk/door-on",
+        "runuser -u rubyfunk -- rm -f /var/lib/rubyfunk/door-on",
+        "systemctl is-active --quiet rubyfunk-seats.service",
+        "systemctl disable --now rubyfunk-web-door.service rubyfunk-door.service rubyfunk-seats.service",
     ];
 
     const PORTS: &[&str] = &[
-        "getent passwd punktfunk",
-        "getent group punktfunk-door",
-        "id -gn punktfunk",
-        "runuser -u punktfunk -- find /var/lib/punktfunk -xdev -user punktfunk ! -group punktfunk-door -exec chgrp -h punktfunk-door {} +",
-        "getent passwd punktfunk",
-        "runuser -u punktfunk -- test -f /var/lib/punktfunk/door-on",
-        "runuser -u punktfunk -- rm -f /var/lib/punktfunk/door-on",
-        "runuser -u alice -- test -d /home/alice/.config/punktfunk",
-        "runuser -u alice -- cat -- /home/alice/.config/punktfunk/host.env",
-        "runuser -u alice -- cat -- /home/alice/.config/punktfunk/web.env",
+        "getent passwd rubyfunk",
+        "getent group rubyfunk-door",
+        "id -gn rubyfunk",
+        "runuser -u rubyfunk -- find /var/lib/rubyfunk -xdev -user rubyfunk ! -group rubyfunk-door -exec chgrp -h rubyfunk-door {} +",
+        "getent passwd rubyfunk",
+        "runuser -u rubyfunk -- test -f /var/lib/rubyfunk/door-on",
+        "runuser -u rubyfunk -- rm -f /var/lib/rubyfunk/door-on",
+        "runuser -u alice -- test -d /home/alice/.config/rubyfunk",
+        "runuser -u alice -- cat -- /home/alice/.config/rubyfunk/host.env",
+        "runuser -u alice -- cat -- /home/alice/.config/rubyfunk/web.env",
     ];
 
     const PORTS_LEGACY: &[&str] = &[
-        "getent passwd punktfunk",
-        "getent group punktfunk-door",
-        "id -gn punktfunk",
-        "runuser -u punktfunk -- find /var/lib/punktfunk -xdev -user punktfunk ! -group punktfunk-door -exec chgrp -h punktfunk-door {} +",
-        "getent passwd punktfunk",
-        "runuser -u punktfunk -- test -f /var/lib/punktfunk/door-on",
-        "runuser -u punktfunk -- rm -f /var/lib/punktfunk/door-on",
-        "runuser -u punktfunk -- cat -- /var/lib/punktfunk/host.env",
-        "runuser -u punktfunk -- rm -f /var/lib/punktfunk/host.env",
-        "runuser -u alice -- test -d /home/alice/.config/punktfunk",
-        "runuser -u alice -- cat -- /home/alice/.config/punktfunk/host.env",
-        "runuser -u alice -- cat -- /home/alice/.config/punktfunk/web.env",
+        "getent passwd rubyfunk",
+        "getent group rubyfunk-door",
+        "id -gn rubyfunk",
+        "runuser -u rubyfunk -- find /var/lib/rubyfunk -xdev -user rubyfunk ! -group rubyfunk-door -exec chgrp -h rubyfunk-door {} +",
+        "getent passwd rubyfunk",
+        "runuser -u rubyfunk -- test -f /var/lib/rubyfunk/door-on",
+        "runuser -u rubyfunk -- rm -f /var/lib/rubyfunk/door-on",
+        "runuser -u rubyfunk -- cat -- /var/lib/rubyfunk/host.env",
+        "runuser -u rubyfunk -- rm -f /var/lib/rubyfunk/host.env",
+        "runuser -u alice -- test -d /home/alice/.config/rubyfunk",
+        "runuser -u alice -- cat -- /home/alice/.config/rubyfunk/host.env",
+        "runuser -u alice -- cat -- /home/alice/.config/rubyfunk/web.env",
     ];
 
     const PORTS_GONE: &[&str] = &[
-        "getent passwd punktfunk",
-        "getent group punktfunk-door",
-        "id -gn punktfunk",
-        "runuser -u punktfunk -- find /var/lib/punktfunk -xdev -user punktfunk ! -group punktfunk-door -exec chgrp -h punktfunk-door {} +",
-        "getent passwd punktfunk",
-        "runuser -u punktfunk -- test -f /var/lib/punktfunk/door-on",
-        "runuser -u punktfunk -- rm -f /var/lib/punktfunk/door-on",
-        "runuser -u punktfunk -- cat -- /var/lib/punktfunk/host.env",
-        "runuser -u punktfunk -- rm -f /var/lib/punktfunk/host.env",
+        "getent passwd rubyfunk",
+        "getent group rubyfunk-door",
+        "id -gn rubyfunk",
+        "runuser -u rubyfunk -- find /var/lib/rubyfunk -xdev -user rubyfunk ! -group rubyfunk-door -exec chgrp -h rubyfunk-door {} +",
+        "getent passwd rubyfunk",
+        "runuser -u rubyfunk -- test -f /var/lib/rubyfunk/door-on",
+        "runuser -u rubyfunk -- rm -f /var/lib/rubyfunk/door-on",
+        "runuser -u rubyfunk -- cat -- /var/lib/rubyfunk/host.env",
+        "runuser -u rubyfunk -- rm -f /var/lib/rubyfunk/host.env",
     ];
 
     const PORTS_NONE: &[&str] = &[
-        "getent passwd punktfunk",
-        "getent group punktfunk-door",
-        "id -gn punktfunk",
-        "runuser -u punktfunk -- find /var/lib/punktfunk -xdev -user punktfunk ! -group punktfunk-door -exec chgrp -h punktfunk-door {} +",
-        "find /var/lib/punktfunk-seats/library -xdev ! -group punktfunk-door -exec chgrp -h punktfunk-door {} +",
+        "getent passwd rubyfunk",
+        "getent group rubyfunk-door",
+        "id -gn rubyfunk",
+        "runuser -u rubyfunk -- find /var/lib/rubyfunk -xdev -user rubyfunk ! -group rubyfunk-door -exec chgrp -h rubyfunk-door {} +",
+        "find /var/lib/rubyfunk-seats/library -xdev ! -group rubyfunk-door -exec chgrp -h rubyfunk-door {} +",
     ];
 
     // The outcome with each call failing in turn.

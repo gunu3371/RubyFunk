@@ -1,5 +1,5 @@
 #!/bin/sh
-# Build the drag-to-Applications disk image around a signed "Punktfunk Host.app".
+# Build the drag-to-Applications disk image around a signed "RubyFunk Host.app".
 #
 # dmgbuild writes the window layout (.DS_Store) itself, so no Finder runs. It comes from
 # dmg-requirements.txt, by hash, into a venv in the cache. The script mounts the finished image
@@ -8,8 +8,8 @@
 # Usage: sh packaging/macos/dmg.sh -a <app> -v <version> -o <output dir> [-i <identity>]
 #   identity  as for bundle.sh; - or none leaves the image unsigned
 # Environment: PF_PYTHON, a Python 3.10 or later (default: the newest found); PF_CACHE, the cache dir
-# (default ~/Library/Caches/punktfunk-packaging).
-# Output: <output dir>/Punktfunk-Host-<version>.dmg
+# (default ~/Library/Caches/rubyfunk-packaging).
+# Output: <output dir>/RubyFunk-Host-<version>.dmg
 set -eu
 
 here=$(cd "$(dirname "$0")" && pwd)
@@ -46,7 +46,7 @@ for cand in ${PF_PYTHON:-python3.14 python3.13 python3.12 python3.11 python3.10 
     done
 done
 [ -n "$py" ] || die "dmgbuild needs Python 3.10 or later: set PF_PYTHON"
-venv=${PF_CACHE:-$HOME/Library/Caches/punktfunk-packaging}/dmgbuild-$(shasum -a 256 "$here/dmg-requirements.txt" | cut -c1-12)
+venv=${PF_CACHE:-$HOME/Library/Caches/rubyfunk-packaging}/dmgbuild-$(shasum -a 256 "$here/dmg-requirements.txt" | cut -c1-12)
 if [ ! -x "$venv/bin/dmgbuild" ]; then
     rm -rf "$venv"
     "$py" -m venv "$venv"
@@ -60,11 +60,11 @@ fi
 name=$(basename "$app")
 icon=$app/Contents/Resources/AppIcon.icns
 [ -f "$icon" ] || icon=
-dmg=$out/Punktfunk-Host-$version.dmg
+dmg=$out/RubyFunk-Host-$version.dmg
 mkdir -p "$out"
 rm -f "$dmg"
 "$venv/bin/dmgbuild" -s "$here/dmg-settings.py" -D app="$app" -D icon="$icon" \
-    -D background="$here/dmg-background.png" "Punktfunk Host" "$dmg" >&2
+    -D background="$here/dmg-background.png" "RubyFunk Host" "$dmg" >&2
 
 # Read the image back the way a Mac mounts it.
 mnt=$(mktemp -d)

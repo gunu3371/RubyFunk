@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# punktfunk seat runner: a headless desktop, then a stock `punktfunk-host serve` on it.
+# rubyfunk seat runner: a headless desktop, then a stock `rubyfunk-host serve` on it.
 #
-# punktfunk-seat@.service runs this as the seat's user inside a logind session. The seat contract
-# (PUNKTFUNK_SEAT_*, the ports, the trust dir, PUNKTFUNK_MGMT_TOKEN) arrives in the environment.
+# rubyfunk-seat@.service runs this as the seat's user inside a logind session. The seat contract
+# (RUBYFUNK_SEAT_*, the ports, the trust dir, RUBYFUNK_MGMT_TOKEN) arrives in the environment.
 # The desktop mirrors scripts/headless/run-headless-kde.sh; without a kwin_wayland that starts the
 # host starts gamescope itself.
 #
@@ -18,22 +18,22 @@
 # the owner's in a `background` session, another person's in the unit's `user` class, which a
 # shutdown at the machine counts as another user's session. It leaves their config and their
 # PipeWire alone, and their user manager but for another person's seat plugin runner: the
-# desktop and the host sit on a bus of their own, and the person's own punktfunk-host and
-# punktfunk-kde-session stand down while this runs (their units
-# have ConditionPathExists= on the runtime directory). Two variables say so. PUNKTFUNK_SEAT_OWNER=1 is the box owner's row, which
-# also takes the owner's host.env and stops the owner's own user units. PUNKTFUNK_SEAT_OWN_ACCOUNT=1
+# desktop and the host sit on a bus of their own, and the person's own rubyfunk-host and
+# rubyfunk-kde-session stand down while this runs (their units
+# have ConditionPathExists= on the runtime directory). Two variables say so. RUBYFUNK_SEAT_OWNER=1 is the box owner's row, which
+# also takes the owner's host.env and stops the owner's own user units. RUBYFUNK_SEAT_OWN_ACCOUNT=1
 # is another person's row: a contract seat's host on their account, with no owner's settings and
 # none of their processes stopped. The seat contract wins over any file.
 set -u
 
-HOST="${PUNKTFUNK_HOST_BIN:-/usr/bin/punktfunk-host}"
-SIZE="${PUNKTFUNK_SEAT_SIZE:-1920x1080}"
+HOST="${RUBYFUNK_HOST_BIN:-/usr/bin/rubyfunk-host}"
+SIZE="${RUBYFUNK_SEAT_SIZE:-1920x1080}"
 W="${SIZE%x*}"
 H="${SIZE#*x}"
 
 # Only the host gets the management token; kwin, plasmashell and games never see it.
-TOKEN="${PUNKTFUNK_MGMT_TOKEN:-}"
-unset PUNKTFUNK_MGMT_TOKEN
+TOKEN="${RUBYFUNK_MGMT_TOKEN:-}"
+unset RUBYFUNK_MGMT_TOKEN
 
 # Exports each KEY=value of $1 as systemd's EnvironmentFile= reads the lines host.env and the NixOS
 # settings hold, so the owner's row gets what their user unit gets. `#` and `;` lines are comments;
@@ -74,7 +74,7 @@ if [[ ${1-} == --self-test ]]; then
 #PF_TEST_COMMENTED=1
   ; PF_TEST_COMMENTED=2
 
-PUNKTFUNK_HOST_NAME=Living Room
+RUBYFUNK_HOST_NAME=Living Room
   PF_TEST_PADDED =  two  words
 PF_TEST_SINGLE='a "b" $HOME \n'
 PF_TEST_DOUBLE="say \"hi\" \$HOME \\ \n"
@@ -92,7 +92,7 @@ EOF
         echo "seat-session self-test: $1 is '${!1-unset}', not '$2'" >&2
         fails=1
     }
-    want PUNKTFUNK_HOST_NAME 'Living Room'
+    want RUBYFUNK_HOST_NAME 'Living Room'
     want PF_TEST_PADDED 'two  words'
     want PF_TEST_SINGLE 'a "b" $HOME \n'
     want PF_TEST_DOUBLE 'say "hi" $HOME \ \n'
@@ -104,8 +104,8 @@ EOF
     want PF_TEST_LAST 'no newline'
     # The compositor pick needs a runtime directory and the functions below: a second run.
     run=$(mktemp -d)
-    if ! XDG_SESSION_ID=self-test RUNTIME_DIRECTORY=$run PUNKTFUNK_SEAT_OWNER='' \
-        PUNKTFUNK_SEAT_OWN_ACCOUNT='' bash "$0" --self-test-desktop; then
+    if ! XDG_SESSION_ID=self-test RUNTIME_DIRECTORY=$run RUBYFUNK_SEAT_OWNER='' \
+        RUBYFUNK_SEAT_OWN_ACCOUNT='' bash "$0" --self-test-desktop; then
         echo "seat-session self-test: a KWin that can't start doesn't hand over to gamescope" >&2
         fails=1
     fi
@@ -120,14 +120,14 @@ EOF
 fi
 
 if [[ -z "${XDG_SESSION_ID:-}" || -z "${RUNTIME_DIRECTORY:-}" ]]; then
-    echo "seat-session: no logind session or runtime directory; run it from punktfunk-seat@.service" >&2
+    echo "seat-session: no logind session or runtime directory; run it from rubyfunk-seat@.service" >&2
     exit 1
 fi
 printf '%s\n' "$XDG_SESSION_ID" >"$RUNTIME_DIRECTORY/session"
 
-OWNER="${PUNKTFUNK_SEAT_OWNER:-}"
+OWNER="${RUBYFUNK_SEAT_OWNER:-}"
 # The person's own account: the owner's row, or another person's.
-OWN="${PUNKTFUNK_SEAT_OWN_ACCOUNT:-$OWNER}"
+OWN="${RUBYFUNK_SEAT_OWN_ACCOUNT:-$OWNER}"
 export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
 export DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-unix:path=$XDG_RUNTIME_DIR/bus}"
 
@@ -137,9 +137,9 @@ SHELL_PID=""
 # Another person's row: the plugin runner its host started in their user manager, which outlives
 # this session, ends with it. Their manager isn't on this session's bus.
 stop_runner() {
-    [[ -n "${PUNKTFUNK_SEAT_OWN_ACCOUNT:-}" && -n "${PUNKTFUNK_SEAT_ID:-}" ]] || return 0
+    [[ -n "${RUBYFUNK_SEAT_OWN_ACCOUNT:-}" && -n "${RUBYFUNK_SEAT_ID:-}" ]] || return 0
     env -u DBUS_SESSION_BUS_ADDRESS systemctl --user --no-block stop \
-        "punktfunk-scripting-seat@$PUNKTFUNK_SEAT_ID.service" >/dev/null 2>&1 || true
+        "rubyfunk-scripting-seat@$RUBYFUNK_SEAT_ID.service" >/dev/null 2>&1 || true
 }
 cleanup() {
     trap - TERM INT
@@ -188,20 +188,20 @@ EOF
     return 0
 }
 
-# The owner's settings, under the seat contract: the files PUNKTFUNK_OWNER_ENV names (a NixOS
+# The owner's settings, under the seat contract: the files RUBYFUNK_OWNER_ENV names (a NixOS
 # module's settings), then host.env, each read as data by read_env_file. The variables the
 # contract file ($1, else the unit's own) names keep its values, but for the token. With no
 # contract to read, no owner file is; an owner file it can't read is skipped.
 load_owner_settings() {
     local contract=${1-} file key extra=()
     local -A keep=()
-    # The runtime directory is /run/punktfunk-seat-<instance>, the unit's %i like the contract's.
-    if [[ -z $contract && ${RUNTIME_DIRECTORY-} =~ ^/run/punktfunk-seat-([^/]+)$ ]]; then
-        contract=/run/punktfunk/seats/${BASH_REMATCH[1]}.env
+    # The runtime directory is /run/rubyfunk-seat-<instance>, the unit's %i like the contract's.
+    if [[ -z $contract && ${RUNTIME_DIRECTORY-} =~ ^/run/rubyfunk-seat-([^/]+)$ ]]; then
+        contract=/run/rubyfunk/seats/${BASH_REMATCH[1]}.env
     fi
     # Names only: the sed pattern is the whole parser, and nothing in the file runs.
     while IFS= read -r key; do
-        [[ $key == PUNKTFUNK_MGMT_TOKEN ]] || keep[$key]="${!key-}"
+        [[ $key == RUBYFUNK_MGMT_TOKEN ]] || keep[$key]="${!key-}"
     done < <(sed -n 's/^\([A-Za-z_][A-Za-z0-9_]*\)=.*/\1/p' "$contract" 2>/dev/null)
     if ((${#keep[@]} == 0)); then
         echo "seat-session: no seat contract at '$contract'; the owner's settings stay unread" >&2
@@ -209,11 +209,11 @@ load_owner_settings() {
     fi
     # The contract leaves these two out when the box sets none, and the owner's own must not
     # stand in: they stay what the unit gave, empty if unset.
-    for key in PUNKTFUNK_WEBTRANSPORT_PORT PUNKTFUNK_WEBTRANSPORT_ORIGINS; do
+    for key in RUBYFUNK_WEBTRANSPORT_PORT RUBYFUNK_WEBTRANSPORT_ORIGINS; do
         keep[$key]="${!key-}"
     done
-    read -ra extra <<<"${PUNKTFUNK_OWNER_ENV:-}"
-    for file in "${extra[@]}" "$HOME/.config/punktfunk/host.env"; do
+    read -ra extra <<<"${RUBYFUNK_OWNER_ENV:-}"
+    for file in "${extra[@]}" "$HOME/.config/rubyfunk/host.env"; do
         [[ -r "$file" ]] && read_env_file "$file"
     done
     for key in "${!keep[@]}"; do
@@ -248,7 +248,7 @@ start_private_portal() {
     echo "seat-session: no xdg-desktop-portal found; input and capture need it" >&2
 }
 
-# A login with the password (`punktfunk-seats login`) leaves the KDE wallet waiting for this
+# A login with the password (`rubyfunk-seats login`) leaves the KDE wallet waiting for this
 # session's bus and compositor, which exist by now. Plasma's autostart doesn't run here; its
 # entry names the distro's script.
 unlock_wallet() {
@@ -270,7 +270,7 @@ unlock_wallet() {
 
 # Marks the headless host as serving once its management port answers, for the supervisor.
 mark_ready_when_serving() {
-    local port="${PUNKTFUNK_MGMT_BIND##*:}"
+    local port="${RUBYFUNK_MGMT_BIND##*:}"
     (
         until (: >"/dev/tcp/127.0.0.1/$port") 2>/dev/null; do sleep 0.5; done
         : >"$RUNTIME_DIRECTORY/ready"
@@ -281,8 +281,8 @@ alive() { [[ -z "$KWIN_PID" ]] || kill -0 "$KWIN_PID" 2>/dev/null; }
 
 # Whether the host finds a gamescope to start, by its own rungs.
 has_gamescope() {
-    [[ -x ${PUNKTFUNK_GAMESCOPE_BIN:-} || -x ${HOST%/*}/punktfunk-gamescope ]] ||
-        command -v punktfunk-gamescope >/dev/null 2>&1 || command -v gamescope >/dev/null 2>&1
+    [[ -x ${RUBYFUNK_GAMESCOPE_BIN:-} || -x ${HOST%/*}/rubyfunk-gamescope ]] ||
+        command -v rubyfunk-gamescope >/dev/null 2>&1 || command -v gamescope >/dev/null 2>&1
 }
 
 # KWin where it is installed and comes up; otherwise the host starts gamescope itself.
@@ -290,7 +290,7 @@ start_desktop() {
     command -v kwin_wayland >/dev/null 2>&1 && start_kwin
     if [[ -z "$KWIN_PID" ]]; then
         [[ -n "$OWN" && -z "$BUS_PID" ]] && start_private_bus
-        export PUNKTFUNK_COMPOSITOR=gamescope
+        export RUBYFUNK_COMPOSITOR=gamescope
     fi
     return 0
 }
@@ -304,10 +304,10 @@ start_kwin() {
     local kde=(XDG_CURRENT_DESKTOP=KDE XDG_MENU_PREFIX=plasma- KDE_FULL_SESSION=true
         KDE_SESSION_VERSION=6 DESKTOP_SESSION=plasma
         WAYLAND_DISPLAY=wayland-pf-seat KWIN_WAYLAND_NO_PERMISSION_CHECKS=1
-        "PUNKTFUNK_COMPOSITOR=${PUNKTFUNK_COMPOSITOR:-kwin}"
-        "PUNKTFUNK_VIDEO_SOURCE=${PUNKTFUNK_VIDEO_SOURCE:-virtual}"
-        "PUNKTFUNK_INPUT_BACKEND=${PUNKTFUNK_INPUT_BACKEND:-libei}"
-        "PUNKTFUNK_KWIN_VIRTUAL_PRIMARY=${PUNKTFUNK_KWIN_VIRTUAL_PRIMARY:-1}")
+        "RUBYFUNK_COMPOSITOR=${RUBYFUNK_COMPOSITOR:-kwin}"
+        "RUBYFUNK_VIDEO_SOURCE=${RUBYFUNK_VIDEO_SOURCE:-virtual}"
+        "RUBYFUNK_INPUT_BACKEND=${RUBYFUNK_INPUT_BACKEND:-libei}"
+        "RUBYFUNK_KWIN_VIRTUAL_PRIMARY=${RUBYFUNK_KWIN_VIRTUAL_PRIMARY:-1}")
     local pair name
     local -A was=()
     for pair in "${kde[@]}"; do
@@ -318,7 +318,7 @@ start_kwin() {
 
     [[ -n "$OWN" ]] && start_private_bus
     # Under the 0700 runtime dir: the DISPLAY detection below reads this file.
-    local log="$XDG_RUNTIME_DIR/punktfunk-kwin.log"
+    local log="$XDG_RUNTIME_DIR/rubyfunk-kwin.log"
     : >"$log"
     chmod 600 "$log"
     # kwin hands the apps it starts its public X display; their output lands in the log.
@@ -381,23 +381,23 @@ start_kwin() {
         DBUS_SESSION_BUS_ADDRESS ${DISPLAY:+DISPLAY} 2>/dev/null || true
 
     # Pre-authorised RemoteDesktop grant: without it the portal asks a question nobody answers.
-    local share=/usr/share/punktfunk/headless db="$HOME/.local/share/flatpak/db/kde-authorized"
-    # The Debian host package keeps this data under punktfunk-host.
-    [[ -d $share ]] || share=/usr/share/punktfunk-host/headless
+    local share=/usr/share/rubyfunk/headless db="$HOME/.local/share/flatpak/db/kde-authorized"
+    # The Debian host package keeps this data under rubyfunk-host.
+    [[ -d $share ]] || share=/usr/share/rubyfunk-host/headless
     if [[ ! -s "$db" && -s "$share/kde-authorized" ]]; then
         mkdir -p "$(dirname "$db")" && cp "$share/kde-authorized" "$db"
     fi
     # The virtual speaker the host captures; PipeWire reads its config at start.
-    local sink="$HOME/.config/pipewire/pipewire.conf.d/50-punktfunk-sink.conf"
-    if [[ ! -s "$sink" && -s "$share/punktfunk-sink.conf" ]]; then
-        mkdir -p "$(dirname "$sink")" && cp "$share/punktfunk-sink.conf" "$sink"
+    local sink="$HOME/.config/pipewire/pipewire.conf.d/50-rubyfunk-sink.conf"
+    if [[ ! -s "$sink" && -s "$share/rubyfunk-sink.conf" ]]; then
+        mkdir -p "$(dirname "$sink")" && cp "$share/rubyfunk-sink.conf" "$sink"
         systemctl --user restart pipewire 2>/dev/null || true
     fi
     # xdg-desktop-portal needs graphical-session.target, which refuses a manual start by default.
     local dropin="$HOME/.config/systemd/user/graphical-session.target.d"
-    if [[ ! -f "$dropin/10-punktfunk-headless.conf" ]]; then
+    if [[ ! -f "$dropin/10-rubyfunk-headless.conf" ]]; then
         mkdir -p "$dropin"
-        printf '[Unit]\nRefuseManualStart=no\n' >"$dropin/10-punktfunk-headless.conf"
+        printf '[Unit]\nRefuseManualStart=no\n' >"$dropin/10-rubyfunk-headless.conf"
         systemctl --user daemon-reload 2>/dev/null || true
     fi
     systemctl --user start graphical-session.target 2>/dev/null || true
@@ -432,13 +432,13 @@ if [[ ${1-} == --self-test-desktop ]]; then
     printf '#!/bin/sh\nexit 1\n' >"$fake/kwin_wayland"
     chmod 755 "$fake/kwin_wayland"
     HOST=false XDG_RUNTIME_DIR=$RUNTIME_DIRECTORY
-    unset XDG_CURRENT_DESKTOP PUNKTFUNK_COMPOSITOR PUNKTFUNK_GAMESCOPE_BIN
-    export WAYLAND_DISPLAY=theirs PUNKTFUNK_VIDEO_SOURCE=mine
+    unset XDG_CURRENT_DESKTOP RUBYFUNK_COMPOSITOR RUBYFUNK_GAMESCOPE_BIN
+    export WAYLAND_DISPLAY=theirs RUBYFUNK_VIDEO_SOURCE=mine
     (PATH=$fake start_desktop 2>/dev/null) && exit 1
     cp "$fake/kwin_wayland" "$fake/gamescope"
     PATH=$fake start_desktop 2>/dev/null
-    [[ $PUNKTFUNK_COMPOSITOR == gamescope && -z $KWIN_PID && -z ${XDG_CURRENT_DESKTOP+set} &&
-        $WAYLAND_DISPLAY == theirs && $PUNKTFUNK_VIDEO_SOURCE == mine ]]
+    [[ $RUBYFUNK_COMPOSITOR == gamescope && -z $KWIN_PID && -z ${XDG_CURRENT_DESKTOP+set} &&
+        $WAYLAND_DISPLAY == theirs && $RUBYFUNK_VIDEO_SOURCE == mine ]]
     exit
 fi
 
@@ -448,50 +448,50 @@ fi
 if [[ ${1-} == --self-test-owner ]]; then
     (
         off=$RUNTIME_DIRECTORY/off.env
-        echo 'PUNKTFUNK_WEBTRANSPORT="0"' >"$off"
-        printf '%s\n' PUNKTFUNK_WEBTRANSPORT_PORT=4433 \
-            PUNKTFUNK_WEBTRANSPORT_ORIGINS=https://owner.example >"$RUNTIME_DIRECTORY/owner-off.env"
+        echo 'RUBYFUNK_WEBTRANSPORT="0"' >"$off"
+        printf '%s\n' RUBYFUNK_WEBTRANSPORT_PORT=4433 \
+            RUBYFUNK_WEBTRANSPORT_ORIGINS=https://owner.example >"$RUNTIME_DIRECTORY/owner-off.env"
         read_env_file "$off"
-        HOME=$RUNTIME_DIRECTORY PUNKTFUNK_OWNER_ENV=$RUNTIME_DIRECTORY/owner-off.env
+        HOME=$RUNTIME_DIRECTORY RUBYFUNK_OWNER_ENV=$RUNTIME_DIRECTORY/owner-off.env
         load_owner_settings "$off"
-        port=${PUNKTFUNK_WEBTRANSPORT_PORT-unset} origins=${PUNKTFUNK_WEBTRANSPORT_ORIGINS-unset}
+        port=${RUBYFUNK_WEBTRANSPORT_PORT-unset} origins=${RUBYFUNK_WEBTRANSPORT_ORIGINS-unset}
         [[ -z $port$origins ]] && exit 0
         echo "seat-session self-test: the browser keys are '$port' and '$origins', not empty" >&2
         exit 1
     ) || exit 1
     contract=$RUNTIME_DIRECTORY/contract.env
     cat >"$contract" <<'EOF'
-PUNKTFUNK_SEAT_SESSION="1"
-PUNKTFUNK_SEAT_ID="seat-test"
-PUNKTFUNK_SEAT_OWNER="1"
-PUNKTFUNK_TRUST_DIR="/var/lib/punktfunk/seats/test/trust"
-PUNKTFUNK_PAIRING="refused"
-PUNKTFUNK_NATIVE_PORT="47001"
-PUNKTFUNK_MGMT_BIND="127.0.0.1:47002"
-PUNKTFUNK_MDNS="0"
-PUNKTFUNK_WEBTRANSPORT="1"
-PUNKTFUNK_WEBTRANSPORT_PORT="47003"
-PUNKTFUNK_WEBTRANSPORT_ORIGINS="https://a.example,https://b.example"
-PUNKTFUNK_MGMT_TOKEN=00ff
+RUBYFUNK_SEAT_SESSION="1"
+RUBYFUNK_SEAT_ID="seat-test"
+RUBYFUNK_SEAT_OWNER="1"
+RUBYFUNK_TRUST_DIR="/var/lib/rubyfunk/seats/test/trust"
+RUBYFUNK_PAIRING="refused"
+RUBYFUNK_NATIVE_PORT="47001"
+RUBYFUNK_MGMT_BIND="127.0.0.1:47002"
+RUBYFUNK_MDNS="0"
+RUBYFUNK_WEBTRANSPORT="1"
+RUBYFUNK_WEBTRANSPORT_PORT="47003"
+RUBYFUNK_WEBTRANSPORT_ORIGINS="https://a.example,https://b.example"
+RUBYFUNK_MGMT_TOKEN=00ff
 EOF
     # What the unit's EnvironmentFile= gives the script; the token is already out of it.
     read_env_file "$contract"
-    unset PUNKTFUNK_MGMT_TOKEN
-    sed -n '/^PUNKTFUNK_MGMT_TOKEN=/!s/=.*/=owner/p' "$contract" >"$RUNTIME_DIRECTORY/owner.env"
-    echo 'PUNKTFUNK_HOST_NAME=Owner Box' >>"$RUNTIME_DIRECTORY/owner.env"
-    HOME=$RUNTIME_DIRECTORY PUNKTFUNK_OWNER_ENV=$RUNTIME_DIRECTORY/owner.env
-    punktfunk_env() { env | grep '^PUNKTFUNK_' | LC_ALL=C sort; }
-    want=$({ punktfunk_env; echo 'PUNKTFUNK_HOST_NAME=Owner Box'; } | LC_ALL=C sort)
+    unset RUBYFUNK_MGMT_TOKEN
+    sed -n '/^RUBYFUNK_MGMT_TOKEN=/!s/=.*/=owner/p' "$contract" >"$RUNTIME_DIRECTORY/owner.env"
+    echo 'RUBYFUNK_HOST_NAME=Owner Box' >>"$RUNTIME_DIRECTORY/owner.env"
+    HOME=$RUNTIME_DIRECTORY RUBYFUNK_OWNER_ENV=$RUNTIME_DIRECTORY/owner.env
+    rubyfunk_env() { env | grep '^RUBYFUNK_' | LC_ALL=C sort; }
+    want=$({ rubyfunk_env; echo 'RUBYFUNK_HOST_NAME=Owner Box'; } | LC_ALL=C sort)
     load_owner_settings "$contract"
-    got=$(punktfunk_env)
+    got=$(rubyfunk_env)
     [[ $got == "$want" ]] || { diff <(echo "$want") <(echo "$got") >&2; exit 1; }
     # The runtime directory's instance names the contract. Another shape names none, and a
     # contract that isn't there leaves the owner's files unread; the seat still starts.
-    unset PUNKTFUNK_HOST_NAME
-    read_with() { RUNTIME_DIRECTORY=$1 load_owner_settings 2>&1; echo "${PUNKTFUNK_HOST_NAME-unset}"; }
-    [[ $(read_with /run/punktfunk-seat-gone) == *"at '/run/punktfunk/seats/gone.env'"*unset ]] ||
+    unset RUBYFUNK_HOST_NAME
+    read_with() { RUNTIME_DIRECTORY=$1 load_owner_settings 2>&1; echo "${RUBYFUNK_HOST_NAME-unset}"; }
+    [[ $(read_with /run/rubyfunk-seat-gone) == *"at '/run/rubyfunk/seats/gone.env'"*unset ]] ||
         { echo "seat-session self-test: the runtime directory doesn't name the contract" >&2; exit 1; }
-    for dir in /run/punktfunk-seat- /run/punktfunk-seat-a/b /tmp/punktfunk-seat-a ''; do
+    for dir in /run/rubyfunk-seat- /run/rubyfunk-seat-a/b /tmp/rubyfunk-seat-a ''; do
         [[ $(read_with "$dir") == *"at ''"*unset ]] ||
             { echo "seat-session self-test: '$dir' names a contract" >&2; exit 1; }
     done
@@ -502,19 +502,19 @@ if [[ -n "$OWNER" ]]; then
     load_owner_settings
     # The owner's own host must not hold the row's ports. Nothing streams their headless desktop
     # while it is down, and a second desktop takes single-instance apps such as Steam.
-    systemctl --user stop punktfunk-host.service punktfunk-kde-session.service 2>/dev/null || true
+    systemctl --user stop rubyfunk-host.service rubyfunk-kde-session.service 2>/dev/null || true
     mark_ready_when_serving
 fi
 install_switch_commands
 start_desktop
 
 # The host restarts on its own, backing off while it fails, for as long as the desktop lives. A
-# desktop that dies ends the seat and the unit's Restart= starts it over. PUNKTFUNK_SEAT_HEADLESS
+# desktop that dies ends the seat and the unit's Restart= starts it over. RUBYFUNK_SEAT_HEADLESS
 # tells the owner's host it runs here, not at the desk, so Game Mode is its own.
 delay=1
 while alive; do
     started=$SECONDS
-    PUNKTFUNK_SEAT_HEADLESS=1 PUNKTFUNK_MGMT_TOKEN="$TOKEN" "$HOST" serve &
+    RUBYFUNK_SEAT_HEADLESS=1 RUBYFUNK_MGMT_TOKEN="$TOKEN" "$HOST" serve &
     wait $!
     echo "seat-session: host exited with $?; restarting in ${delay}s" >&2
     # This loop outlives the host, so systemd won't reap what a dead host started. Its gamescope

@@ -1,9 +1,9 @@
-//! The supervisor's Unix socket. It is open to root, to the `punktfunk` user, and to the box
+//! The supervisor's Unix socket. It is open to root, to the `rubyfunk` user, and to the box
 //! owner for box-wide Flatpaks.
 //!
 //! Each connection carries one request, framed as on the Windows pipe ([`crate::ipc::answer`]).
 //!
-//! The socket file is `0660 root:punktfunk-door`, where `punktfunk-door` is the door user's own
+//! The socket file is `0660 root:rubyfunk-door`, where `rubyfunk-door` is the door user's own
 //! group, plus an ACL entry for the box owner's uid. The file mode is not the check, though. The
 //! check is the kernel's record of who connected (`SO_PEERCRED`): a peer that
 //! [`command_allowed`] refuses is closed with no answer.
@@ -27,11 +27,11 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// Where the daemon listens and the box host connects.
-pub const SOCKET_PATH: &str = "/run/punktfunk/seats.sock";
+pub const SOCKET_PATH: &str = "/run/rubyfunk/seats.sock";
 
 /// The door user's primary group, which reads this socket and the box's library. Not
-/// `punktfunk`, the group of the vhci attach nodes.
-pub const DOOR_GROUP: &str = "punktfunk-door";
+/// `rubyfunk`, the group of the vhci attach nodes.
+pub const DOOR_GROUP: &str = "rubyfunk-door";
 
 /// Requests served at once. A connection past it is closed unanswered.
 const MAX_CONNECTIONS: usize = 8;
@@ -45,20 +45,20 @@ const FLATPAK_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 /// a request to sync it now is not worth a longer wait.
 const SYNC_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// Root, or the `punktfunk` user when it exists. With no such user only root is let in.
-pub fn peer_allowed(peer_uid: u32, punktfunk_uid: Option<u32>) -> bool {
-    peer_uid == 0 || punktfunk_uid == Some(peer_uid)
+/// Root, or the `rubyfunk` user when it exists. With no such user only root is let in.
+pub fn peer_allowed(peer_uid: u32, rubyfunk_uid: Option<u32>) -> bool {
+    peer_uid == 0 || rubyfunk_uid == Some(peer_uid)
 }
 
 /// Whether `peer_uid` may send `command`: anything as a peer [`peer_allowed`] lets in, a
 /// box-wide Flatpak or emulator change as the box owner `owner_uid`, nothing otherwise.
 pub fn command_allowed(
     peer_uid: u32,
-    punktfunk_uid: Option<u32>,
+    rubyfunk_uid: Option<u32>,
     owner_uid: Option<u32>,
     command: &Command,
 ) -> bool {
-    peer_allowed(peer_uid, punktfunk_uid)
+    peer_allowed(peer_uid, rubyfunk_uid)
         || (owner_uid == Some(peer_uid)
             && matches!(
                 command,
@@ -170,10 +170,10 @@ pub fn serve(listener: UnixListener, service: Arc<SeatService<LinuxBackend>>) {
 }
 
 fn handle(service: &SeatService<LinuxBackend>, mut stream: UnixStream) {
-    let punktfunk = accounts::lookup("punktfunk").ok().flatten().map(|u| u.uid);
+    let rubyfunk = accounts::lookup("rubyfunk").ok().flatten().map(|u| u.uid);
     let owner = service.backend().owner_uid();
     let uid = match peer_uid(&stream) {
-        Ok(uid) if peer_allowed(uid, punktfunk) || owner == Some(uid) => uid,
+        Ok(uid) if peer_allowed(uid, rubyfunk) || owner == Some(uid) => uid,
         Ok(uid) => {
             tracing::warn!(uid, "seats socket refused a peer");
             return;
@@ -185,7 +185,7 @@ fn handle(service: &SeatService<LinuxBackend>, mut stream: UnixStream) {
     };
     let _ = stream.set_write_timeout(Some(REQUEST_TIMEOUT));
     let admit = |command: &Command| {
-        let allowed = command_allowed(uid, punktfunk, owner, command);
+        let allowed = command_allowed(uid, rubyfunk, owner, command);
         if !allowed {
             tracing::warn!(uid, "seats socket refused the box owner a command");
         }
@@ -318,11 +318,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn root_and_the_punktfunk_user_are_served_and_nobody_else() {
+    fn root_and_the_rubyfunk_user_are_served_and_nobody_else() {
         assert!(peer_allowed(0, None));
         assert!(peer_allowed(0, Some(972)));
         assert!(peer_allowed(972, Some(972)));
-        assert!(!peer_allowed(972, None), "no punktfunk user: root only");
+        assert!(!peer_allowed(972, None), "no rubyfunk user: root only");
         assert!(!peer_allowed(1000, Some(972)));
         assert!(!peer_allowed(975, Some(972)), "a seat user is not the door");
     }

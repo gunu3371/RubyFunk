@@ -16,7 +16,7 @@ you.
 | Art or details for every game | `defineMetadataPlugin`: [below](#a-source-of-art-and-details) |
 | Work before a game starts | `serveUi({ title, holds })`: [below](#hold-a-launch) |
 | Titles that download before they play | `serveUi({ title, install })`: [below](#install-a-title) |
-| Reacting to events only | `definePlugin({ name, main: async (pf) => … })` from `@punktfunk/host` |
+| Reacting to events only | `definePlugin({ name, main: async (pf) => … })` from `@rubyfunk/host` |
 
 Keep Effect values inside the plugin: the runner bundles its own copy of Effect, so the default
 export must be a plain async `main`. `definePluginKit` and `defineLibraryPlugin` build that for you.
@@ -27,7 +27,7 @@ A console page runs sandboxed, with an origin of its own: no cookies, `localStor
 `indexedDB`, and no access to the console or another plugin's page.
 
 - Its address carries its credential in the first path segment, so reach your API with relative
-  URLs or through `resolvePluginBase()` from `@punktfunk/plugin-kit/react`, never a hand-written
+  URLs or through `resolvePluginBase()` from `@rubyfunk/plugin-kit/react`, never a hand-written
   `/plugin-ui/<id>/`.
 - Keep state in your plugin's backend.
 - Don't send `fetch` with `credentials: "include"`.
@@ -39,7 +39,7 @@ game's page in the console. Pass `game` to `serveUi`:
 
 ```ts
 import { Effect, Schema } from "effect";
-import { handedPath, serveUi } from "@punktfunk/plugin-kit";
+import { handedPath, serveUi } from "@rubyfunk/plugin-kit";
 
 const Section = Schema.Struct({
   enabled: Schema.Boolean.annotate({ title: "Swap this game's files" }),
@@ -66,12 +66,12 @@ yield* serveUi({
 ## A source of art and details
 
 An Art & Metadata source fills covers and details for games other plugins list, the way
-[`punktfunk-plugin-steamgriddb`](https://git.unom.io/unom/punktfunk-plugin-steamgriddb) covers every
+[`rubyfunk-plugin-steamgriddb`](https://git.unom.io/unom/punktfunk-plugin-steamgriddb) covers every
 game. Write how to find a game and what to fetch for it; `defineMetadataPlugin` does the rest:
 
 ```ts
 import { Effect, Schema } from "effect";
-import { defineMetadataPlugin } from "@punktfunk/plugin-kit/metadata";
+import { defineMetadataPlugin } from "@rubyfunk/plugin-kit/metadata";
 
 export const plugin = defineMetadataPlugin({
   name: "covers",

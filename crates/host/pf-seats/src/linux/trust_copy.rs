@@ -30,7 +30,7 @@ use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 
 /// The box's pairing list: who a seat host admits. A person's seat gets it filtered.
-const PAIRED: &str = "punktfunk1-paired.json";
+const PAIRED: &str = "rubyfunk1-paired.json";
 
 /// Box files a seat host reads; any may not exist yet. Never the box's identity: a seat host
 /// mints its own, and clients reach it through the pin the box's `Redirect` carries.
@@ -76,7 +76,7 @@ pub(super) fn pin_dir(state: &Path, id: &SeatId) -> PathBuf {
 /// while the host has none. `home` is a seat user's or the owner's, so it goes through
 /// [`safe_open`].
 pub(super) fn copy_pin(home: &Path, dst: &Path) -> std::io::Result<()> {
-    copy_cert(home, &[".config", "punktfunk"], dst)
+    copy_cert(home, &[".config", "rubyfunk"], dst)
 }
 
 /// [`copy_pin`] for a person's row, whose host keeps its identity in the row's own
@@ -931,14 +931,14 @@ pub(super) mod tests {
         }
         let gid = own_gid(&box_dir);
         let reader = Reader::group(gid);
-        std::fs::write(box_dir.join("punktfunk1-paired.json"), "[1]").unwrap();
+        std::fs::write(box_dir.join("rubyfunk1-paired.json"), "[1]").unwrap();
         std::fs::write(box_dir.join("profiles.json"), "{}").unwrap();
         assert!(refresh_trust(&box_dir, &state, &id(), reader).unwrap());
         let trust = trust_dir(&state, &id());
 
         // A second link makes the paired list unreadable to the copy; profiles still follow.
         std::fs::hard_link(
-            box_dir.join("punktfunk1-paired.json"),
+            box_dir.join("rubyfunk1-paired.json"),
             temp.path().join("backup"),
         )
         .unwrap();
@@ -946,7 +946,7 @@ pub(super) mod tests {
         let error = refresh_trust(&box_dir, &state, &id(), reader).unwrap_err();
         assert_eq!(error.code, "trust_copy");
         assert_eq!(
-            std::fs::read_to_string(trust.join("punktfunk1-paired.json")).unwrap(),
+            std::fs::read_to_string(trust.join("rubyfunk1-paired.json")).unwrap(),
             "[1]"
         );
         assert_eq!(
@@ -956,7 +956,7 @@ pub(super) mod tests {
 
         let gone = temp.path().join("gone");
         assert!(!refresh_trust(&gone, &state, &id(), reader).unwrap());
-        assert!(trust.join("punktfunk1-paired.json").exists());
+        assert!(trust.join("rubyfunk1-paired.json").exists());
         assert!(trust.join("profiles.json").exists());
     }
 
@@ -1025,7 +1025,7 @@ pub(super) mod tests {
         use super::super::safe_open::tests::{fifo, within};
         let temp = tempfile::tempdir().unwrap();
         let (home, pin) = (temp.path().join("home"), temp.path().join("pin"));
-        let config = home.join(".config/punktfunk");
+        let config = home.join(".config/rubyfunk");
         std::fs::create_dir_all(&config).unwrap();
         fifo(&config.join("native-cert.pem"));
         let (h, p) = (home.clone(), pin.clone());

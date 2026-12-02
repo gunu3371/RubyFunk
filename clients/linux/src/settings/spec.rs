@@ -294,7 +294,7 @@ mod tests {
                 .map(|v| format!("{v:?}").to_lowercase())
                 .collect(),
             "hud_placement" => HudCorner::ALL.iter().map(|c| c.as_name().into()).collect(),
-            "stats_scale_pct" => (punktfunk_core::hud::STATS_SCALE_PCTS.iter())
+            "stats_scale_pct" => (rubyfunk_core::hud::STATS_SCALE_PCTS.iter())
                 .map(|p| p.to_string())
                 .collect(),
             "refresh_hz" => REFRESH.iter().map(|hz| hz.to_string()).collect(),

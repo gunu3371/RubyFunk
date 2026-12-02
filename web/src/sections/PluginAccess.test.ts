@@ -35,8 +35,8 @@ test("Later forgets requests that are no longer pending", () => {
 });
 
 test("a request through a link names the folder it opens first, the link below", () => {
-	const target = "/home/u/.local/share/punktfunk/emulators/x/app";
-	const link = "/home/u/.local/share/punktfunk/plugins/p/state/x";
+	const target = "/home/u/.local/share/rubyfunk/emulators/x/app";
+	const link = "/home/u/.local/share/rubyfunk/plugins/p/state/x";
 	const access = {
 		plugin: "p",
 		grants: [],
@@ -69,7 +69,7 @@ const pending = (access: PluginAccessSnapshot) =>
 	);
 
 test("an install shows its download while it runs, and its failure until the next try", () => {
-	const app = "/home/u/.local/share/punktfunk/emulators/cemu/app";
+	const app = "/home/u/.local/share/rubyfunk/emulators/cemu/app";
 	const asked = {
 		plugin: "rom-manager",
 		grants: [],

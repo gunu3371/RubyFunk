@@ -6,7 +6,7 @@
 //! so a host that stops is this device, offline. Every management call to this device dials
 //! [`LOOPBACK`] (`library::HostApi`), so the host sees a loopback peer.
 
-use punktfunk_core::client::NativeClient;
+use rubyfunk_core::client::NativeClient;
 use std::collections::BTreeMap;
 #[cfg(any(desktop, test))]
 use std::collections::BTreeSet;

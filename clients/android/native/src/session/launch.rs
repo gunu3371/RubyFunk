@@ -4,7 +4,7 @@ use jni::errors::LogErrorAndDefault;
 use jni::objects::{JObject, JString};
 use jni::sys::jlong;
 use jni::EnvUnowned;
-use punktfunk_core::quic::{LaunchOutcome, LaunchOutcomeKind};
+use rubyfunk_core::quic::{LaunchOutcome, LaunchOutcomeKind};
 
 use super::SESSIONS;
 
@@ -13,7 +13,9 @@ use super::SESSIONS;
 /// `{"id", "message", "params": {name: value}}`; `""` otherwise. The latest verdict wins, so poll
 /// it. Cheap; safe on the UI thread.
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_io_unom_punktfunk_kit_NativeBridge_nativeLaunchRefusal<'local>(
+pub extern "system" fn Java_io_github_gunu3371_rubyfunk_kit_NativeBridge_nativeLaunchRefusal<
+    'local,
+>(
     mut env: EnvUnowned<'local>,
     _this: JObject<'local>,
     handle: jlong,
@@ -50,7 +52,7 @@ fn refusal_json(o: &LaunchOutcome) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::refusal_json;
-    use punktfunk_core::quic::{LaunchOutcome, LaunchOutcomeKind as Kind};
+    use rubyfunk_core::quic::{LaunchOutcome, LaunchOutcomeKind as Kind};
 
     fn parsed(o: &LaunchOutcome) -> serde_json::Value {
         serde_json::from_str(&refusal_json(o).expect("a refusal")).unwrap()

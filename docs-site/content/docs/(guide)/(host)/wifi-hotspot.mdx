@@ -28,7 +28,7 @@ tool that runs it beside the connection, such as
 ## Create the hotspot
 
 A hotspot the host already has, from your desktop's Wi-Fi settings, works too. Skip to
-[Let Punktfunk through](#let-punktfunk-through), and use its name from `nmcli connection show`
+[Let RubyFunk through](#let-rubyfunk-through), and use its name from `nmcli connection show`
 where this page says `pf-hotspot`.
 
 1. Find the Wi-Fi adapter's name in the `DEVICE` column. It is `wlp3s0` on this page:
@@ -41,7 +41,7 @@ where this page says `pf-hotspot`.
 
    ```sh
    nmcli connection add type wifi ifname wlp3s0 con-name pf-hotspot autoconnect no \
-     ssid Punktfunk mode ap wifi.band a ipv4.method shared ipv6.method ignore \
+     ssid RubyFunk mode ap wifi.band a ipv4.method shared ipv6.method ignore \
      wifi-sec.key-mgmt wpa-psk wifi-sec.psk 'choose-a-passphrase'
    nmcli connection up pf-hotspot
    ```
@@ -64,7 +64,7 @@ where this page says `pf-hotspot`.
    | Whenever the host is on | `nmcli connection modify pf-hotspot connection.autoconnect yes` |
    | While your phone streams | The hooks in [Turn it on with each stream](#turn-it-on-with-each-stream) |
 
-## Let Punktfunk through
+## Let RubyFunk through
 
 The hotspot needs its own firewall rules. [Ports & firewall](/docs/ports) says which firewall the
 host runs; with none, skip this.
@@ -72,17 +72,17 @@ host runs; with none, skip this.
 <Tabs items={['firewalld', 'ufw']}>
 <Tab value="firewalld">
 
-NetworkManager puts a hotspot in the `nm-shared` zone, which blocks Punktfunk:
+NetworkManager puts a hotspot in the `nm-shared` zone, which blocks RubyFunk:
 
 ```sh
-sudo firewall-cmd --permanent --zone=nm-shared --add-service=punktfunk-native
+sudo firewall-cmd --permanent --zone=nm-shared --add-service=rubyfunk-native
 sudo firewall-cmd --reload
 ```
 
 </Tab>
 <Tab value="ufw">
 
-`punktfunk-native` already covers the hotspot. These give the phone an address, name lookups and
+`rubyfunk-native` already covers the hotspot. These give the phone an address, name lookups and
 the internet through the host's wired adapter, `enp4s0` here. Without the internet, a phone sends
 the stream over mobile data:
 
@@ -116,7 +116,7 @@ under **Client name**, and pick **Run a command** under **Then**.
    phone that lost its stream while switching networks reconnect:
 
    ```sh
-   sleep 20; if punktfunk-host ctl status --json | grep -q '"active_sessions":0'; then nmcli connection down pf-hotspot; fi
+   sleep 20; if rubyfunk-host ctl status --json | grep -q '"active_sessions":0'; then nmcli connection down pf-hotspot; fi
    ```
 
 When the hotspot turns off, the phone goes back to your home Wi-Fi.
@@ -143,12 +143,12 @@ names a tool that keeps it.
 
 ### The phone joined the hotspot, then the stream stopped
 
-The firewall blocks Punktfunk on the hotspot. Add the rules in
-[Let Punktfunk through](#let-punktfunk-through). A hotspot that NetworkManager doesn't run takes
+The firewall blocks RubyFunk on the hotspot. Add the rules in
+[Let RubyFunk through](#let-rubyfunk-through). A hotspot that NetworkManager doesn't run takes
 the rules in [Ports & firewall](/docs/ports#enable-the-profiles) instead.
 
 ### The hotspot doesn't turn on with a stream
 
 The host log says `hook command exited non-zero` for `nmcli`: read it on the console's
-**Troubleshooting** page or with `journalctl --user -u punktfunk-host`. Run the **Session started**
+**Troubleshooting** page or with `journalctl --user -u rubyfunk-host`. Run the **Session started**
 command in a terminal to see NetworkManager's reason.

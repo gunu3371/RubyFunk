@@ -12,7 +12,7 @@ use pf_client_core::shortcuts::Press;
 use pf_client_core::start;
 use pf_client_core::trust::{HudCorner, StatsVerbosity};
 use pf_l10n::{client, common, desktop};
-use punktfunk_core::hud::{stats_scale, STATS_SCALE_PCTS};
+use rubyfunk_core::hud::{stats_scale, STATS_SCALE_PCTS};
 use windows_reactor::*;
 
 /// Names the host the Start in row resolves to, and says when it resolves to nothing — which

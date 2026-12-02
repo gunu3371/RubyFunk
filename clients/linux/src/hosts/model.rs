@@ -344,7 +344,7 @@ mod tests {
     fn a_saved_host_is_not_also_discovered() {
         let advert = |key: &str, fp: &str| DiscoveredHost {
             key: key.into(),
-            fullname: format!("{key}._punktfunk._udp.local."),
+            fullname: format!("{key}._rubyfunk._udp.local."),
             name: key.into(),
             addr: "10.0.0.9".into(),
             port: 9777,
@@ -378,7 +378,7 @@ mod tests {
     fn an_unsaved_host_that_does_not_answer_reads_offline() {
         let asleep = DiscoveredHost {
             key: "den".into(),
-            fullname: "den._punktfunk._udp.local.".into(),
+            fullname: "den._rubyfunk._udp.local.".into(),
             name: "Den".into(),
             addr: "10.0.0.5".into(),
             port: 9777,

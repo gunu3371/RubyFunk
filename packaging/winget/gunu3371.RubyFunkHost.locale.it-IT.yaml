@@ -1,0 +1,51 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.locale.1.6.0.schema.json
+PackageIdentifier: gunu3371.RubyFunkHost
+PackageVersion: 0.19.2
+PackageLocale: it-IT
+
+Publisher: gunu3371
+PublisherUrl: https://github.com/gunu3371/RubyFunk
+PublisherSupportUrl: https://punktfunk.unom.io/community
+PrivacyUrl: https://unom.io/en/legal/privacy#punktfunk-apps
+PackageName: RubyFunk Host
+PackageUrl: https://docs.punktfunk.unom.io/docs/windows-host
+License: MIT OR Apache-2.0
+LicenseUrl: https://github.com/gunu3371/RubyFunk/blob/main/LICENSE-MIT
+Copyright: Copyright (c) unom
+ShortDescription: Host di streaming di giochi a bassa latenza — trasmetti i giochi del tuo PC a qualsiasi client RubyFunk o Moonlight.
+Description: |-
+  RubyFunk Host trasforma un PC con Windows 11 in un server di streaming di giochi a bassa latenza. Cattura il
+  desktop o uno schermo virtuale dedicato, codifica con NVENC / AMF / QSV / Vulkan e trasmette tramite il
+  proprio protocollo QUIC nativo ai client RubyFunk su Windows, macOS, iOS, tvOS, Android e Linux —
+  oppure tramite GameStream ai client Moonlight standard.
+
+  Il programma di installazione include il driver per schermo virtuale pf-vdisplay (streaming alla risoluzione nativa e in HDR
+  senza un monitor fisico), controller virtuali DualSense / DualShock 4 / Xbox 360 e una console web di gestione
+  disponibile sulla porta 47992.
+Tags:
+  - game-streaming
+  - remote-desktop
+  - moonlight
+  - gamestream
+  - streaming
+  - remote-play
+ReleaseNotesUrl: https://github.com/gunu3371/RubyFunk/blob/main/docs/releases/v0.19.2.md
+InstallationNotes: |-
+  Console web di gestione:  https://<this-PC>:47992
+    Questa installazione ha generato una password di accesso e non l’ha mostrata. Visualizzala da una
+    PowerShell COME AMMINISTRATORE, PRIMA del primo accesso:   rubyfunk-host web password
+    La console conserva poi solo un hash con salt in %ProgramData%\rubyfunk\web-password, quindi una
+    password dimenticata si reimposta così: rimetti una riga RUBYFUNK_UI_PASSWORD=<your-password> in quel
+    file ed esegui  rubyfunk-host service restart
+
+  Configurazione:  %ProgramData%\rubyfunk\host.env
+  Log:             %ProgramData%\rubyfunk\logs\
+
+  Il servizio host parte automaticamente con il sistema. `rubyfunk-host` è nel PATH di sistema — esegui
+  `rubyfunk-host service status` da un prompt dei comandi come amministratore per controllarlo.
+Documentations:
+  - DocumentLabel: Windows Host Setup
+    DocumentUrl: https://docs.punktfunk.unom.io/docs/windows-host
+
+ManifestType: locale
+ManifestVersion: 1.6.0

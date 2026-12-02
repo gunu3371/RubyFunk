@@ -35,7 +35,7 @@ pub struct SeatDefaults {
     /// The box listens on IPv6, so each seat does: the door redirects a client to the address
     /// it dialed.
     pub ipv6: bool,
-    /// The box answers public IPv6 addresses (`PUNKTFUNK_IPV6_PUBLIC`), so each seat does.
+    /// The box answers public IPv6 addresses (`RUBYFUNK_IPV6_PUBLIC`), so each seat does.
     pub ipv6_public: bool,
     /// The most seats the box holds. No seat applies it: the Linux supervisor reads it.
     pub seat_limit: usize,

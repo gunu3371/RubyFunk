@@ -1,11 +1,11 @@
-//! `punktfunk-seats node-owner`: tells udev which user owns a controller's device node.
+//! `rubyfunk-seats node-owner`: tells udev which user owns a controller's device node.
 //!
 //! udev runs it for each device node, through `IMPORT{program}` in
-//! `packaging/linux/65-punktfunk-seats.rules`. It prints `PF_SEAT_USER` lines, which give the node
+//! `packaging/linux/65-rubyfunk-seats.rules`. It prints `PF_SEAT_USER` lines, which give the node
 //! to one seat's user, or `PF_SEAT_REFUSED`, which makes the node root-only, or nothing, which
 //! leaves the distro's rules in charge. How it decides:
 //!
-//! - The supervisor stamps the `phys` of every pad it makes with `punktfunk-seat:`. A stamped
+//! - The supervisor stamps the `phys` of every pad it makes with `rubyfunk-seat:`. A stamped
 //!   node goes to a seat only when the supervisor recorded that exact device ([`made_devices`]).
 //!   A stamped node with no record is refused, because anyone can write a stamp.
 //! - A node with no stamp is left alone, unless it belongs to a desk pad lent to a seat
@@ -23,12 +23,12 @@ use crate::ipc::{Diagnostic, DiagnosticLevel};
 use std::os::unix::fs::MetadataExt as _;
 use std::path::Path;
 
-/// What the supervisor stamps on a seat's pad: `punktfunk-seat:<mark>/…`.
-const PHYS_PREFIX: &str = "punktfunk-seat:";
+/// What the supervisor stamps on a seat's pad: `rubyfunk-seat:<mark>/…`.
+const PHYS_PREFIX: &str = "rubyfunk-seat:";
 /// The rule's line for a stamped node no record vouches for.
 const REFUSED: &str = "PF_SEAT_REFUSED=1\n";
 /// This module's udev rule, and where distros keep udev rules.
-const RULE: &str = "65-punktfunk-seats.rules";
+const RULE: &str = "65-rubyfunk-seats.rules";
 const RULE_DIRS: [&str; 5] = [
     "/etc/udev/rules.d",
     "/run/udev/rules.d",
@@ -75,7 +75,7 @@ pub fn diagnostics() -> Vec<Diagnostic> {
             "pad_fence",
             "the seat pad fence rule is installed",
             "The seat pad fence rule isn't installed, so the box's own Steam can open a seat's \
-             controllers. Reinstall the punktfunk-seats package.",
+             controllers. Reinstall the rubyfunk-seats package.",
         ),
         lending_row(lends_installed()),
         row(
@@ -83,7 +83,7 @@ pub fn diagnostics() -> Vec<Diagnostic> {
             "pad_broker",
             "the pad broker is listening",
             "The pad broker isn't listening, so a seat gets no controller. Restart \
-             punktfunk-seats.",
+             rubyfunk-seats.",
         ),
         match std::fs::metadata("/dev/cuse") {
             Err(_) => row(
@@ -116,7 +116,7 @@ fn lending_row(installed: bool) -> Diagnostic {
         Diagnostic::warning(
             "pad_lending",
             "The installed seat rule can't give a controller to a profile, so a controller \
-             given away stays with this PC. Reinstall the punktfunk-seats package.",
+             given away stays with this PC. Reinstall the rubyfunk-seats package.",
         )
         .worded("seatcheck_pad_lending_missing")
     }
@@ -334,7 +334,7 @@ fn has_row(user: &accounts::Passwd, unit_env: &Path) -> bool {
 
 /// What the rule reads: the user, its uid and the seat name the node goes on.
 pub fn lines(account: &str, uid: u32) -> String {
-    format!("PF_SEAT_USER={account}\nPF_SEAT_UID={uid}\nPF_SEAT=seat-punktfunk-{account}\n")
+    format!("PF_SEAT_USER={account}\nPF_SEAT_UID={uid}\nPF_SEAT=seat-rubyfunk-{account}\n")
 }
 
 /// Whether `dev` or an ancestor carries a seat's stamp: an input device's `phys`, or a HID
@@ -361,7 +361,7 @@ fn hid_phys(uevent: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
-/// The account in a uinput proxy's devpath, `/devices/virtual/cuse/punktfunk!uinput-<account>`,
+/// The account in a uinput proxy's devpath, `/devices/virtual/cuse/rubyfunk!uinput-<account>`,
 /// when it is a plain user name. Sysfs spells the devname's `/` as `!`.
 fn account_of_proxy(devpath: &str) -> Option<String> {
     let name = devpath.strip_prefix("/devices/virtual/cuse/")?;
@@ -386,17 +386,17 @@ mod tests {
     fn a_uinput_proxy_names_its_seat() {
         let cuse = "/devices/virtual/cuse/";
         assert_eq!(
-            account_of_proxy(&format!("{cuse}punktfunk!uinput-pf-seat-2")),
+            account_of_proxy(&format!("{cuse}rubyfunk!uinput-pf-seat-2")),
             Some("pf-seat-2".into())
         );
-        assert_eq!(account_of_proxy(&format!("{cuse}punktfunk!uinput-")), None);
+        assert_eq!(account_of_proxy(&format!("{cuse}rubyfunk!uinput-")), None);
         assert_eq!(
-            account_of_proxy(&format!("{cuse}punktfunk!uinput-a!b")),
+            account_of_proxy(&format!("{cuse}rubyfunk!uinput-a!b")),
             None
         );
         assert_eq!(account_of_proxy(&format!("{cuse}fuse-thing")), None);
         assert_eq!(
-            account_of_proxy("/devices/virtual/misc/punktfunk!uinput-pf-seat-2"),
+            account_of_proxy("/devices/virtual/misc/rubyfunk!uinput-pf-seat-2"),
             None
         );
     }
@@ -404,11 +404,11 @@ mod tests {
     #[test]
     fn a_hid_devices_uevent_names_its_phys() {
         let uevent = "DRIVER=playstation\nHID_ID=0003:0000054C:00000CE6\n\
-                      HID_NAME=Punktfunk DualSense 0\nHID_PHYS=punktfunk-seat:pf-seat-1/dualsense/0\n\
-                      HID_UNIQ=punktfunk-ds-0\nMODALIAS=hid:b0003g0001v0000054Cp00000CE6\n";
+                      HID_NAME=RubyFunk DualSense 0\nHID_PHYS=rubyfunk-seat:pf-seat-1/dualsense/0\n\
+                      HID_UNIQ=rubyfunk-ds-0\nMODALIAS=hid:b0003g0001v0000054Cp00000CE6\n";
         assert_eq!(
             hid_phys(uevent).as_deref(),
-            Some("punktfunk-seat:pf-seat-1/dualsense/0")
+            Some("rubyfunk-seat:pf-seat-1/dualsense/0")
         );
         assert_eq!(hid_phys("DRIVER=x\n"), None);
     }
@@ -475,15 +475,15 @@ mod tests {
         let mut record = made_devices::DeviceRecord::new(&tree.dir, "pf-seat-1", false).unwrap();
         // Numbers no test box has: `made` refreshes the real device's nodes.
         record.made("input900042").unwrap();
-        let real = tree.uinput("input900042", "punktfunk-seat:pf-seat-1/steam/1");
+        let real = tree.uinput("input900042", "rubyfunk-seat:pf-seat-1/steam/1");
         assert_eq!(tree.judge(&real), seat("pf-seat-1"));
-        let forged = tree.uinput("input900041", "punktfunk-seat:pf-seat-1/steam/1");
+        let forged = tree.uinput("input900041", "rubyfunk-seat:pf-seat-1/steam/1");
         assert_eq!(
             tree.judge(&forged),
             Verdict::Refused,
             "a copy numbered lower"
         );
-        let other = tree.uinput("input900043", "punktfunk-seat:pf-seat-2/0");
+        let other = tree.uinput("input900043", "rubyfunk-seat:pf-seat-2/0");
         assert_eq!(tree.judge(&other), Verdict::Refused, "another seat's stamp");
         let desk = tree.uinput("input900044", "");
         assert_eq!(tree.judge(&desk), Verdict::Nobody, "the box's own pad");
@@ -503,7 +503,7 @@ mod tests {
     fn a_uhid_pad_passes_by_its_token_bound_to_the_lowest_device() {
         let tree = Tree::new();
         let record = made_devices::DeviceRecord::new(&tree.dir, "pf-seat-1", true).unwrap();
-        let stamp = format!("punktfunk-seat:{}/dualsense/0", record.mark());
+        let stamp = format!("rubyfunk-seat:{}/dualsense/0", record.mark());
         let [raw, input] = tree.uhid("0003:054C:0CE6.0014", &stamp);
         let [copy_raw, copy_input] = tree.uhid("0003:054C:0CE6.0015", &stamp);
         assert_eq!(
@@ -539,13 +539,10 @@ mod tests {
     fn a_uhid_stamp_without_its_record_is_refused() {
         let tree = Tree::new();
         let record = made_devices::DeviceRecord::new(&tree.dir, "pf-seat-1", true).unwrap();
-        let unrecorded = format!("punktfunk-seat:{}/dualsense/0", "A".repeat(22));
+        let unrecorded = format!("rubyfunk-seat:{}/dualsense/0", "A".repeat(22));
         let [raw, _] = tree.uhid("0003:054C:0CE6.0001", &unrecorded);
         assert_eq!(tree.judge(&raw), Verdict::Refused);
-        let [old, _] = tree.uhid(
-            "0003:054C:0CE6.0002",
-            "punktfunk-seat:pf-seat-1/dualsense/0",
-        );
+        let [old, _] = tree.uhid("0003:054C:0CE6.0002", "rubyfunk-seat:pf-seat-1/dualsense/0");
         assert_eq!(tree.judge(&old), Verdict::Refused);
         let [bluetooth, _] = tree.uhid("0005:054C:0CE6.0003", "a0:b1:c2:d3:e4:f5");
         assert_eq!(tree.judge(&bluetooth), Verdict::Nobody);
@@ -558,7 +555,7 @@ mod tests {
         let tree = Tree::new();
         let dev = "/devices/pci0000:00/0000:00:14.0/usb1/1-2/1-2:1.0/input/input8";
         std::fs::create_dir_all(tree.sys.join(&dev[1..]).join("event2")).unwrap();
-        std::fs::write(tree.sys.join(&dev[1..]).join("phys"), "punktfunk-seat:x/0").unwrap();
+        std::fs::write(tree.sys.join(&dev[1..]).join("phys"), "rubyfunk-seat:x/0").unwrap();
         assert_eq!(tree.judge(&format!("{dev}/event2")), Verdict::Refused);
     }
 
@@ -571,7 +568,7 @@ mod tests {
         let user = |gecos: &str| {
             accounts::parse_passwd(&format!("bob:x:1000:1000:{gecos}:/home/bob:/bin/sh")).unwrap()
         };
-        let seat = user("punktfunk-seat=0123456789abcdef0123456789abcdef");
+        let seat = user("rubyfunk-seat=0123456789abcdef0123456789abcdef");
         assert!(has_row(&seat, &env), "a seat's account");
         assert!(!has_row(&user("Bob"), &env), "a person with no row");
         std::fs::write(&env, "").unwrap();
@@ -718,7 +715,7 @@ mod tests {
     /// refused node of every kind a seat's line hands over root's.
     #[test]
     fn the_shipped_rule_gates_on_the_lend_records() {
-        let rules = include_str!("../../../../../packaging/linux/65-punktfunk-seats.rules");
+        let rules = include_str!("../../../../../packaging/linux/65-rubyfunk-seats.rules");
         assert!(rules.contains(&format!("TEST==\"{}\"", lent::DIR)));
         assert!(rules
             .contains("SUBSYSTEM==\"input|hidraw|usb|sound|tty\", ENV{PF_SEAT_REFUSED}==\"1\""));
@@ -728,7 +725,7 @@ mod tests {
     fn the_rule_reads_three_lines() {
         assert_eq!(
             lines("pf-seat-1", 987),
-            "PF_SEAT_USER=pf-seat-1\nPF_SEAT_UID=987\nPF_SEAT=seat-punktfunk-pf-seat-1\n"
+            "PF_SEAT_USER=pf-seat-1\nPF_SEAT_UID=987\nPF_SEAT=seat-rubyfunk-pf-seat-1\n"
         );
     }
 }

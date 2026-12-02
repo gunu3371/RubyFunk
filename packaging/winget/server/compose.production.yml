@@ -1,7 +1,7 @@
-# winget REST source for the punktfunk Windows host, on unom-1 (Hetzner Cloud).
+# winget REST source for the rubyfunk Windows host, on unom-1 (Hetzner Cloud).
 #
-# Caddy on that same box terminates TLS for winget.punktfunk.unom.io and reverse_proxies to :3240,
-# exactly as it already does for docs.punktfunk.unom.io -> :3220. This inner service speaks plain
+# Caddy on that same box terminates TLS for winget.rubyfunk.unom.io and reverse_proxies to :3240,
+# exactly as it already does for docs.rubyfunk.unom.io -> :3220. This inner service speaks plain
 # HTTP and is not published beyond the box. `winget source add` refuses anything but HTTPS with a
 # publicly trusted certificate, so that edge vhost is a hard requirement, not decoration.
 #
@@ -15,7 +15,7 @@
 # ./data/data.json is NOT shipped by deploy-services.yml — windows-host.yml copies it on each stable
 # tag (the same split the flatpak repo uses: config deploys separately from content). server.mjs
 # reloads it on mtime change, so publishing a release needs no restart here.
-name: punktfunk-winget-prod
+name: rubyfunk-winget-prod
 services:
   winget:
     image: oven/bun:1.4.4-alpine

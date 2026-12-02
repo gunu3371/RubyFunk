@@ -1,4 +1,4 @@
-//! The macOS host's virtual HID mouse and keyboard, behind `PUNKTFUNK_HID_INPUT=1`: one
+//! The macOS host's virtual HID mouse and keyboard, behind `RUBYFUNK_HID_INPUT=1`: one
 //! `IOHIDUserDevice` with [`pf_driver_proto::mouse`]'s relative mouse and keyboard collections.
 //! GameController and raw HID readers see it as hardware; a posted CGEvent reaches neither.
 //! Off, or refused for want of the entitlement, every event stays on CGEvent. So does every
@@ -18,7 +18,7 @@ use crate::scroll::WheelAxis;
 use pf_driver_proto::mouse::{
     keyboard_report, relative_moves, relative_report, set_key, wheel_turns, KEYBOARD_BITMAP_LEN,
 };
-use punktfunk_core::input::{InputEvent, InputKind};
+use rubyfunk_core::input::{InputEvent, InputKind};
 
 /// `BTN_LEFT`: [`mouse_op`]'s buttons count up from it in HID order (primary, secondary,
 /// middle, X1, X2).
@@ -117,13 +117,13 @@ mod device {
     use pf_driver_proto::mouse::{
         rel_keyboard_rdesc, MOUSE_PID, MOUSE_REL_REPORT_ID, MOUSE_VER, MOUSE_VID,
     };
-    use punktfunk_core::input::InputEvent;
+    use rubyfunk_core::input::InputEvent;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Mutex;
     use std::time::{Duration, Instant};
 
     /// `1` puts mouse and keyboard on the virtual HID device. Read when the injector opens.
-    const HID_INPUT_ENV: &str = "PUNKTFUNK_HID_INPUT";
+    const HID_INPUT_ENV: &str = "RUBYFUNK_HID_INPUT";
 
     /// The device and what it holds. Dropping it lets go of both, then removes the device.
     pub(crate) struct HidInput {
@@ -143,9 +143,9 @@ mod device {
                 vendor: MOUSE_VID.into(),
                 product: MOUSE_PID.into(),
                 version: MOUSE_VER.into(),
-                name: "Punktfunk Virtual Mouse",
-                manufacturer: "Punktfunk",
-                serial: "punktfunk-mouse".into(),
+                name: "RubyFunk Virtual Mouse",
+                manufacturer: "RubyFunk",
+                serial: "rubyfunk-mouse".into(),
                 rdesc: rel_keyboard_rdesc(),
                 bluetooth: false,
                 // The wheel multipliers off: one count is one detent.
@@ -247,8 +247,8 @@ mod device {
 mod tests {
     use super::*;
     use pf_driver_proto::mouse::{KEYBOARD_REPORT_ID, MOUSE_REL_REPORT_ID};
-    use punktfunk_core::input::mouse_counts_flags;
-    use punktfunk_core::input::scroll::{ScrollEvent, ScrollPhase, ScrollSource, SCROLL_SCALE};
+    use rubyfunk_core::input::mouse_counts_flags;
+    use rubyfunk_core::input::scroll::{ScrollEvent, ScrollPhase, ScrollSource, SCROLL_SCALE};
 
     fn ev(kind: InputKind, code: u32, x: i32, y: i32, flags: u32) -> InputEvent {
         InputEvent {

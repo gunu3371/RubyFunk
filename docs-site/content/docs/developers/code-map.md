@@ -24,25 +24,25 @@ other; `scripts/ci/check-crate-groups.py` fails CI if one does.
 
 | To change | Start in |
 |---|---|
-| A message or number on the wire | `crates/core/punktfunk-core/src/quic/`; every number is in `quic/v2/registry.rs` |
-| Packets, error correction or encryption | `crates/core/punktfunk-core/src/{packet,fec,crypto.rs}` |
-| What a session does on the host | `crates/host/punktfunk-host/src/native.rs` and `native/` |
+| A message or number on the wire | `crates/core/rubyfunk-core/src/quic/`; every number is in `quic/v2/registry.rs` |
+| Packets, error correction or encryption | `crates/core/rubyfunk-core/src/{packet,fec,crypto.rs}` |
+| What a session does on the host | `crates/host/rubyfunk-host/src/native.rs` and `native/` |
 | Support for another compositor | `crates/host/pf-vdisplay`, one backend per compositor behind `VirtualDisplay` |
 | An encoder backend | `crates/host/pf-encode`; the `Encoder` trait is in `pf-encode-core` |
 | A capture source | `crates/host/pf-capture`; the contract is `docs/adr/0001` |
 | How input reaches the desktop | `crates/host/pf-inject` |
-| A management API route | `crates/host/punktfunk-host/src/mgmt/`, then the [checklist](/docs/developers/management-api#changing-the-api) |
+| A management API route | `crates/host/rubyfunk-host/src/mgmt/`, then the [checklist](/docs/developers/management-api#changing-the-api) |
 | A host setting | `crates/host/pf-host-config`, the settings registry |
 | The web console | `web/` |
 | The desktop clients' stream window | `crates/client/pf-presenter`; the overlay and gamepad UI are `pf-console-ui` |
 | The decode ladder | `crates/client/pf-client-video` |
-| Text a person reads | `l10n/messages`, never a literal in code ([docs/l10n.md](https://git.unom.io/unom/punktfunk/src/branch/main/docs/l10n.md)) |
+| Text a person reads | `l10n/messages`, never a literal in code ([docs/l10n.md](https://github.com/gunu3371/RubyFunk/blob/main/docs/l10n.md)) |
 
 ## Shared by host and clients
 
 | Path | What |
 |---|---|
-| `crates/core/punktfunk-core` | Wire format, FEC, crypto, pacing and the QUIC control plane (`quic` feature) |
+| `crates/core/rubyfunk-core` | Wire format, FEC, crypto, pacing and the QUIC control plane (`quic` feature) |
 | `crates/core/pf-dmabuf` | dmabuf fence wait and read-only mapping (Linux) |
 | `crates/core/pf-update-check` | The signed update manifest |
 | `crates/core/pf-fluent` | WinUI theme colours and motion for the Windows client and installer |
@@ -56,9 +56,9 @@ other; `scripts/ci/check-crate-groups.py` fails CI if one does.
 
 | Path | What |
 |---|---|
-| `crates/host/punktfunk-host` | The host: sessions, both protocol planes, management API, game library, CLI |
-| `crates/host/punktfunk-encode-worker` | Separate binary for PyroWave and the NVIDIA frame convert, at raised GPU priority |
-| `crates/host/punktfunk-capture-worker` | Windows Graphics Capture and its encoder, as the signed-in user |
+| `crates/host/rubyfunk-host` | The host: sessions, both protocol planes, management API, game library, CLI |
+| `crates/host/rubyfunk-encode-worker` | Separate binary for PyroWave and the NVIDIA frame convert, at raised GPU priority |
+| `crates/host/rubyfunk-capture-worker` | Windows Graphics Capture and its encoder, as the signed-in user |
 | `crates/host/pf-vdisplay` | Virtual outputs: one backend per compositor, the Windows driver, macOS |
 | `crates/host/pf-capture` | Capture behind `Capturer`: PipeWire, direct Wayland, the Windows driver and WGC, ScreenCaptureKit |
 | `crates/host/pf-encode-core` | The `Encoder` trait and the policy every backend shares |
@@ -73,22 +73,22 @@ other; `scripts/ci/check-crate-groups.py` fails CI if one does.
 | `crates/host/pf-host-config` | The settings registry, its store and the environment switches |
 | `crates/host/pf-paths`, `pf-paths-win` | Config directory and owner-private files; Windows DACL checks |
 | `crates/host/pf-driver-proto` | The contract between the host and the Windows drivers |
-| `crates/host/pf-seats`, `punktfunk-seats` | The seat supervisor: inside the service on Windows, a root daemon on Linux |
+| `crates/host/pf-seats`, `rubyfunk-seats` | The seat supervisor: inside the service on Windows, a root daemon on Linux |
 | `crates/host/pf-seat-keeper`, `pf-seat-audio` | A Windows seat's RDP keeper, in a workspace of its own; the seat's audio endpoint DLL |
 
 ## Clients
 
 | Path | What |
 |---|---|
-| `crates/client/punktfunk-ffi` | The C ABI over the core |
+| `crates/client/rubyfunk-ffi` | The C ABI over the core |
 | `crates/client/pf-client-core` | Client plumbing: session pump, audio, gamepads, trust, discovery |
 | `crates/client/pf-client-video` | Decode ladder, Vulkan device handoff, colour maths, PyroWave decode |
 | `crates/client/pf-presenter` | SDL3 window, Vulkan swapchain, input capture |
 | `crates/client/pf-console-ui` | The Skia UI: stats overlay, gamepad home, library, settings |
-| `clients/session` | `punktfunk-session`, the stream window every desktop front-end starts |
-| `clients/linux`, `clients/windows` | The GTK4 and WinUI 3 apps (`punktfunk-client`) |
-| `clients/cli` | `punktfunk`, the headless CLI |
-| `clients/probe` | `punktfunk-probe`, the reference client and measurement tool |
+| `clients/session` | `rubyfunk-session`, the stream window every desktop front-end starts |
+| `clients/linux`, `clients/windows` | The GTK4 and WinUI 3 apps (`rubyfunk-client`) |
+| `clients/cli` | `rubyfunk`, the headless CLI |
+| `clients/probe` | `rubyfunk-probe`, the reference client and measurement tool |
 | `clients/apple` | The Swift app for macOS, iOS, iPadOS, tvOS and visionOS; `native/` is its static library |
 | `clients/android` | The Kotlin app for phone and TV; `native/` is its JNI core |
 | `clients/decky` | The Steam Deck plugin, which starts the CLI |
@@ -101,8 +101,8 @@ and pin these crates as git dependencies.
 
 | Path | What |
 |---|---|
-| `crates/install/punktfunk-setup`, `punktfunk-setup-win` | The guided Linux installer that `install.sh` fetches; the Windows installer wizard |
-| `crates/install/punktfunk-tray` | The tray status icon |
+| `crates/install/rubyfunk-setup`, `rubyfunk-setup-win` | The guided Linux installer that `install.sh` fetches; the Windows installer wizard |
+| `crates/install/rubyfunk-tray` | The tray status icon |
 | `crates/install/pf-update` | The root helper for updates started from the console |
 | `packaging/` | apt, rpm, Arch, Flatpak, Bazzite, bootc, Nix, the macOS app, the Windows installer and drivers, winget |
 
@@ -111,8 +111,8 @@ and pin these crates as git dependencies.
 | Path | What |
 |---|---|
 | `web/` | The web console: TanStack Start, server-rendered on Bun. orval generates its API client from `api/openapi.json`. |
-| `sdk/` | `@punktfunk/host`, the TypeScript client for the management API, and the plugin runner `punktfunk-scripting` |
-| `plugin-kit/` | `@punktfunk/plugin-kit`, the kit plugins are written with |
+| `sdk/` | `@rubyfunk/host`, the TypeScript client for the management API, and the plugin runner `rubyfunk-scripting` |
+| `plugin-kit/` | `@rubyfunk/plugin-kit`, the kit plugins are written with |
 | `l10n/` | Every message a person reads, one folder per part under `l10n/messages/` (`web`, `host`, `common` and the clients), and `pf-l10n`, which compiles and checks them |
 | `docs-site/` | This site |
 
@@ -136,7 +136,7 @@ virtual display.
 
 | Path | What |
 |---|---|
-| `api/openapi.json`, `include/punktfunk_core.h` | The generated API spec and C header, checked in ([Generated files](/docs/developers/contributing#generated-files)) |
+| `api/openapi.json`, `include/rubyfunk_core.h` | The generated API spec and C header, checked in ([Generated files](/docs/developers/contributing#generated-files)) |
 | `tools/` | `gen-headers`, and probes such as `loss-harness`, `scroll-probe`, `cursor-probe`, `wl-scanout-probe`, `wgc-probe` and `display-disturb` |
 | `ci/`, `scripts/` | CI builder images; install, packaging and CI scripts |
 | `docs/` | House rules for people who change the code: writing, localization, identifiers, settings, and the decision records in `docs/adr/` |

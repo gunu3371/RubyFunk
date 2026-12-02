@@ -1,7 +1,7 @@
-//! Virtual touchpad ("Punktfunk Touchpad"): a per-session uinput clickpad that libinput turns
+//! Virtual touchpad ("RubyFunk Touchpad"): a per-session uinput clickpad that libinput turns
 //! into pointer motion, scrolling, gestures and clicks under the compositor's own touchpad
 //! settings. Gated like the pen: `/dev/uinput` opens, the node is not a seat proxy, and
-//! `PUNKTFUNK_TOUCHPAD` is not off. The handshake excludes gamescope.
+//! `RUBYFUNK_TOUCHPAD` is not off. The handshake excludes gamescope.
 //!
 //! The host's contract, in the order it calls:
 //! - [`supported`] and [`taps`] once per session at the handshake: `FEATURE_TOUCHPAD` and
@@ -23,7 +23,7 @@ use crate::uinput_abi::{
     UI_SET_KEYBIT, UI_SET_PROPBIT,
 };
 use anyhow::Result;
-use punktfunk_core::quic::{
+use rubyfunk_core::quic::{
     PadContact, PadState, TOUCHPAD_MAX_CONTACTS, TOUCHPAD_PAD_MAX_X, TOUCHPAD_PAD_MAX_Y,
     TOUCHPAD_UNITS_PER_MM,
 };
@@ -61,7 +61,7 @@ const TOOLS: [u16; SLOTS] = [
 const UINPUT: &str = "/dev/uinput";
 
 pub fn supported() -> bool {
-    if pf_host_config::env_on("PUNKTFUNK_TOUCHPAD") == Some(false) {
+    if pf_host_config::env_on("RUBYFUNK_TOUCHPAD") == Some(false) {
         return false;
     }
     crate::uapi::open_nonblock(UINPUT).is_ok()
@@ -264,8 +264,8 @@ impl VirtualTouchpad {
             product: 0x5054, // "PT"
             version: 1,
         };
-        dev.create(id, b"Punktfunk Touchpad", 0)?;
-        tracing::info!("virtual touchpad created (Punktfunk Touchpad, uinput)");
+        dev.create(id, b"RubyFunk Touchpad", 0)?;
+        tracing::info!("virtual touchpad created (RubyFunk Touchpad, uinput)");
         Ok(VirtualTouchpad {
             dev,
             enc: Encoder::default(),
@@ -292,7 +292,7 @@ impl VirtualTouchpad {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use punktfunk_core::quic::{touchpad_scan_time, TouchpadContact, TouchpadFrame};
+    use rubyfunk_core::quic::{touchpad_scan_time, TouchpadContact, TouchpadFrame};
     use std::thread::sleep;
     use std::time::{Duration, Instant};
 

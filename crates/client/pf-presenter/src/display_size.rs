@@ -100,7 +100,7 @@ pub(crate) fn picture_mm(
     shown: (u32, u32),
     desktop: (u32, u32),
     panel: (u32, u32),
-    fit: punktfunk_core::video_fit::VideoFit,
+    fit: rubyfunk_core::video_fit::VideoFit,
     match_window: bool,
 ) -> Option<(u16, u16)> {
     // A rotated desktop turns the panel with it.
@@ -118,7 +118,7 @@ pub(crate) fn picture_mm(
     if match_window {
         return Some((u16::try_from(pw).ok()?, u16::try_from(ph).ok()?));
     }
-    let p = punktfunk_core::video_fit::place(fit, shown, mode);
+    let p = rubyfunk_core::video_fit::place(fit, shown, mode);
     if p.is_empty() {
         return None;
     }
@@ -135,7 +135,7 @@ pub(crate) fn picture_mm(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use punktfunk_core::video_fit::VideoFit;
+    use rubyfunk_core::video_fit::VideoFit;
 
     /// A 128-byte EDID of `w`×`h` cm naming `name`.
     fn edid(w: u8, h: u8, name: &str) -> Vec<u8> {

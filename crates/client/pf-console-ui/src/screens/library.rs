@@ -159,7 +159,7 @@ pub(crate) struct LibraryScreen {
     /// Held, not re-derived: `Store("Steam")` and `Platform("Steam")` both read "Steam".
     filter_label: Option<String>,
     /// A title search as typed: titles containing it stay, both folded by
-    /// [`punktfunk_core::search::fold`].
+    /// [`rubyfunk_core::search::fold`].
     query: Option<String>,
     /// A collection's or a search's shelf: the pills and the field, no rows.
     drilled: bool,
@@ -525,7 +525,7 @@ impl LibraryScreen {
     /// sort: the Collections row groups the order the view was cut from.
     fn recollate(&mut self) {
         let sorted = crate::collate::filtered(&self.games[..], self.sort, self.filter.as_ref());
-        let fold = punktfunk_core::search::fold;
+        let fold = rubyfunk_core::search::fold;
         let query = self.query.as_deref().map(fold);
         self.view = (sorted.iter().copied())
             .filter(|&i| !self.banded(&self.games[i]))

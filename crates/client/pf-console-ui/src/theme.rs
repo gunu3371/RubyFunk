@@ -1311,12 +1311,11 @@ mod tests {
     fn embedded_fonts_load() {
         let fonts = build_fonts().expect("Geist faces load");
         for w in [W::Regular, W::Medium, W::SemiBold, W::Bold] {
-            assert!(fonts.measure("Punktfunk", w, 16.0) > 0.0);
+            assert!(fonts.measure("RubyFunk", w, 16.0) > 0.0);
         }
         // Heavier faces are wider at the same size: four distinct faces, not one reused.
         assert!(
-            fonts.measure("Punktfunk", W::Bold, 16.0)
-                > fonts.measure("Punktfunk", W::Regular, 16.0)
+            fonts.measure("RubyFunk", W::Bold, 16.0) > fonts.measure("RubyFunk", W::Regular, 16.0)
         );
     }
 
@@ -1397,7 +1396,7 @@ mod tests {
         for fonts in [&mut shared, &mut separate] {
             fonts.add_fallback(&[TEST_FALLBACK]).unwrap();
         }
-        let text = "Punktfunk Ж \u{e58a} 日本 한국 ①";
+        let text = "RubyFunk Ж \u{e58a} 日本 한국 ①";
         for w in [W::Regular, W::Bold] {
             for c in text.chars() {
                 let (a, b) = (shared.face_for(c, w), separate.face_for(c, w));

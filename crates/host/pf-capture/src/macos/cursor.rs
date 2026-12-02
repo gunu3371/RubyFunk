@@ -93,7 +93,7 @@ impl Pointer {
             }
         };
         std::thread::Builder::new()
-            .name("punktfunk-sck-pointer".into())
+            .name("rubyfunk-sck-pointer".into())
             .spawn(mover)
             .ok()?;
         let (stop, stopped) = mpsc::channel();
@@ -111,7 +111,7 @@ impl Pointer {
             }
         };
         std::thread::Builder::new()
-            .name("punktfunk-sck-cursor".into())
+            .name("rubyfunk-sck-cursor".into())
             .spawn(reader)
             .ok()?;
         Some(Pointer {

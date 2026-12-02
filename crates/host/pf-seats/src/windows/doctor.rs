@@ -110,7 +110,7 @@ pub(crate) fn report_rows(facts: BoxFacts) -> Vec<Diagnostic> {
         rows.push(
             Diagnostic::error(
                 "identity",
-                "Punktfunk's service isn't running as Local System. Reinstall Punktfunk.",
+                "RubyFunk's service isn't running as Local System. Reinstall RubyFunk.",
             )
             .worded("seatcheck_identity"),
         );
@@ -168,7 +168,7 @@ pub(crate) fn report_rows(facts: BoxFacts) -> Vec<Diagnostic> {
             Diagnostic::error(
                 "host_executable",
                 format!(
-                    "A Punktfunk file is missing ({}). Reinstall Punktfunk.",
+                    "A RubyFunk file is missing ({}). Reinstall RubyFunk.",
                     missing.display()
                 ),
             )
@@ -181,8 +181,8 @@ pub(crate) fn report_rows(facts: BoxFacts) -> Vec<Diagnostic> {
         rows.push(
             Diagnostic::error(
                 "seat_display_rank",
-                "Windows' own Remote Desktop display driver is newer than Punktfunk's, so seats \
-                 start without a picture. Update Punktfunk.",
+                "Windows' own Remote Desktop display driver is newer than RubyFunk's, so seats \
+                 start without a picture. Update RubyFunk.",
             )
             .worded("seatcheck_seat_display_rank"),
         );
@@ -265,7 +265,7 @@ fn driver_row(driver: &DriverState) -> Diagnostic {
         }
         DriverState::Outdated => Diagnostic::warning(
             "seat_display_driver",
-            "The seat display driver is older than this Punktfunk. Seats update it when they next start.",
+            "The seat display driver is older than this RubyFunk. Seats update it when they next start.",
         )
         .worded("seatcheck_seat_display_driver_outdated"),
         DriverState::Missing => Diagnostic::error(
@@ -276,7 +276,7 @@ fn driver_row(driver: &DriverState) -> Diagnostic {
         .worded("seatcheck_seat_display_driver_missing"),
         DriverState::Unstaged => Diagnostic::error(
             "seat_display_driver",
-            "The seat display driver isn't on this PC. Reinstall Punktfunk.",
+            "The seat display driver isn't on this PC. Reinstall RubyFunk.",
         )
         .worded("seatcheck_seat_display_driver_unstaged"),
     }
@@ -397,7 +397,7 @@ fn account_row(seat: &Seat, inspection: &AccountInspection, group: &str) -> Diag
             ))
         } else {
             ("seatcheck_account_not_ours", format!(
-                "Its Windows account {account} is missing or isn't Punktfunk's. Remove the profile and add it again."
+                "Its Windows account {account} is missing or isn't RubyFunk's. Remove the profile and add it again."
             ))
         })
     } else if !inspection.credential_blob {
@@ -405,12 +405,12 @@ fn account_row(seat: &Seat, inspection: &AccountInspection, group: &str) -> Diag
             (
                 "seatcheck_account_password_lost_adopted",
                 format!(
-                "Punktfunk has lost {account}'s password. Enter it again on the profile's card."
-            ),
+                    "RubyFunk has lost {account}'s password. Enter it again on the profile's card."
+                ),
             )
         } else {
             ("seatcheck_account_password_lost", format!(
-                "Punktfunk has lost the password of its Windows account {account}. Remove the profile and add it again."
+                "RubyFunk has lost the password of its Windows account {account}. Remove the profile and add it again."
             ))
         })
     } else if inspection.administrator {
@@ -719,7 +719,7 @@ mod tests {
             pick(&rows, "identity"),
             (
                 Error,
-                "Punktfunk's service isn't running as Local System. Reinstall Punktfunk.".into()
+                "RubyFunk's service isn't running as Local System. Reinstall RubyFunk.".into()
             )
         );
         let rows = report_rows(healthy());
@@ -890,7 +890,7 @@ mod tests {
             pick(&rows, "host_executable"),
             (
                 Error,
-                "A Punktfunk file is missing (pf-keeper.exe). Reinstall Punktfunk.".into()
+                "A RubyFunk file is missing (pf-keeper.exe). Reinstall RubyFunk.".into()
             )
         );
     }
@@ -914,7 +914,7 @@ mod tests {
             row(DriverState::Outdated),
             (
                 Warning,
-                "The seat display driver is older than this Punktfunk. Seats update it when they next start."
+                "The seat display driver is older than this RubyFunk. Seats update it when they next start."
                     .into()
             )
         );
@@ -931,7 +931,7 @@ mod tests {
             row(DriverState::Unstaged),
             (
                 Error,
-                "The seat display driver isn't on this PC. Reinstall Punktfunk.".into()
+                "The seat display driver isn't on this PC. Reinstall RubyFunk.".into()
             )
         );
     }
@@ -958,8 +958,8 @@ mod tests {
             pick(&rows, "seat_display_rank"),
             (
                 Error,
-                "Windows' own Remote Desktop display driver is newer than Punktfunk's, so seats \
-                 start without a picture. Update Punktfunk."
+                "Windows' own Remote Desktop display driver is newer than RubyFunk's, so seats \
+                 start without a picture. Update RubyFunk."
                     .into()
             )
         );
@@ -1109,7 +1109,7 @@ mod tests {
     fn healthy_seat() -> SeatFacts {
         SeatFacts {
             account: Ok(inspection()),
-            group: "punktfunk-seats",
+            group: "rubyfunk-seats",
             box_steam: true,
             seat_steam: true,
             status: state(RuntimeState::Running, None),
@@ -1188,7 +1188,7 @@ mod tests {
         };
         let missing = (
             Error,
-            "Its Windows account pfs-one is missing or isn't Punktfunk's. Remove the profile and add it again."
+            "Its Windows account pfs-one is missing or isn't RubyFunk's. Remove the profile and add it again."
                 .to_string(),
         );
         let lost = (
@@ -1215,7 +1215,7 @@ mod tests {
             }),
             (
                 Error,
-                "Punktfunk has lost the password of its Windows account pfs-one. Remove the profile and add it again."
+                "RubyFunk has lost the password of its Windows account pfs-one. Remove the profile and add it again."
                     .into()
             )
         );
@@ -1249,7 +1249,7 @@ mod tests {
         }
         let left = (
             Warning,
-            "Its Windows account pfs-one left the punktfunk-seats group. It's put back when the seat next starts."
+            "Its Windows account pfs-one left the rubyfunk-seats group. It's put back when the seat next starts."
                 .to_string(),
         );
         assert_eq!(
@@ -1316,7 +1316,7 @@ mod tests {
             }),
             (
                 Error,
-                "Punktfunk has lost Bärbel Ott's password. Enter it again on the profile's card."
+                "RubyFunk has lost Bärbel Ott's password. Enter it again on the profile's card."
                     .into()
             )
         );
@@ -1351,7 +1351,7 @@ mod tests {
             }),
             (
                 Warning,
-                "Its Windows account Bärbel Ott left the punktfunk-seats group. It's put back when the seat next starts."
+                "Its Windows account Bärbel Ott left the rubyfunk-seats group. It's put back when the seat next starts."
                     .into()
             )
         );

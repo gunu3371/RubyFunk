@@ -22,7 +22,7 @@ graph TD
 |---|---|---|
 | Built by | A push to `main` that touches a platform's paths | A `vX.Y.Z` tag, every platform |
 | Version | One minor ahead of the latest stable tag, plus a per-channel build suffix | The tag |
-| Published to | Each platform's canary channel | Each stable channel, plus one [Gitea release](https://git.unom.io/unom/punktfunk/releases) with every artifact |
+| Published to | Each platform's canary channel | Each stable channel, plus one [Gitea release](https://github.com/gunu3371/RubyFunk/releases) with every artifact |
 | Android | Play open testing (`beta`) and closed testing (`alpha`) | Play production at 100% |
 | Apple | TestFlight | TestFlight; the App Store after you submit it |
 | Host update check | Canary manifest, after each Windows host canary | Stable manifest, published by `announce` |
@@ -30,7 +30,7 @@ graph TD
 `scripts/ci/pf-version.sh` (and its PowerShell twin `pf-version.ps1`) derives every version, so
 nothing is bumped by hand to move canary: cutting `v0.40.0` moves the next canary to `0.41.0`.
 Where a store needs a numeric version (MSIX, the App Store), a `-rc` or `+meta` suffix is dropped.
-The Linux packages hand the version to the build as `PUNKTFUNK_BUILD_VERSION`, which `--version`
+The Linux packages hand the version to the build as `RUBYFUNK_BUILD_VERSION`, which `--version`
 reports; the Windows packer stamps it into the finished binary.
 
 ## Cut a stable release
@@ -41,7 +41,7 @@ reports; the Windows packer stamps it into the finished binary.
      `packaging/windows/drivers`, `crates/host/pf-seat-keeper` and `fuzz`;
    - both OpenAPI copies, whose `info.version` follows the crate version;
    - `docs/releases/vX.Y.Z.md`, `docs/releases/whatsnew/vX.Y.Z.txt`, the `CHANGELOG.md` card and a
-     `<release>` entry in `packaging/flatpak/io.unom.punktfunk.metainfo.xml`
+     `<release>` entry in `packaging/flatpak/io.github.gunu3371.rubyfunk.metainfo.xml`
      ([Release notes](#release-notes)).
 
    ```sh
@@ -50,7 +50,7 @@ reports; the Windows packer stamps it into the finished binary.
      cargo metadata --offline --format-version 1 --manifest-path "$d/Cargo.toml" >/dev/null
    done
    cargo update --manifest-path crates/host/pf-seat-keeper/Cargo.toml -p pf-seats -p pf-paths
-   cargo run -p punktfunk-host --locked -- openapi > api/openapi.json
+   cargo run -p rubyfunk-host --locked -- openapi > api/openapi.json
    cp api/openapi.json docs-site/public/openapi.json
    ```
 
@@ -92,9 +92,9 @@ reports; the Windows packer stamps it into the finished binary.
 ## Release notes
 
 Write them in the cut commit, before the tag, with the `write-release-notes` skill
-([.agents/skills/write-release-notes/SKILL.md](https://git.unom.io/unom/punktfunk/src/branch/main/.agents/skills/write-release-notes/SKILL.md)).
+([.agents/skills/write-release-notes/SKILL.md](https://github.com/gunu3371/RubyFunk/blob/main/.agents/skills/write-release-notes/SKILL.md)).
 It reads `git log` since the previous tag. Voice and shape:
-[docs/writing.md §2](https://git.unom.io/unom/punktfunk/src/branch/main/docs/writing.md#2-changelogs).
+[docs/writing.md §2](https://github.com/gunu3371/RubyFunk/blob/main/docs/writing.md#2-changelogs).
 
 | File | Reader | Rule |
 |---|---|---|
@@ -106,4 +106,4 @@ Ordinary pull requests don't touch `CHANGELOG.md`. A change the reader must act 
 `BREAKING CHANGE:` footer, which the skill turns into **Before you update**. To edit the notes after
 the tag, change the file on `main` and dispatch `announce` again (it posts to Discord again), or
 patch the release body through the Gitea API. Flow and voice in full:
-[docs/releases/README.md](https://git.unom.io/unom/punktfunk/src/branch/main/docs/releases/README.md).
+[docs/releases/README.md](https://github.com/gunu3371/RubyFunk/blob/main/docs/releases/README.md).

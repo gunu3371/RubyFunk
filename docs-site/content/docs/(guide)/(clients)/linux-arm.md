@@ -1,6 +1,6 @@
 ---
 title: Linux on ARM
-description: What the Punktfunk app decodes in hardware on ARM Linux devices — Steam Frame, Raspberry Pi 5, Rockchip boards, Snapdragon laptops, Apple silicon — and what it decodes on the processor instead.
+description: What the RubyFunk app decodes in hardware on ARM Linux devices — Steam Frame, Raspberry Pi 5, Rockchip boards, Snapdragon laptops, Apple silicon — and what it decodes on the processor instead.
 ---
 
 Find what your ARM Linux device decodes in hardware, and what to expect where it can't.
@@ -18,7 +18,7 @@ host picks a codec the device decodes in hardware.
 | Rockchip RK3588 boards | HEVC, 8-bit |
 | Apple silicon (Asahi Linux) | Nothing: H.264 on the processor |
 
-Three limits come from the device's Linux drivers, not from Punktfunk:
+Three limits come from the device's Linux drivers, not from RubyFunk:
 
 - **Raspberry Pi 5** decodes HEVC on Raspberry Pi OS's kernel only, and every frame is copied once
   on its way to the screen.
@@ -37,7 +37,7 @@ The [stats overlay](/docs/stats) names the decoder at its **Detailed** level. `n
 device's hardware decoder; `software` is the processor.
 
 To pin the hardware decoder or name its device node, set
-[`PUNKTFUNK_DECODER` or `PUNKTFUNK_V4L2_DEVICE`](/docs/configuration#client-side-native-clients).
+[`RUBYFUNK_DECODER` or `RUBYFUNK_V4L2_DEVICE`](/docs/configuration#client-side-native-clients).
 
 ## Steam Frame wireless adapter
 
@@ -46,14 +46,14 @@ itself. The app finds your PC on the adapter's network and uses it ahead of your
 the PC is not connected to the adapter, the app uses Wi-Fi.
 
 On a Linux PC, the adapter needs Linux 7.2 or SteamOS 3.9 or newer. While the adapter is
-connected, the Punktfunk packages run it in the low-latency mode Steam sets on SteamOS. Without
+connected, the RubyFunk packages run it in the low-latency mode Steam sets on SteamOS. Without
 it, the headset drops the adapter after a few quiet seconds, and the adapter's network scans
 interrupt the stream.
 
 If you built the host yourself, install that part by hand, then reconnect the adapter:
 
 ```sh
-sudo install -m 755 packaging/linux/90-punktfunk-frame-adapter /etc/NetworkManager/dispatcher.d/
+sudo install -m 755 packaging/linux/90-rubyfunk-frame-adapter /etc/NetworkManager/dispatcher.d/
 ```
 
 ## Troubleshooting
@@ -71,5 +71,5 @@ in [Steam Frame wireless adapter](#steam-frame-wireless-adapter).
 
 ### The Steam Frame's controllers do nothing
 
-Outside Steam the headset's controllers are not a gamepad. Add Punktfunk to Steam as a non-Steam
+Outside Steam the headset's controllers are not a gamepad. Add RubyFunk to Steam as a non-Steam
 game and start it from your library; Steam then passes them on as one.

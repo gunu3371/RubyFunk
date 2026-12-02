@@ -6,12 +6,12 @@
 # bundle.sh takes the path and stays offline.
 #
 # Usage: sh packaging/macos/fetch-bun.sh [cache dir]
-#   cache dir  default ~/Library/Caches/punktfunk-packaging
+#   cache dir  default ~/Library/Caches/rubyfunk-packaging
 set -eu
 
 root=$(cd "$(dirname "$0")/../.." && pwd)
 . "$root/ci/bun.env"
-cache=${1:-$HOME/Library/Caches/punktfunk-packaging}/bun-$BUN_VERSION-darwin-aarch64
+cache=${1:-$HOME/Library/Caches/rubyfunk-packaging}/bun-$BUN_VERSION-darwin-aarch64
 zip=$cache/bun-darwin-aarch64.zip
 
 mkdir -p "$cache"

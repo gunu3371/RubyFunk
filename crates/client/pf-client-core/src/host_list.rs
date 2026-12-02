@@ -10,7 +10,7 @@
 
 use crate::connect::{CardKey, HostTarget};
 use crate::trust::{same_pin, KnownHost, KnownHosts};
-use punktfunk_core::discovery::DiscoveredHost;
+use rubyfunk_core::discovery::DiscoveredHost;
 use std::collections::BTreeMap;
 
 /// Is this advert that saved host? Two known fingerprints settle it ([`same_pin`]) — the
@@ -157,7 +157,7 @@ pub(crate) mod tests {
             fp_hex: "bb".into(),
             ..Default::default()
         };
-        let other_os = host("id-2", "desk-linux._punktfunk._udp.local.", "192.168.1.9");
+        let other_os = host("id-2", "desk-linux._rubyfunk._udp.local.", "192.168.1.9");
         assert!(
             !same_host(&saved, &other_os),
             "a different pin is a different host"
@@ -203,7 +203,7 @@ pub(crate) mod tests {
                 addr: advert["addr"].as_str().unwrap().into(),
                 port: advert["port"].as_u64().unwrap() as u16,
                 fp_hex: advert["fp"].as_str().unwrap().into(),
-                ..host("id", "desk._punktfunk._udp.local.", "")
+                ..host("id", "desk._rubyfunk._udp.local.", "")
             };
             assert_eq!(
                 same_host(&saved, &advert),
@@ -218,24 +218,24 @@ pub(crate) mod tests {
         let mut adverts = Adverts::default();
         fold(
             &mut adverts,
-            DiscoveryEvent::Resolved(host("id-1", "desk._punktfunk._udp.local.", "192.168.1.9")),
+            DiscoveryEvent::Resolved(host("id-1", "desk._rubyfunk._udp.local.", "192.168.1.9")),
         );
         fold(
             &mut adverts,
-            DiscoveryEvent::Resolved(host("id-1", "desk._punktfunk._udp.local.", "192.168.1.20")),
+            DiscoveryEvent::Resolved(host("id-1", "desk._rubyfunk._udp.local.", "192.168.1.20")),
         );
         // The same host under a second instance name (an mDNS conflict suffix) that sorts first.
         fold(
             &mut adverts,
             DiscoveryEvent::Resolved(host(
                 "id-1",
-                "desk (2)._punktfunk._udp.local.",
+                "desk (2)._rubyfunk._udp.local.",
                 "192.168.1.30",
             )),
         );
         // The old name's goodbye finds nothing to drop: the advert carries the new name now.
         adverts.fold(DiscoveryEvent::Removed {
-            fullname: "desk._punktfunk._udp.local.".into(),
+            fullname: "desk._rubyfunk._udp.local.".into(),
         });
         let out: Vec<DiscoveredHost> = adverts.into_values().collect();
         assert_eq!(out.len(), 1, "same key must not render twice");
@@ -247,16 +247,16 @@ pub(crate) mod tests {
         let mut adverts = Adverts::default();
         fold(
             &mut adverts,
-            DiscoveryEvent::Resolved(host("id-1", "desk._punktfunk._udp.local.", "192.168.1.9")),
+            DiscoveryEvent::Resolved(host("id-1", "desk._rubyfunk._udp.local.", "192.168.1.9")),
         );
         fold(
             &mut adverts,
-            DiscoveryEvent::Resolved(host("id-2", "tv._punktfunk._udp.local.", "192.168.1.10")),
+            DiscoveryEvent::Resolved(host("id-2", "tv._rubyfunk._udp.local.", "192.168.1.10")),
         );
         fold(
             &mut adverts,
             DiscoveryEvent::Removed {
-                fullname: "desk._punktfunk._udp.local.".into(),
+                fullname: "desk._rubyfunk._udp.local.".into(),
             },
         );
         let out: Vec<DiscoveredHost> = adverts.into_values().collect();
@@ -282,7 +282,7 @@ pub(crate) mod tests {
                 name: name.into(),
                 fp_hex: fp.into(),
                 mgmt_port: mgmt,
-                ..host(key, &format!("{key}._punktfunk._udp.local."), addr)
+                ..host(key, &format!("{key}._rubyfunk._udp.local."), addr)
             };
         let known = KnownHosts {
             hosts: vec![
@@ -369,11 +369,11 @@ pub(crate) mod tests {
     /// or a launch would target a nonexistent reference.
     #[test]
     fn advertised_id_is_empty_without_the_txt() {
-        let named = host("id-1", "desk._punktfunk._udp.local.", "10.0.0.1");
+        let named = host("id-1", "desk._rubyfunk._udp.local.", "10.0.0.1");
         assert_eq!(named.advertised_id(), "id-1");
         let anonymous = host(
-            "desk._punktfunk._udp.local.",
-            "desk._punktfunk._udp.local.",
+            "desk._rubyfunk._udp.local.",
+            "desk._rubyfunk._udp.local.",
             "10.0.0.1",
         );
         assert_eq!(anonymous.advertised_id(), "");

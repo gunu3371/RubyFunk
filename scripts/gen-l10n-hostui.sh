@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Write the macOS host UI's string tables and L10n.swift from l10n/messages into
-# packaging/macos/HostUI/Sources/PunktfunkHostUI/Generated, which git ignores. Run it before
+# packaging/macos/HostUI/Sources/RubyFunkHostUI/Generated, which git ignores. Run it before
 # `swift build` or `swift test` in packaging/macos/HostUI.
 #
 # The catalog is compiled here to .lproj tables, which every SwiftPM copies into the resource
@@ -8,7 +8,7 @@
 # HostUIResources: SwiftPM's Bundle.module looks beside the app bundle, never in Resources/.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-out=packaging/macos/HostUI/Sources/PunktfunkHostUI/Generated
+out=packaging/macos/HostUI/Sources/RubyFunkHostUI/Generated
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 cargo run -q -p pf-l10n -- apple --root "$PWD/l10n" --out "$tmp" --parts common,host,tools

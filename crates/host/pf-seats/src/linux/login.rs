@@ -1,12 +1,12 @@
-//! `punktfunk-seats login <account>`: opens a person's session with their password, the way a
+//! `rubyfunk-seats login <account>`: opens a person's session with their password, the way a
 //! display manager does. So whatever the person's own login unlocks with that password is
 //! unlocked here too.
 //!
-//! It runs as root, as the main process of `punktfunk-seat@<account>.service`, for a cold start
+//! It runs as root, as the main process of `rubyfunk-seat@<account>.service`, for a cold start
 //! that the person proved with their password (the drop-in from `session::render_login`):
 //!
 //! 1. It takes the password once from the supervisor ([`super::login_password`]).
-//! 2. It runs one transaction on the `punktfunk-seat` PAM service ([`pam::Login`]):
+//! 2. It runs one transaction on the `rubyfunk-seat` PAM service ([`pam::Login`]):
 //!    authenticate, account, credentials, session.
 //! 3. It forks a child that drops to the person and execs `seat-session`.
 //! 4. The root parent forwards the stop signals, closes the PAM session when the child ends,
@@ -24,10 +24,10 @@ use super::session::Ended;
 #[cfg(target_os = "linux")]
 use std::path::Path;
 
-/// The verb of `punktfunk-seats` that runs the helper.
+/// The verb of `rubyfunk-seats` that runs the helper.
 pub const VERB: &str = "login";
 /// The PAM service the packages install, in `/usr/lib/pam.d` or `/etc/pam.d`.
-pub(super) const SERVICE: &str = "punktfunk-seat";
+pub(super) const SERVICE: &str = "rubyfunk-seat";
 
 /// Exit codes before a session exists. After one, the helper exits with the session's code and
 /// never with one of these.
@@ -93,7 +93,7 @@ fn session_code(code: Option<i32>, signal: Option<i32>) -> u8 {
     }
 }
 
-/// `punktfunk-seats login <account>`, as the unit runs it: the password from
+/// `rubyfunk-seats login <account>`, as the unit runs it: the password from
 /// [`super::login_password::SOCKET_PATH`], then `seat-session` beside this binary.
 #[cfg(target_os = "linux")]
 pub fn run(account: &str) -> u8 {
@@ -523,7 +523,7 @@ mod tests {
         assert_eq!(libc::WEXITSTATUS(status), 0, "SIGTERM blocked in the child");
     }
 
-    /// Runs the built helper the way `punktfunk-seat@.service` runs it: as root, through this
+    /// Runs the built helper the way `rubyfunk-seat@.service` runs it: as root, through this
     /// package's PAM file over the box's `login` stack, with this test in the supervisor's place.
     ///
     /// - The session child is the person, with the person's groups and no capability. It has only
@@ -538,10 +538,10 @@ mod tests {
     /// - A `seat-session` that the person can't run ends the helper with the session closed.
     ///
     /// It makes and removes the account `pfwallet`, the group `pfwalletg`,
-    /// `/etc/pam.d/punktfunk-seat`, the login socket and the row's runtime directory.
+    /// `/etc/pam.d/rubyfunk-seat`, the login socket and the row's runtime directory.
     #[cfg(target_os = "linux")]
     #[test]
-    #[ignore = "needs root, libpam, the login service and a built punktfunk-seats; makes the account pfwallet"]
+    #[ignore = "needs root, libpam, the login service and a built rubyfunk-seats; makes the account pfwallet"]
     fn the_helper_opens_one_session_as_the_person() {
         use super::super::login_password::{self, LoginPasswords};
         use super::super::pam::tests::{run, seats_binary};
@@ -585,7 +585,7 @@ mod tests {
         let entry = format!("{ACCOUNT}:{PASSWORD}\n");
         std::io::Write::write_all(chpasswd.stdin.as_mut().unwrap(), entry.as_bytes()).unwrap();
         assert!(chpasswd.wait().unwrap().success());
-        let packaged = include_str!("../../../../../packaging/linux/punktfunk-seat.pam");
+        let packaged = include_str!("../../../../../packaging/linux/rubyfunk-seat.pam");
         std::fs::write(&pam_file, packaged).unwrap();
         std::fs::create_dir_all(&runtime).unwrap();
         std::fs::set_permissions(&runtime, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -616,7 +616,7 @@ mod tests {
         // The helper as the package installs it, with a session program beside it.
         let dir = tempfile::tempdir().unwrap();
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
-        let helper = dir.path().join("punktfunk-seats");
+        let helper = dir.path().join("rubyfunk-seats");
         std::fs::copy(seats_binary(), &helper).unwrap();
         let program = dir.path().join("seat-session");
         let script = "#!/bin/sh\necho \"$$\" > \"$RUNTIME_DIRECTORY/child\"\nexec sleep 60\n";

@@ -172,7 +172,7 @@ impl HidUserDevice {
         let cancel: RcBlock<dyn Fn()> = RcBlock::new(move || {
             let _ = tx.send(());
         });
-        let queue = DispatchQueue::new("io.unom.punktfunk.pad", None);
+        let queue = DispatchQueue::new("io.github.gunu3371.rubyfunk.pad", None);
         // SAFETY: the blocks match IOHIDUserDevice.h's callback signatures, touch only Send and
         // Sync state they own from the device's queue, and live in `Live` until the cancel
         // handler ran, after which IOKit calls none. Each is set once, before `activate`.

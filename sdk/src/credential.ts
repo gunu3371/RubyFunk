@@ -71,13 +71,13 @@ export interface DeviceKeyOptions {
 	readonly renewMarginSeconds?: number;
 }
 
-/** Domain separation for the device signature: `punktfunk_core::quic::AUTH_SIG_CONTEXT`. */
+/** Domain separation for the device signature: `rubyfunk_core::quic::AUTH_SIG_CONTEXT`. */
 export const DEVICE_AUTH_CONTEXT = "punktfunk-device-auth-v1:";
 
 /**
  * The exact bytes a device signature covers: context, the channel, then the nonce.
  *
- * The same construction as `punktfunk_core::quic::auth_signed_message`, which is what the host
+ * The same construction as `rubyfunk_core::quic::auth_signed_message`, which is what the host
  * verifies against. Both halves have to agree byte for byte, so this is the one place the SDK
  * writes it and `credential.test.ts` pins its layout and context.
  */

@@ -19,7 +19,7 @@ use std::io::{self, ErrorKind, Write as _};
 use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 
-pub const DIR: &str = "/run/punktfunk/pads/vouched";
+pub const DIR: &str = "/run/rubyfunk/pads/vouched";
 /// Where uinput and uhid put the devices they make, under sysfs.
 pub const UINPUT_DEVICES: &str = "devices/virtual/input";
 pub const UHID_DEVICES: &str = "devices/virtual/misc/uhid";
@@ -235,7 +235,7 @@ mod tests {
         let record = DeviceRecord::new(&dir, "pf-seat-1", true).unwrap();
         let token = record.mark().to_owned();
         assert!(is_token(&token), "{token}");
-        let longest = format!("punktfunk-seat:{token}/dualsense-edge/255");
+        let longest = format!("rubyfunk-seat:{token}/dualsense-edge/255");
         assert!(longest.len() < 64, "uhid's phys holds {longest}");
         assert_eq!(account(&dir, &token).as_deref(), Some("pf-seat-1"));
         let mode = |path: &Path| std::fs::metadata(path).unwrap().mode() & 0o777;

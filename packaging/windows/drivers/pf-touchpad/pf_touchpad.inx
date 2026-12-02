@@ -1,5 +1,5 @@
 ;/*++
-; punktfunk virtual Precision Touchpad - UMDF2 HID minidriver INF.
+; rubyfunk virtual Precision Touchpad - UMDF2 HID minidriver INF.
 ; Same skeleton as pf_mouse.inx (the WDK vhidmini2 UMDF2 shape).
 ; Depends on MsHidUmdf.inf (build >= 22000).
 ;--*/
@@ -68,8 +68,8 @@ ServiceBinary="%13%\pf_touchpad.dll"
 pf_touchpad.dll
 
 [Strings]
-ProviderString     ="Punktfunk"
-ManufacturerString ="Punktfunk"
+ProviderString     ="RubyFunk"
+ManufacturerString ="RubyFunk"
 ClassName          ="HID device"
-Disk_Description   ="Punktfunk Touchpad Installation Disk"
-DeviceDesc         ="Punktfunk Virtual Touchpad"
+Disk_Description   ="RubyFunk Touchpad Installation Disk"
+DeviceDesc         ="RubyFunk Virtual Touchpad"

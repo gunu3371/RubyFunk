@@ -554,7 +554,7 @@ fn set_hidden(cx: &Rc<RowCx>, game: GameEntry, hidden: bool) {
     let generation = cx.svc.ctx.shared.library_gen.load(Ordering::SeqCst);
     let (svc, set_hide) = (cx.svc.clone(), cx.set_hide.clone());
     let _ = std::thread::Builder::new()
-        .name("punktfunk-hide".into())
+        .name("rubyfunk-hide".into())
         .spawn(move || {
             let outcome = hide::set_hidden(&api, &hides.profile, &game.id, hidden);
             let notice = outcome.notice(hidden, &game.title, &hides.name);
@@ -588,7 +588,7 @@ fn open_hidden(svc: &Svc, set_hide: &AsyncSetState<HideEdit>, shelf: &Shelf, hid
     );
     let (ctx, set_hide, profile) = (svc.ctx.clone(), set_hide.clone(), hides.profile.clone());
     let _ = std::thread::Builder::new()
-        .name("punktfunk-hidden".into())
+        .name("rubyfunk-hidden".into())
         .spawn(move || {
             let view = match hide::fetch_hidden_from(&api, &profile) {
                 Ok(entries) => {
@@ -799,11 +799,11 @@ impl RowCx {
         );
         let id = id.to_string();
         let _ = std::thread::Builder::new()
-            .name("punktfunk-local-launch".into())
+            .name("rubyfunk-local-launch".into())
             .spawn(move || launch_here(&svc, &host, &id, &reload));
     }
 
-    /// One title's `punktfunk://` link: this shelf's host with the game's own `launch=`, and
+    /// One title's `rubyfunk://` link: this shelf's host with the game's own `launch=`, and
     /// the shelf's preset. `None` when the host has left the store while the page was open.
     fn link(&self, id: &str) -> Option<String> {
         let t = &self.shelf.target;
@@ -1895,7 +1895,7 @@ fn end_game_dialog(
             let (se, ctx, target, reload) =
                 (se.clone(), ctx.clone(), target.clone(), reload.clone());
             let _ = std::thread::Builder::new()
-                .name("punktfunk-endgame".into())
+                .name("rubyfunk-endgame".into())
                 .spawn(move || {
                     let host = &target.host;
                     let pin = host.pin().and_then(crate::trust::parse_hex32);

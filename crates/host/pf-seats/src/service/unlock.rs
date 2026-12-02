@@ -8,7 +8,7 @@
 //! let on once the session runs.
 //!
 //! A key proof counts only against its own device's allowance and never reaches PAM. Every
-//! unlock writes one `punktfunk::audit` log line. No log line, that one included, carries a
+//! unlock writes one `rubyfunk::audit` log line. No log line, that one included, carries a
 //! secret.
 
 use super::{not_found, SeatService};
@@ -325,7 +325,7 @@ impl<B: PlatformBackend> SeatService<B> {
         Ok(CommandResult::Devices { devices })
     }
 
-    /// Writes `line`, [`Self::audit_line`]'s, to the journal under `punktfunk::audit`.
+    /// Writes `line`, [`Self::audit_line`]'s, to the journal under `rubyfunk::audit`.
     fn audit(
         &self,
         id: &SeatId,
@@ -334,7 +334,7 @@ impl<B: PlatformBackend> SeatService<B> {
         answer: &Result<CommandResult, ApiError>,
     ) {
         let line = self.audit_line(id, device, proof, answer);
-        tracing::info!(target: "punktfunk::audit", "seat unlock {line}");
+        tracing::info!(target: "rubyfunk::audit", "seat unlock {line}");
     }
 
     /// What the audit line of an unlock of `id` by `device` with a `proof` kind says once it

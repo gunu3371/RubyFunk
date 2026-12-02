@@ -13,7 +13,7 @@
 //!   silence, so both arrive here as transitions.
 
 use crate::cgevent_plan::{clamp_to, ty, Post, Rect, CLICK_SLOP};
-use punktfunk_core::quic::{
+use rubyfunk_core::quic::{
     PenSample, PenTool, PenTransition, PEN_ANGLE_UNKNOWN, PEN_BARREL1, PEN_BARREL2,
     PEN_TILT_UNKNOWN,
 };
@@ -228,7 +228,7 @@ fn barrels(wire: u8) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use punktfunk_core::quic::{PenBatch, PenTracker, PEN_IN_RANGE, PEN_TOUCHING};
+    use rubyfunk_core::quic::{PenBatch, PenTracker, PEN_IN_RANGE, PEN_TOUCHING};
 
     const DISPLAY: Rect = (1920.0, 0.0, 2560.0, 1440.0);
 

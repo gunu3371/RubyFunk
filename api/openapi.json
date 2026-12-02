@@ -1,8 +1,8 @@
 {
   "openapi": "3.1.0",
   "info": {
-    "title": "punktfunk management API",
-    "description": "Control-plane API for managing a punktfunk streaming host: host capabilities, runtime status, paired clients, the pairing PIN flow, and session control. Authentication: HTTP bearer token, enforced on every route except `/api/v1/health` when the host is started with a management token (mandatory for non-loopback binds).",
+    "title": "rubyfunk management API",
+    "description": "Control-plane API for managing a rubyfunk streaming host: host capabilities, runtime status, paired clients, the pairing PIN flow, and session control. Authentication: HTTP bearer token, enforced on every route except `/api/v1/health` when the host is started with a management token (mandatory for non-loopback binds).",
     "contact": {
       "name": "unom"
     },
@@ -884,7 +884,7 @@
           "host"
         ],
         "summary": "List compositor backends",
-        "description": "Each row carries availability and whether `Auto` resolves to it. Clients pass\n`id` to `--compositor` or `PUNKTFUNK_COMPOSITOR_*`.",
+        "description": "Each row carries availability and whether `Auto` resolves to it. Clients pass\n`id` to `--compositor` or `RUBYFUNK_COMPOSITOR_*`.",
         "operationId": "listCompositors",
         "responses": {
           "200": {
@@ -2894,7 +2894,7 @@
           "session"
         ],
         "summary": "Hand a launch to Steam's tree",
-        "description": "`punktfunk-host play` calls this from inside the Steam entry a title was synced as, with\nSteam's game id for that entry and the pad filter Steam set for it. The host finds the title\nin its Steam map and claims it for its own screen, then runs the download wait, the launch\nhold and emulator prepare with the pads that filter leaves, and answers the command to run\nand a token to report on. A title the host already runs answers `running`: start nothing, and\nwait until `GET /status` no longer lists it. Admin lane only.",
+        "description": "`rubyfunk-host play` calls this from inside the Steam entry a title was synced as, with\nSteam's game id for that entry and the pad filter Steam set for it. The host finds the title\nin its Steam map and claims it for its own screen, then runs the download wait, the launch\nhold and emulator prepare with the pads that filter leaves, and answers the command to run\nand a token to report on. A title the host already runs answers `running`: start nothing, and\nwait until `GET /status` no longer lists it. Admin lane only.",
         "operationId": "handOffGame",
         "requestBody": {
           "content": {
@@ -7910,7 +7910,7 @@
           "plugins"
         ],
         "summary": "Attach a plugin UI channel",
-        "description": "`Upgrade: punktfunk-ui` from the plugin, on its own pipe. The connection is kept for the\nconsole's next request to the plugin's page, which the host sends down it as plain HTTP.",
+        "description": "`Upgrade: rubyfunk-ui` from the plugin, on its own pipe. The connection is kept for the\nconsole's next request to the plugin's page, which the host sends down it as plain HTTP.",
         "operationId": "attachPluginUi",
         "parameters": [
           {
@@ -7928,7 +7928,7 @@
             "description": "The connection is parked for the plugin's page"
           },
           "400": {
-            "description": "Not an `Upgrade: punktfunk-ui` request",
+            "description": "Not an `Upgrade: rubyfunk-ui` request",
             "content": {
               "application/json": {
                 "schema": {
@@ -8202,7 +8202,7 @@
           "profiles"
         ],
         "summary": "Turn Reachable without logging in on or off",
-        "description": "Linux. On moves the box's host to a system service that runs from boot, places every connect\non a seat of the box and keeps the box's files in `/var/lib/punktfunk`; the owner plays on a\nseat of their own. Off hands the door's own settings to the owner's host, then puts the files\nand the host back. The answer is 202 once the switch is\nqueued: the console reloads and polls `GET /host`, whose `door` says which host answers. The\nowner's user must be in the `punktfunk-update` group. Admin lane only.",
+        "description": "Linux. On moves the box's host to a system service that runs from boot, places every connect\non a seat of the box and keeps the box's files in `/var/lib/rubyfunk`; the owner plays on a\nseat of their own. Off hands the door's own settings to the owner's host, then puts the files\nand the host back. The answer is 202 once the switch is\nqueued: the console reloads and polls `GET /host`, whose `door` says which host answers. The\nowner's user must be in the `rubyfunk-update` group. Admin lane only.",
         "operationId": "setDoor",
         "requestBody": {
           "content": {
@@ -8232,7 +8232,7 @@
             }
           },
           "403": {
-            "description": "The owner's user isn't in the punktfunk-update group",
+            "description": "The owner's user isn't in the rubyfunk-update group",
             "content": {
               "application/json": {
                 "schema": {
@@ -8662,7 +8662,7 @@
           "profiles"
         ],
         "summary": "Windows accounts a new profile can bind to",
-        "description": "The enabled local Windows accounts on this PC that no profile holds: none a seat signs in to,\nnone a take-turns profile uses, none of punktfunk's own seat accounts. Empty on every other\nOS. The console's **Add profile** reads this for **Own account (take turns)** and for **Own\ndesktop** on an existing account.",
+        "description": "The enabled local Windows accounts on this PC that no profile holds: none a seat signs in to,\nnone a take-turns profile uses, none of rubyfunk's own seat accounts. Empty on every other\nOS. The console's **Add profile** reads this for **Own account (take turns)** and for **Own\ndesktop** on an existing account.",
         "operationId": "windowsAccounts",
         "responses": {
           "200": {
@@ -9120,7 +9120,7 @@
           "profiles"
         ],
         "summary": "Let a paired device open a profile",
-        "description": "Puts a device paired with this host, Punktfunk or Moonlight, on the profile's list until it\nis signed out. Answers the list. Admin lane only.",
+        "description": "Puts a device paired with this host, RubyFunk or Moonlight, on the profile's list until it\nis signed out. Answers the list. Admin lane only.",
         "operationId": "addProfileDevice",
         "parameters": [
           {
@@ -11960,7 +11960,7 @@
             }
           },
           "409": {
-            "description": "Refused: unsupported install kind, apply disabled (PUNKTFUNK_UPDATE_APPLY=0), a job already running, an active streaming session without `force`, or nothing newer to apply",
+            "description": "Refused: unsupported install kind, apply disabled (RUBYFUNK_UPDATE_APPLY=0), a job already running, an active streaming session without `force`, or nothing newer to apply",
             "content": {
               "application/json": {
                 "schema": {
@@ -12628,7 +12628,7 @@
         "properties": {
           "connector": {
             "type": "string",
-            "description": "Connector (`DP-1`, `HDMI-A-2`) — the value `PUNKTFUNK_CAPTURE_MONITOR` takes."
+            "description": "Connector (`DP-1`, `HDMI-A-2`) — the value `RUBYFUNK_CAPTURE_MONITOR` takes."
           },
           "description": {
             "type": "string",
@@ -12655,7 +12655,7 @@
           },
           "selected": {
             "type": "boolean",
-            "description": "True when the host-wide pin (`PUNKTFUNK_CAPTURE_MONITOR`, else the stored policy) names\nthis monitor."
+            "description": "True when the host-wide pin (`RUBYFUNK_CAPTURE_MONITOR`, else the stored policy) names\nthis monitor."
           },
           "x": {
             "type": "integer",
@@ -12966,7 +12966,7 @@
         "properties": {
           "available": {
             "type": "boolean",
-            "description": "Usable now: the live session's compositor, the `PUNKTFUNK_COMPOSITOR` pin, or a backend\nwhose own probe passes."
+            "description": "Usable now: the live session's compositor, the `RUBYFUNK_COMPOSITOR` pin, or a backend\nwhose own probe passes."
           },
           "default": {
             "type": "boolean",
@@ -14367,7 +14367,7 @@
             "oneOf": [
               {
                 "$ref": "#/components/schemas/DisplayTarget",
-                "description": "What a device with no `screen` of its own streams; absent is its own screen.\nHost-wide, orthogonal to `preset`. `PUNKTFUNK_CAPTURE_MONITOR` overrides it so\n`host.env` can pin without a console write undoing it."
+                "description": "What a device with no `screen` of its own streams; absent is its own screen.\nHost-wide, orthogonal to `preset`. `RUBYFUNK_CAPTURE_MONITOR` overrides it so\n`host.env` can pin without a console write undoing it."
               },
               {
                 "type": "null"
@@ -14513,7 +14513,7 @@
           },
           "locked": {
             "type": "boolean",
-            "description": "`PUNKTFUNK_CAPTURE_MONITOR` fixes the screen for every device."
+            "description": "`RUBYFUNK_CAPTURE_MONITOR` fixes the screen for every device."
           },
           "may_choose": {
             "type": "boolean",
@@ -16166,14 +16166,14 @@
               "string",
               "null"
             ],
-            "description": "`PUNKTFUNK_ENCODER` when pinned (`qsv` / `nvenc` / …, not `auto`). A vendor mismatch is\noverridden at session open (adapter wins); the console uses this to flag a stale pin."
+            "description": "`RUBYFUNK_ENCODER` when pinned (`qsv` / `nvenc` / …, not `auto`). A vendor mismatch is\noverridden at session open (adapter wins); the console uses this to flag a stale pin."
           },
           "env_override": {
             "type": [
               "string",
               "null"
             ],
-            "description": "`PUNKTFUNK_RENDER_ADAPTER` when set. Windows honours it in `auto`; a manual pick\noverrides it."
+            "description": "`RUBYFUNK_RENDER_ADAPTER` when set. Windows honours it in `auto`; a manual pick\noverrides it."
           },
           "gpus": {
             "type": "array",
@@ -16406,7 +16406,7 @@
           "abi_version": {
             "type": "integer",
             "format": "int32",
-            "description": "`punktfunk-core` C ABI version.",
+            "description": "`rubyfunk-core` C ABI version.",
             "minimum": 0
           },
           "status": {
@@ -16416,7 +16416,7 @@
           },
           "version": {
             "type": "string",
-            "description": "`punktfunk-host` crate version."
+            "description": "`rubyfunk-host` crate version."
           }
         }
       },
@@ -16468,7 +16468,7 @@
           },
           "elevated": {
             "type": "boolean",
-            "description": "Windows: `run` gets the signed-in administrator's full token, with no UAC prompt. Runs\nonly after an administrator ran `punktfunk-host hooks elevated on`."
+            "description": "Windows: `run` gets the signed-in administrator's full token, with no UAC prompt. Runs\nonly after an administrator ran `rubyfunk-host hooks elevated on`."
           },
           "filter": {
             "oneOf": [
@@ -16486,7 +16486,7 @@
               "string",
               "null"
             ],
-            "description": "HMAC secret file (`X-Punktfunk-Signature: sha256=<hex>`). Warns if world-readable."
+            "description": "HMAC secret file (`X-RubyFunk-Signature: sha256=<hex>`). Warns if world-readable."
           },
           "hold": {
             "type": "boolean",
@@ -16747,7 +16747,7 @@
           "abi_version": {
             "type": "integer",
             "format": "int32",
-            "description": "`punktfunk-core` C ABI version.",
+            "description": "`rubyfunk-core` C ABI version.",
             "minimum": 0
           },
           "app_version": {
@@ -16778,7 +16778,7 @@
               "string",
               "null"
             ],
-            "description": "Why turning the door on would be refused here, as the operator's next move, such as the\nfiles a channel installs it with missing, or the account not in `punktfunk-update`. `null`\nwhen it would start, on the door itself and on a seat host, and for every lane but the\nadmin one. The answer is up to 30 s old; a switch request drops it."
+            "description": "Why turning the door on would be refused here, as the operator's next move, such as the\nfiles a channel installs it with missing, or the account not in `rubyfunk-update`. `null`\nwhen it would start, on the door itself and on a seat host, and for every lane but the\nadmin one. The answer is up to 30 s old; a switch request drops it."
           },
           "door_unavailable_code": {
             "type": [
@@ -16805,7 +16805,7 @@
               "boolean",
               "null"
             ],
-            "description": "Whether hooks and prep steps marked `elevated` run as administrator: `true` once an\nadministrator ran `punktfunk-host hooks elevated on` here. `null` where commands can't\nelevate (every OS but Windows), and for every lane but the admin one."
+            "description": "Whether hooks and prep steps marked `elevated` run as administrator: `true` once an\nadministrator ran `rubyfunk-host hooks elevated on` here. `null` where commands can't\nelevate (every OS but Windows), and for every lane but the admin one."
           },
           "fingerprint": {
             "type": [
@@ -16853,7 +16853,7 @@
           },
           "version": {
             "type": "string",
-            "description": "`punktfunk-host` crate version."
+            "description": "`rubyfunk-host` crate version."
           }
         }
       },
@@ -16880,7 +16880,7 @@
           "env_file": {
             "type": "string",
             "description": "The file an operator edits to pin a setting.",
-            "example": "/home/me/.config/punktfunk/host.env"
+            "example": "/home/me/.config/rubyfunk/host.env"
           },
           "restart_pending": {
             "type": "array",
@@ -18679,7 +18679,7 @@
           "buttons": {
             "type": "integer",
             "format": "int32",
-            "description": "`punktfunk_core::input::gamepad::BTN_*` mask, as applied.",
+            "description": "`rubyfunk_core::input::gamepad::BTN_*` mask, as applied.",
             "minimum": 0
           },
           "declared": {
@@ -19029,7 +19029,7 @@
           },
           "token": {
             "type": "string",
-            "description": "Present as `Authorization: Bearer <token>` to this seat host, or as\n`X-Punktfunk-Person-Session` to the box. 64 lowercase hex."
+            "description": "Present as `Authorization: Bearer <token>` to this seat host, or as\n`X-RubyFunk-Person-Session` to the box. 64 lowercase hex."
           }
         }
       },
@@ -19666,7 +19666,7 @@
       },
       "PresetRef": {
         "type": "object",
-        "description": "The settings preset a client dialled with ([`punktfunk_core::quic::SessionPreset`]). The\nid is the client's own and stable across a rename, so it is what a hook or plugin keys on\ntogether with the device fingerprint; the name is for people.",
+        "description": "The settings preset a client dialled with ([`rubyfunk_core::quic::SessionPreset`]). The\nid is the client's own and stable across a rename, so it is what a hook or plugin keys on\ntogether with the device fingerprint; the name is for people.",
         "required": [
           "id",
           "name"
@@ -19759,7 +19759,7 @@
               "string",
               "null"
             ],
-            "description": "With `seat`, an account that already exists, which the seat runs on instead of one\npunktfunk makes: a local Windows standard account on Windows Server, a person's own login\non a Linux door."
+            "description": "With `seat`, an account that already exists, which the seat runs on instead of one\nrubyfunk makes: a local Windows standard account on Windows Server, a person's own login\non a Linux door."
           },
           "seat_password": {
             "type": "string",
@@ -19783,7 +19783,7 @@
         "properties": {
           "fingerprint": {
             "type": "string",
-            "description": "SHA-256 of a paired device's certificate, hex: a Punktfunk device or a Moonlight one."
+            "description": "SHA-256 of a paired device's certificate, hex: a RubyFunk device or a Moonlight one."
           }
         }
       },
@@ -20187,7 +20187,7 @@
       },
       "Remedy": {
         "type": "object",
-        "description": "Operator action. Copy-paste only: the host is unprivileged and does not run the command.\nJoining `punktfunk` is opt-in — write on the vhci `attach` node materialises arbitrary USB.",
+        "description": "Operator action. Copy-paste only: the host is unprivileged and does not run the command.\nJoining `rubyfunk` is opt-in — write on the vhci `attach` node materialises arbitrary USB.",
         "required": [
           "text",
           "relogin_required"
@@ -20702,7 +20702,7 @@
               "string",
               "null"
             ],
-            "description": "The account of a seat on an existing one, for the console's card and its Remove\nsentence. Absent for an account punktfunk made, and to a paired device."
+            "description": "The account of a seat on an existing one, for the console's card and its Remove\nsentence. Absent for an account rubyfunk made, and to a paired device."
           },
           "detail": {
             "type": [
@@ -20911,7 +20911,7 @@
       },
       "SessionEndReason": {
         "type": "string",
-        "description": "Why a session ended, in the client's own words\n([`punktfunk_core::client::PunktfunkEndReason`]) so both ends name the same end the\nsame way. The bytes match that ABI where the two overlap.\n\n[`Self::StoppedByOperator`] from a console stop and [`Self::Stolen`] close as code 0, which\nevery client reads as `host_ended`. A `stopped_by_operator` after an access expiry, an\nunpair, a power action or a closed profile closes with a typed reject code the client names.",
+        "description": "Why a session ended, in the client's own words\n([`rubyfunk_core::client::RubyFunkEndReason`]) so both ends name the same end the\nsame way. The bytes match that ABI where the two overlap.\n\n[`Self::StoppedByOperator`] from a console stop and [`Self::Stolen`] close as code 0, which\nevery client reads as `host_ended`. A `stopped_by_operator` after an access expiry, an\nunpair, a power action or a closed profile closes with a typed reject code the client names.",
         "enum": [
           "local",
           "game_exited",
@@ -21206,7 +21206,7 @@
           "wire": {
             "type": "integer",
             "format": "int32",
-            "description": "The punktfunk protocol the session speaks. Absent on the compat plane.",
+            "description": "The rubyfunk protocol the session speaks. Absent on the compat plane.",
             "minimum": 0
           }
         }
@@ -21625,7 +21625,7 @@
           },
           "moonlight": {
             "type": "boolean",
-            "description": "A Moonlight pairing rather than a Punktfunk one. Never on a person's own account."
+            "description": "A Moonlight pairing rather than a RubyFunk one. Never on a person's own account."
           },
           "name": {
             "type": "string",
@@ -21925,7 +21925,7 @@
               "format": "int32",
               "minimum": 0
             },
-            "description": "Every other entry the plugin made: the Punktfunk ones and the per-game stream ones."
+            "description": "Every other entry the plugin made: the RubyFunk ones and the per-game stream ones."
           },
           "version": {
             "type": "integer",
@@ -22567,7 +22567,7 @@
           },
           "check_disabled": {
             "type": "boolean",
-            "description": "`PUNKTFUNK_UPDATE_CHECK=0`."
+            "description": "`RUBYFUNK_UPDATE_CHECK=0`."
           },
           "current_version": {
             "type": "string"
@@ -22631,7 +22631,7 @@
               "string",
               "null"
             ],
-            "description": "One-click apply is possible but not opted in — command to run\n(Linux: join `punktfunk-update`)."
+            "description": "One-click apply is possible but not opted in — command to run\n(Linux: join `rubyfunk-update`)."
           }
         }
       },
@@ -22769,7 +22769,7 @@
     },
     {
       "name": "plugins",
-      "description": "Plugin directory: running `punktfunk-plugin-*` processes register a lease and, optionally, a loopback UI the web console proxies and adds to its nav"
+      "description": "Plugin directory: running `rubyfunk-plugin-*` processes register a lease and, optionally, a loopback UI the web console proxies and adds to its nav"
     },
     {
       "name": "plugin-access",

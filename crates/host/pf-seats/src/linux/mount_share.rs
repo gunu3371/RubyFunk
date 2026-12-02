@@ -1,4 +1,4 @@
-//! `punktfunk-seats mount-share <check> <mount> <options> <source> <stage>`: mounts one of the
+//! `rubyfunk-seats mount-share <check> <mount> <options> <source> <stage>`: mounts one of the
 //! owner's folders for a seat, and checks the folder at the moment it mounts it.
 //!
 //! The mount lands on a stage: a root-only directory where a folder is mounted first. The seat's
@@ -22,7 +22,7 @@
 use super::libraries::IDMAP_FS;
 use std::path::{Component, Path};
 
-/// The verb of `punktfunk-seats` that runs the helper.
+/// The verb of `rubyfunk-seats` that runs the helper.
 pub const VERB: &str = "mount-share";
 /// Every name the verb answers to. `stage` was its first name: a drop-in that an earlier
 /// version wrote calls it until that seat next starts.
@@ -366,15 +366,15 @@ mod tests {
     /// An overlay writes only into the seats' own folders, by a path overlayfs reads whole.
     #[test]
     fn an_overlay_s_upper_lies_in_the_seats_own_folders() {
-        let ok = "/var/lib/punktfunk-seats/seats/0123456789abcdef0123456789abcdef/overlays/00aa";
+        let ok = "/var/lib/rubyfunk-seats/seats/0123456789abcdef0123456789abcdef/overlays/00aa";
         assert!(upper_ok(ok));
         for bad in [
             "/home/enrico/upper",
-            "/var/lib/punktfunk-seats/trust/x",
-            "/var/lib/punktfunk-seats/seats/../../../etc",
-            "/var/lib/punktfunk-seats/seats/x,lowerdir=/",
-            "/var/lib/punktfunk-seats/seats/x y",
-            "var/lib/punktfunk-seats/seats/x",
+            "/var/lib/rubyfunk-seats/trust/x",
+            "/var/lib/rubyfunk-seats/seats/../../../etc",
+            "/var/lib/rubyfunk-seats/seats/x,lowerdir=/",
+            "/var/lib/rubyfunk-seats/seats/x y",
+            "var/lib/rubyfunk-seats/seats/x",
         ] {
             assert!(!upper_ok(bad), "{bad}");
         }

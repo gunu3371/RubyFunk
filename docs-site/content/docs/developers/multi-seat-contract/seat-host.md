@@ -3,7 +3,7 @@ title: What a seat host does differently
 description: How a host started as a seat departs from a plain host — its display, the Seat defaults, the box's trust and library, its own titles and each profile's layer.
 ---
 
-Read what changes when `punktfunk-host serve` runs as a seat. It is the same binary as a plain
+Read what changes when `rubyfunk-host serve` runs as a seat. It is the same binary as a plain
 host; these rules are what its [environment](/docs/developers/multi-seat-contract/supervisor#the-environment-a-seat-host-is-started-with)
 turns on. What a Windows seat host adds is on [Windows seats](/docs/developers/multi-seat-contract/windows#a-windows-seat-host).
 
@@ -42,7 +42,7 @@ The seat never writes the pairing store or profiles. A grant
 changed in the box console applies to the seat's next check, and within about three seconds to
 its live sessions: a narrowed grant takes effect, and an unpair, an expiry or a removed profile
 ends the session. It mints and keeps its own identity
-in `PUNKTFUNK_CONFIG_DIR`, never the box's. The supervisor records its certificate's SHA-256 in
+in `RUBYFUNK_CONFIG_DIR`, never the box's. The supervisor records its certificate's SHA-256 in
 the ledger while it runs. The box's `Redirect` carries that pin (field 7) and `enumerate` lists
 it as `seat.pin`, so a client pins the seat through the box it already trusts. A seat whose pin
 the box doesn't hold yet is unavailable. Sleep, restart and shut down are refused: the box's own
@@ -54,7 +54,7 @@ A Windows seat runs none of the box's plugins. It lists and
 launches the box's titles as its own user, and answers every change to the box's library with
 409. Titles from sources
 that belong to one account (Playnite, Game Bar, Amazon, itch, Hydra) are left out. It runs the
-box's emulators from `%ProgramData%\punktfunk\emulators` with the firmware the box's plugins
+box's emulators from `%ProgramData%\rubyfunk\emulators` with the firmware the box's plugins
 staged. The box host tails each running seat's `game.*` into its own bus, with `seat` naming
 the profile: its plugins hear them, its hooks don't. A seat's held launch (below) runs the box
 host's plugins, which then release it. The box host's save and firmware routes take
@@ -77,7 +77,7 @@ core the entry names into its own RetroArch and places the firmware from its lib
 
 What a plugin of the seat account's own runner
 publishes with `PUT library/provider/{provider}` lands in the seat host's own titles (below),
-under `own:` ids. On a made Linux seat that runner is the seat account's `punktfunk-scripting`
+under `own:` ids. On a made Linux seat that runner is the seat account's `rubyfunk-scripting`
 user unit, which reads the seat's config directory, where the package enables the unit for
 every account. On a person's own Linux account it is
 [their seat's own runner](/docs/developers/multi-seat-contract/own-account#their-runner), and on Windows
@@ -146,7 +146,7 @@ this desktop can't start.
 ## Not a host of its own to clients
 
 A seat host never advertises over mDNS, whatever
-`PUNKTFUNK_MDNS` says, and its `Welcome` carries management port `0`: its API answers on
+`RUBYFUNK_MDNS` says, and its `Welcome` carries management port `0`: its API answers on
 loopback only, so a client keeps the box's port, where the library comes from.
 
 ## No status tray

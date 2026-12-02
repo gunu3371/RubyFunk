@@ -179,7 +179,7 @@ mod tests {
         }
     }
 
-    const VALID: &str = "punktfunk://connect/Desk";
+    const VALID: &str = "rubyfunk://connect/Desk";
 
     #[test]
     fn a_link_dials_from_an_idle_screen_and_holds_on_a_session() {
@@ -216,10 +216,10 @@ mod tests {
 
     #[test]
     fn a_bad_link_is_refused_on_an_idle_screen() {
-        let msg = deeplink::parse("punktfunk://pair").unwrap_err().message();
+        let msg = deeplink::parse("rubyfunk://pair").unwrap_err().message();
         assert_eq!(
             msg,
-            "Pairing can't be done from a link \u{2014} pair the host in Punktfunk first."
+            "Pairing can't be done from a link \u{2014} pair the host in RubyFunk first."
         );
         for s in [
             Screen::Home,
@@ -228,14 +228,14 @@ mod tests {
             Screen::Pair,
         ] {
             assert_eq!(
-                gate_link("punktfunk://pair", &s, false),
+                gate_link("rubyfunk://pair", &s, false),
                 LinkGate::Refuse(msg.clone())
             );
         }
         let msg = deeplink::parse("https://example.com")
             .unwrap_err()
             .message();
-        assert_eq!(msg, "That isn't a Punktfunk link.");
+        assert_eq!(msg, "That isn't a RubyFunk link.");
         assert_eq!(
             gate_link("https://example.com", &Screen::Home, false),
             LinkGate::Refuse(msg)
@@ -244,7 +244,7 @@ mod tests {
 
     #[test]
     fn a_bad_link_during_a_connect_leaves_the_screen() {
-        let msg = deeplink::parse("punktfunk://pair").unwrap_err().message();
+        let msg = deeplink::parse("rubyfunk://pair").unwrap_err().message();
         for s in [
             Screen::Stream,
             Screen::Connecting,
@@ -252,12 +252,12 @@ mod tests {
             Screen::RequestAccess,
         ] {
             assert_eq!(
-                gate_link("punktfunk://pair", &s, false),
+                gate_link("rubyfunk://pair", &s, false),
                 LinkGate::Hold(msg.clone())
             );
         }
         assert_eq!(
-            gate_link("punktfunk://pair", &Screen::Home, true),
+            gate_link("rubyfunk://pair", &Screen::Home, true),
             LinkGate::Hold(msg)
         );
     }

@@ -996,7 +996,7 @@ mod tests {
         for gap in [FormatGap::Depth, FormatGap::Chroma, FormatGap::Range] {
             let (id, text) = gap.said();
             assert!(id.starts_with("close_join_"), "{id}");
-            assert!(text.len() <= punktfunk_core::quic::REFUSED_REASON_MAX);
+            assert!(text.len() <= rubyfunk_core::quic::REFUSED_REASON_MAX);
         }
     }
 

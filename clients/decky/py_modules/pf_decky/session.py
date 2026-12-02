@@ -24,21 +24,21 @@ def _ctl_sockets() -> list[Path]:
     uid = os.environ.get("PF_UID") or "1000"
     run = Path(f"/run/user/{uid}")
     return [
-        run / "app" / client.APP_ID / "punktfunk-session-ctl.sock",
-        run / "app" / client.LEGACY_APP_ID / "punktfunk-session-ctl.sock",
-        run / "punktfunk-session-ctl.sock",
+        run / "app" / client.APP_ID / "rubyfunk-session-ctl.sock",
+        run / "app" / client.LEGACY_APP_ID / "rubyfunk-session-ctl.sock",
+        run / "rubyfunk-session-ctl.sock",
     ]
 
 
 # What a native client runs as: the shell, the CLI, and the session a stream ends up in. Every
 # package installs the three in one bindir.
-_NATIVE_PROCS = (client.NATIVE_BIN, client.CLI_BIN, "punktfunk-session")
+_NATIVE_PROCS = (client.NATIVE_BIN, client.CLI_BIN, "rubyfunk-session")
 
 
 def _native_pids(bindir: Path, proc: Path = Path("/proc")) -> list[int]:
     """This user's processes running a client binary out of ``bindir``, found by executable.
-    Not by name: the kernel keeps 15 characters of one, and ``punktfunk-client`` and
-    ``punktfunk-session`` are longer, so ``pkill -x`` matches nothing. Another user's ``exe``
+    Not by name: the kernel keeps 15 characters of one, and ``rubyfunk-client`` and
+    ``rubyfunk-session`` are longer, so ``pkill -x`` matches nothing. Another user's ``exe``
     link is unreadable and skipped."""
     wanted = {str(bindir / name) for name in _NATIVE_PROCS}
     pids = []
@@ -108,7 +108,7 @@ async def stream_running() -> dict:
 
 
 async def end_game(ref: str, game_id: str) -> dict:
-    """End a title this device launched on the host (``punktfunk end-game <ref> --game ID``).
+    """End a title this device launched on the host (``rubyfunk end-game <ref> --game ID``).
 
     ``{ok: True, notice}`` once the game is gone, ended now or already stopped (exit 5). Anything
     else is ``{ok: False, error: <exit code>, notice}``, the notice being the CLI's own sentence.

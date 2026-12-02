@@ -912,7 +912,7 @@ mod tests {
     #[test]
     fn who_plays_table() {
         use crate::connect::{Connect, ConnectOutcome, ConnectRequest, ExitRoute, WhoPlays};
-        use punktfunk_core::reject::RejectReason;
+        use rubyfunk_core::reject::RejectReason;
 
         let row = |id: &str, name: &str| ListedProfile {
             id: id.into(),

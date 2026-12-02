@@ -19,8 +19,8 @@ use crate::held::HeldInput;
 use crate::plan::Abs;
 use crate::scroll::{ScrollBackend, ScrollMapper, ScrollOp, WheelAxis};
 use crate::touch_plan::{Act, TouchPlanner};
-use punktfunk_core::input::scroll::{ScrollEvent, ScrollPhase};
-use punktfunk_core::input::{InputEvent, InputKind};
+use rubyfunk_core::input::scroll::{ScrollEvent, ScrollPhase};
+use rubyfunk_core::input::{InputEvent, InputKind};
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
@@ -789,7 +789,7 @@ pub(crate) fn mac_key(vk: u8) -> Option<u16> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use punktfunk_core::input::scroll::{ScrollSource, SCROLL_SCALE};
+    use rubyfunk_core::input::scroll::{ScrollSource, SCROLL_SCALE};
 
     const VK_A: u32 = 0x41;
     const VK_SHIFT: u32 = 0x10;

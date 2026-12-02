@@ -12,7 +12,7 @@ words are defined in [`CONTEXT.md`](../../../CONTEXT.md#seats).
 ## The idea
 
 A **seat** is a second desktop on the same machine: its own OS account, its own session, and an
-ordinary `punktfunk-host serve` of its own (the **seat host**). The **supervisor** starts and
+ordinary `rubyfunk-host serve` of its own (the **seat host**). The **supervisor** starts and
 stops seat hosts, as many as the box's seat limit allows. It keeps one saved record per seat, a
 **row**, in its **ledger**.
 
@@ -32,9 +32,9 @@ supervisor may do to that account:
 ```mermaid
 graph TD
   C[Client device] -->|pairs, connects| D
-  D["The door: punktfunk-host serve --door<br/>user punktfunk, faces the network"] -->|"seats.sock (peer uid checked)"| S
-  S["The supervisor: punktfunk-seats serve<br/>root"] -->|"systemctl start"| U
-  U["punktfunk-seat@ACCOUNT.service<br/>the seat's own user"] --> H[Seat host + headless compositor]
+  D["The door: rubyfunk-host serve --door<br/>user rubyfunk, faces the network"] -->|"seats.sock (peer uid checked)"| S
+  S["The supervisor: rubyfunk-seats serve<br/>root"] -->|"systemctl start"| U
+  U["rubyfunk-seat@ACCOUNT.service<br/>the seat's own user"] --> H[Seat host + headless compositor]
   D -->|"Redirect: port + certificate pin"| C
   C -->|streams| H
   H -->|"pads.sock: asks for a controller"| S
@@ -42,13 +42,13 @@ graph TD
 
 - **The door** is the box's own host as a system service. It pairs devices and sends each
   player to their seat's port. It never streams and holds no root rights.
-- **The supervisor** is the root daemon in `crates/host/punktfunk-seats`, which links this
+- **The supervisor** is the root daemon in `crates/host/rubyfunk-seats`, which links this
   crate. It answers the door on a Unix socket and checks the caller's uid with `SO_PEERCRED`.
 - **A seat** is one systemd unit per account. Its host runs as the seat's user.
 
 Root does a few jobs in short-lived helpers instead of in the daemon, each for one reason:
 
-| Verb (`punktfunk-seats …`) | Runs as | Why it is its own process |
+| Verb (`rubyfunk-seats …`) | Runs as | Why it is its own process |
 |---|---|---|
 | `pam-check` | root, empty environment | Keeps libpam out of the daemon |
 | `login` | root, then the person | Must be the unit's main process to open a real login session |
@@ -66,7 +66,7 @@ Root does a few jobs in short-lived helpers instead of in the daemon, each for o
 3. Before the unit: the seat's copies of the box's files are written, lent controllers go to
    the seat, and its `/dev/uinput` stand-in comes up.
 4. A fresh management token, the seat's environment file and its unit drop-ins are written
-   under `/run`. Then `systemctl start punktfunk-seat@<account>`.
+   under `/run`. Then `systemctl start rubyfunk-seat@<account>`.
 5. systemd logs the user in and runs `seat-session`: a headless compositor and the seat host.
 6. After the unit: the pad broker starts serving the seat's user.
 7. The supervisor waits, up to 90 seconds, until the seat's own user holds the management port.
@@ -78,19 +78,19 @@ from systemd; seats keep running meanwhile.
 
 | Path | What | Who reads it |
 |---|---|---|
-| `/var/lib/punktfunk` | The door's directory: identity, pairing store, profiles | The door |
-| `/var/lib/punktfunk-seats/seats/ledger.json` | The ledger | root |
-| `/var/lib/punktfunk-seats/seats/password-failures.json` | Each account's recent wrong passwords, kept across a restart | root |
-| `/var/lib/punktfunk-seats/seats/<id>/` | A made seat's home and private folders | That seat |
-| `/var/lib/punktfunk-seats/trust/<id>/` | The seat's read-only copy of the box's pairing store and profiles | That seat |
-| `/var/lib/punktfunk-seats/library/` | Root's copy of the owner's game library | The door, every seat's copy |
-| `/var/lib/punktfunk-seats/games/` | One Steam library every seat shares | Every seat |
-| `/run/punktfunk/seats/<account>.env` | The environment a seat host starts with | That seat |
-| `/run/punktfunk/seats.sock`, `pads.sock` | The supervisor's sockets | The door; running seats |
+| `/var/lib/rubyfunk` | The door's directory: identity, pairing store, profiles | The door |
+| `/var/lib/rubyfunk-seats/seats/ledger.json` | The ledger | root |
+| `/var/lib/rubyfunk-seats/seats/password-failures.json` | Each account's recent wrong passwords, kept across a restart | root |
+| `/var/lib/rubyfunk-seats/seats/<id>/` | A made seat's home and private folders | That seat |
+| `/var/lib/rubyfunk-seats/trust/<id>/` | The seat's read-only copy of the box's pairing store and profiles | That seat |
+| `/var/lib/rubyfunk-seats/library/` | Root's copy of the owner's game library | The door, every seat's copy |
+| `/var/lib/rubyfunk-seats/games/` | One Steam library every seat shares | Every seat |
+| `/run/rubyfunk/seats/<account>.env` | The environment a seat host starts with | That seat |
+| `/run/rubyfunk/seats.sock`, `pads.sock` | The supervisor's sockets | The door; running seats |
 
 ## Windows
 
-The supervisor runs inside the LocalSystem `PunktfunkHost` service and is reached over a named
+The supervisor runs inside the LocalSystem `RubyFunkHost` service and is reached over a named
 pipe. A seat is a loopback Remote Desktop session of the seat's account. A small RDP client,
 the **keeper** (`crates/host/pf-seat-keeper`), signs the account in and keeps the session up.
 The seat host then runs in that session.
@@ -140,4 +140,4 @@ actions out. `windows/supervisor.rs` performs the actions. Start with `step.rs`.
 - `cargo test -p pf-seats` runs the portable tests and the Linux tables on any Unix.
 - The tests that start a seat for real need root and are `#[ignore]`d:
   `cargo test -p pf-seats --lib -- --ignored start_tests` in a Linux container as root.
-- `crates/host/punktfunk-seats` builds on Linux only.
+- `crates/host/rubyfunk-seats` builds on Linux only.

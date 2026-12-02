@@ -235,7 +235,7 @@ mod tests {
             ..CaptureLease::new(2, 48_000, CaptureRoute::default())
         };
         let slot: AudioCapSlot = Default::default();
-        lease(Some("punktfunk-session-1")).park(&slot);
+        lease(Some("rubyfunk-session-1")).park(&slot);
         assert!(
             slot.lock().unwrap().is_none(),
             "an isolated capturer was parked"
@@ -282,7 +282,7 @@ mod tests {
         let bound = Duration::from_millis(500);
         assert_eq!(lease(None).resolve(|| t0.elapsed() > bound), None);
         assert_eq!(t0.elapsed() < bound, !crate::per_session_sink_possible());
-        let owner = lease(Some("punktfunk-speaker-1")).resolve(|| true);
-        assert_eq!(owner.as_deref(), Some("punktfunk-speaker-1"));
+        let owner = lease(Some("rubyfunk-speaker-1")).resolve(|| true);
+        assert_eq!(owner.as_deref(), Some("rubyfunk-speaker-1"));
     }
 }

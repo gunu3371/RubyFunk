@@ -9,7 +9,7 @@ import * as fs from "node:fs";
 import * as fsp from "node:fs/promises";
 import * as nodePath from "node:path";
 import { Readable, Writable } from "node:stream";
-import type { Punktfunk } from "@punktfunk/host";
+import type { RubyFunk } from "@rubyfunk/host";
 import { Data, Effect } from "effect";
 import { HostClient } from "./host-client.js";
 
@@ -318,7 +318,7 @@ const refusal = async (path: string, res: Response): Promise<FolderError> => {
  * pipe). `chunkBytes` makes chunks smaller than 8 MiB, for tests.
  */
 export const networkFolder = (
-	pf: Pick<Punktfunk, "config">,
+	pf: Pick<RubyFunk, "config">,
 	options: { readonly chunkBytes?: number } = {},
 ): FolderFs => {
 	const { config } = pf;

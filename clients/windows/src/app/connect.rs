@@ -163,7 +163,7 @@ fn redial_profile(
         });
 }
 
-/// One dial of `connect` in the punktfunk-session binary, its events turned into screens. The
+/// One dial of `connect` in the rubyfunk-session binary, its events turned into screens. The
 /// child never connects unpinned: a stored or ceremony pin, else the advertised fingerprint
 /// (TOFU, saved once ready proves the host holds it); no fingerprint routes to the PIN
 /// ceremony. The events run with the connect, and its exit goes to [`exited`]. `dial.unlock`
@@ -237,7 +237,7 @@ fn connect_spawn(
                     st.call(desktop::desktop_trust_saved_failed(format!("{e:#}")));
                 }
                 // The child presented its first frame — its window is up, so the
-                // shell yields: one visible Punktfunk window at a time. Every exit
+                // shell yields: one visible RubyFunk window at a time. Every exit
                 // path restores it (the `Exited` handling above).
                 crate::shell_window::hide();
                 ss.call(Screen::Stream);
@@ -316,7 +316,7 @@ fn exited(
     }
 }
 
-/// Run the console (`punktfunk-session --browse`) in the session window. The shell yields
+/// Run the console (`rubyfunk-session --browse`) in the session window. The shell yields
 /// exactly like a stream — hidden on the console window's `ready`, restored when the child
 /// exits (launched titles stream in that same window, so the whole couch round-trip happens
 /// without the shell). `until_no_pads`: a controller connecting opened it, so it hands the

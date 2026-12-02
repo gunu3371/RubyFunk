@@ -1,4 +1,4 @@
-# pf-touchpad - punktfunk virtual Precision Touchpad UMDF2 HID minidriver.
+# pf-touchpad - rubyfunk virtual Precision Touchpad UMDF2 HID minidriver.
 # A member of the in-tree drivers workspace, built, signed and staged with pf-mouse.
 [package]
 name = "pf-touchpad"
@@ -6,7 +6,7 @@ edition.workspace = true
 version.workspace = true
 license.workspace = true
 publish = false
-description = "punktfunk virtual Precision Touchpad UMDF2 HID minidriver"
+description = "rubyfunk virtual Precision Touchpad UMDF2 HID minidriver"
 
 [package.metadata.wdk.driver-model]
 driver-type = "UMDF"

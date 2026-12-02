@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Punktfunk text census: the text a person reads that does not come from l10n/messages yet.
+RubyFunk text census: the text a person reads that does not come from l10n/messages yet.
 
 Usage:  python3 scripts/l10n-census.py <repo-root> [--check | --update]
 
@@ -34,15 +34,15 @@ import sys
 SURFACES = {
     "kit": ["crates/client/pf-console-ui/src"],
     "core": ["crates/client/pf-client-core/src"],
-    "apple": ["clients/apple/Sources", "clients/apple/PunktfunkWidgets"],
+    "apple": ["clients/apple/Sources", "clients/apple/RubyFunkWidgets"],
     "android": ["clients/android/app/src/main", "clients/android/kit/src/main"],
     "linux": ["clients/linux/src"],
     "windows": ["clients/windows/src"],
     "decky": ["clients/decky/src"],
-    "tray": ["crates/install/punktfunk-tray/src"],
+    "tray": ["crates/install/rubyfunk-tray/src"],
     "hostui": ["packaging/macos/HostUI/Sources"],
-    "setup": ["crates/install/punktfunk-setup/src"],
-    "setup-win": ["crates/install/punktfunk-setup-win/src"],
+    "setup": ["crates/install/rubyfunk-setup/src"],
+    "setup-win": ["crates/install/rubyfunk-setup-win/src"],
 }
 BASELINE_DIR = "scripts/ci/l10n-census"
 LANGS = {".rs": "rust", ".swift": "swift", ".kt": "kotlin", ".ts": "ts", ".tsx": "tsx"}

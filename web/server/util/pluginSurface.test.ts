@@ -113,10 +113,10 @@ const save = (
 	);
 
 beforeEach(async () => {
-	process.env.PUNKTFUNK_MGMT_URL = `http://127.0.0.1:${host.port}`;
-	process.env.PUNKTFUNK_MGMT_TOKEN = "t0k";
-	delete process.env.PUNKTFUNK_UI_PASSWORD;
-	process.env.PUNKTFUNK_UI_PASSWORD_HASH = await Bun.password.hash("typed", {
+	process.env.RUBYFUNK_MGMT_URL = `http://127.0.0.1:${host.port}`;
+	process.env.RUBYFUNK_MGMT_TOKEN = "t0k";
+	delete process.env.RUBYFUNK_UI_PASSWORD;
+	process.env.RUBYFUNK_UI_PASSWORD_HASH = await Bun.password.hash("typed", {
 		algorithm: "argon2id",
 	});
 	bustCredential("demo");
@@ -130,9 +130,9 @@ afterEach(() => {
 	saves.length = 0;
 	access.length = 0;
 	hostPaths.length = 0;
-	delete process.env.PUNKTFUNK_MGMT_URL;
-	delete process.env.PUNKTFUNK_MGMT_TOKEN;
-	delete process.env.PUNKTFUNK_UI_PASSWORD_HASH;
+	delete process.env.RUBYFUNK_MGMT_URL;
+	delete process.env.RUBYFUNK_MGMT_TOKEN;
+	delete process.env.RUBYFUNK_UI_PASSWORD_HASH;
 });
 afterAll(() => {
 	plugin.stop(true);
@@ -192,7 +192,7 @@ test("a refused grant relays the host's code and params with its English", async
 test("grants only a confirmed path the value holds, at its access, and reads no plugin", async () => {
 	const confirmed: HandedPath[] = [
 		{ path: "/games/new", write: true },
-		{ path: "/home/u/.local/share/punktfunk/emulators/x/app", write: true },
+		{ path: "/home/u/.local/share/rubyfunk/emulators/x/app", write: true },
 	];
 	const res = await save("/api/plugin-config/demo", " /games/new ", "typed", {
 		grant: confirmed,

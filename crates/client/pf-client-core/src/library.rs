@@ -9,7 +9,7 @@
 //! Types (`GameEntry`, `Artwork`, `RunningGame`, `LibraryError`, `base_url`) are
 //! portable. The ureq/rustls fetch path is desktop-gated (`linux` / `windows`).
 
-pub use punktfunk_core::game_overrides::GameOverrides;
+pub use rubyfunk_core::game_overrides::GameOverrides;
 use serde::{Deserialize, Serialize};
 #[cfg(desktop)]
 use std::collections::VecDeque;
@@ -313,8 +313,8 @@ pub fn agent(
     let pin = pin.ok_or(LibraryError::NotPaired)?;
     let bad =
         |what: &str, e: &dyn std::fmt::Display| LibraryError::Unreachable(format!("{what}: {e}"));
-    let verify = punktfunk_core::tls::PinVerify::new(Some(pin));
-    let builder = punktfunk_core::tls::pinned_builder(verify).map_err(|e| bad("tls config", &e))?;
+    let verify = rubyfunk_core::tls::PinVerify::new(Some(pin));
+    let builder = rubyfunk_core::tls::pinned_builder(verify).map_err(|e| bad("tls config", &e))?;
     let cert = rustls::pki_types::CertificateDer::from_pem_slice(identity.0.as_bytes())
         .map_err(|e| bad("client cert pem", &e))?;
     let key = rustls::pki_types::PrivateKeyDer::from_pem_slice(identity.1.as_bytes())
@@ -324,7 +324,7 @@ pub fn agent(
         .map_err(|e| bad("client auth", &e))?;
     // ureq's `TlsConfig` has no custom-verifier hook; wrap this `ClientConfig`
     // via `tls::ureq_agent`.
-    Ok(punktfunk_core::tls::ureq_agent::agent(
+    Ok(rubyfunk_core::tls::ureq_agent::agent(
         Arc::new(cfg),
         ureq::Agent::config_builder()
             .timeout_connect(Some(Duration::from_secs(5)))
@@ -470,7 +470,7 @@ impl HostApi {
     ) -> Result<Reply, LibraryError> {
         let mut refused = None;
         if self.stream_port != 0 {
-            let req = punktfunk_core::client::mgmt::Request {
+            let req = rubyfunk_core::client::mgmt::Request {
                 method,
                 path,
                 content_type: body.map(|b| b.0),
@@ -478,7 +478,7 @@ impl HostApi {
             };
             let id = (self.identity.0.as_str(), self.identity.1.as_str());
             let (addr, port) = (self.dial(), self.stream_port);
-            match punktfunk_core::client::mgmt::request(addr, port, id, self.pin, TUNNEL_WAIT, &req)
+            match rubyfunk_core::client::mgmt::request(addr, port, id, self.pin, TUNNEL_WAIT, &req)
             {
                 Ok(r) => {
                     let reply = Reply {
@@ -490,9 +490,7 @@ impl HostApi {
                     }
                     refused = Some(reply);
                 }
-                Err(punktfunk_core::PunktfunkError::Crypto) => {
-                    return Err(LibraryError::PinMismatch)
-                }
+                Err(rubyfunk_core::RubyFunkError::Crypto) => return Err(LibraryError::PinMismatch),
                 Err(e) => {
                     tracing::debug!(error = %e, path, "stream port did not answer — asking HTTPS")
                 }
@@ -640,8 +638,8 @@ impl HostApi {
 
     /// A watch on this host's library from `since`, the seq [`Self::fetch_games_with_seq`]
     /// answered. `None` with no stream port or pin: the watch runs over the stream port alone.
-    pub fn watch(&self, since: u64) -> Option<punktfunk_core::client::library_watch::LibraryWatch> {
-        use punktfunk_core::client::library_watch::LibraryWatch;
+    pub fn watch(&self, since: u64) -> Option<rubyfunk_core::client::library_watch::LibraryWatch> {
+        use rubyfunk_core::client::library_watch::LibraryWatch;
         let pin = self.pin.filter(|_| self.stream_port != 0)?;
         let id = (self.identity.0.as_str(), self.identity.1.as_str());
         let watch = LibraryWatch::open(self.dial(), self.stream_port, id, Some(pin), since);
@@ -923,7 +921,7 @@ impl InstallAction {
         download: Option<&DownloadProgress>,
         grants: Option<u32>,
     ) -> Option<InstallAction> {
-        use punktfunk_core::quic::{GRANT_LAUNCH, GRANT_MANAGE_GAMES};
+        use rubyfunk_core::quic::{GRANT_LAUNCH, GRANT_MANAGE_GAMES};
         let install = install?;
         let launch = grants.is_none_or(|g| g & GRANT_LAUNCH != 0);
         let manage = grants.is_some_and(|g| g & GRANT_MANAGE_GAMES != 0);
@@ -1400,7 +1398,7 @@ const REFETCH_RETRY: Duration = Duration::from_secs(5);
 #[cfg(any(desktop, test))]
 struct WatchIo<'o> {
     /// The watch's next answer, within a second.
-    next: &'o mut dyn FnMut() -> punktfunk_core::client::library_watch::Next,
+    next: &'o mut dyn FnMut() -> rubyfunk_core::client::library_watch::Next,
     /// The host's catalog, stored on disk when it answers.
     catalog: &'o mut dyn FnMut() -> Result<Vec<GameEntry>, LibraryError>,
     elapsed: &'o mut dyn FnMut() -> Duration,
@@ -1409,7 +1407,7 @@ struct WatchIo<'o> {
 /// [`watch_shelf`] over `io`, until `live` turns false, the watch stops, or `each` declines.
 #[cfg(any(desktop, test))]
 fn watch_on(io: WatchIo<'_>, live: &dyn Fn() -> bool, each: &mut dyn FnMut(&[GameEntry]) -> bool) {
-    use punktfunk_core::client::library_watch::Next;
+    use rubyfunk_core::client::library_watch::Next;
     // When the refetch a change asked for is due: at once, or after a failed one.
     let mut owed: Option<Duration> = None;
     while live() {
@@ -1574,7 +1572,7 @@ impl<T: Clone + Send + 'static> FpCache<T> {
 pub const RUNNING_TTL: Duration = Duration::from_secs(20);
 
 #[cfg(desktop)]
-static RUNNING: FpCache<RunningGame> = FpCache::new(RUNNING_TTL, "punktfunk-nowplaying");
+static RUNNING: FpCache<RunningGame> = FpCache::new(RUNNING_TTL, "rubyfunk-nowplaying");
 
 /// The title to name on a host tile: what this host last said it has up.
 ///
@@ -1647,7 +1645,7 @@ pub fn fetch_art(api: &HostApi, pinned: &ureq::Agent, url: &str) -> Result<Vec<u
     }
     // Default ureq agent uses the process rustls provider. Install it here;
     // several binaries link this crate and may not have done so.
-    punktfunk_core::tls::install_default_provider();
+    rubyfunk_core::tls::install_default_provider();
     let mut resp = ureq::get(url)
         .config()
         .timeout_global(Some(Duration::from_secs(10)))
@@ -1679,7 +1677,7 @@ pub fn spawn_art_fetch(
         let tx = tx.clone();
         let api = api.clone();
         std::thread::Builder::new()
-            .name("punktfunk-lib-art".into())
+            .name("rubyfunk-lib-art".into())
             .spawn(move || {
                 let Ok(agent) = agent(&api.identity, api.pin) else {
                     return;
@@ -1801,7 +1799,7 @@ impl<H: Send + 'static> ArtPool<H> {
             let (shared, tx, api, decode) =
                 (shared.clone(), tx.clone(), api.clone(), decode.clone());
             let spawned = std::thread::Builder::new()
-                .name("punktfunk-lib-art".into())
+                .name("rubyfunk-lib-art".into())
                 .spawn(move || {
                     let Ok(agent) = agent(&api.identity, api.pin) else {
                         return;
@@ -2114,7 +2112,7 @@ mod tests {
         catalogs: Vec<Result<usize, LibraryError>>,
         stop: Option<usize>,
     ) -> (Vec<usize>, Vec<u64>) {
-        use punktfunk_core::client::library_watch::Next;
+        use rubyfunk_core::client::library_watch::Next;
         let ticks: Vec<Next> = (ticks.chars())
             .map(|c| match c {
                 'c' => Next::Changed,
@@ -2262,7 +2260,7 @@ mod tests {
     /// One row per title, by its files and download, and only what the device is granted.
     #[test]
     fn a_titles_menu_offers_the_one_action_its_files_allow() {
-        use punktfunk_core::quic::{GRANT_ALL, GRANT_GAMEPAD, GRANT_LAUNCH};
+        use rubyfunk_core::quic::{GRANT_ALL, GRANT_GAMEPAD, GRANT_LAUNCH};
         let missing = TitleInstall {
             state: "missing".into(),
             size_bytes: Some(26_000_000_000),
@@ -2454,7 +2452,7 @@ mod tests {
         assert_eq!(LocalLaunch::Running.refusal(), None);
         assert_eq!(
             LocalLaunch::HostTooOld.refusal().as_deref(),
-            Some("Update Punktfunk on this device to play here.")
+            Some("Update RubyFunk on this device to play here.")
         );
     }
 

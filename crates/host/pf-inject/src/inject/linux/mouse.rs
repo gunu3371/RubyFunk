@@ -1,4 +1,4 @@
-//! Virtual mouse ("Punktfunk Mouse"): a uinput relative mouse. libinput reads it as it reads a
+//! Virtual mouse ("RubyFunk Mouse"): a uinput relative mouse. libinput reads it as it reads a
 //! mouse plugged into the host, so the compositor's pointer speed, acceleration profile,
 //! button and wheel settings apply to a client's mouse. Compositor protocols take finished
 //! pointer deltas and apply none of them.
@@ -23,7 +23,7 @@ use crate::uinput_abi::{
 };
 use crate::{Backend, InputInjector};
 use anyhow::Result;
-use punktfunk_core::input::InputEvent;
+use rubyfunk_core::input::InputEvent;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -67,8 +67,8 @@ impl VirtualMouse {
             product: 0x504d, // "PM"
             version: 1,
         };
-        dev.create(id, b"Punktfunk Mouse", 0)?;
-        tracing::info!("virtual mouse created (Punktfunk Mouse, uinput)");
+        dev.create(id, b"RubyFunk Mouse", 0)?;
+        tracing::info!("virtual mouse created (RubyFunk Mouse, uinput)");
         Ok(VirtualMouse {
             dev,
             clock: ReportClock::default(),
@@ -140,11 +140,11 @@ const SETTLE: Duration = Duration::from_millis(200);
 
 /// `inner` with a [`VirtualMouse`] in front, where this host can have one: `/dev/uinput`
 /// opens, the node is not a seat's proxy, and the backend is not gamescope, which gives a
-/// plugged-in mouse the same unaccelerated motion as its EIS. `PUNKTFUNK_MOUSE=0` keeps the
+/// plugged-in mouse the same unaccelerated motion as its EIS. `RUBYFUNK_MOUSE=0` keeps the
 /// mouse off; `1` uses it without asking the compositor, for one that reads uinput devices
 /// and cannot say so.
 pub(crate) fn layered(inner: Box<dyn InputInjector>, backend: Backend) -> Box<dyn InputInjector> {
-    let knob = pf_host_config::env_on("PUNKTFUNK_MOUSE");
+    let knob = pf_host_config::env_on("RUBYFUNK_MOUSE");
     let wanted = backend != Backend::GamescopeEi
         && knob != Some(false)
         && crate::uapi::open_nonblock(UINPUT).is_ok()
@@ -162,7 +162,7 @@ pub(crate) fn layered(inner: Box<dyn InputInjector>, backend: Backend) -> Box<dy
     let reads = Arc::new(AtomicU8::new(ASKING));
     let answer = reads.clone();
     let asked = std::thread::Builder::new()
-        .name("punktfunk-uinput-reach".into())
+        .name("rubyfunk-uinput-reach".into())
         .spawn(move || {
             let said = knob == Some(true) || crate::uinput_reach::reaches();
             if said {
@@ -238,7 +238,7 @@ impl InputInjector for MouseLayer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use punktfunk_core::input::InputKind;
+    use rubyfunk_core::input::InputKind;
     use std::thread::sleep;
 
     /// Sleeps most of the way, then spins: arrivals 0.2 ms apart need better than `sleep`.
@@ -253,7 +253,7 @@ mod tests {
     }
 
     fn scan(us: u64) -> u16 {
-        punktfunk_core::quic::touchpad_scan_time(us)
+        rubyfunk_core::quic::touchpad_scan_time(us)
     }
 
     /// A mouse on a real device, each step named on stderr. Attach in the first five seconds:
@@ -399,7 +399,7 @@ mod tests {
     #[test]
     #[ignore = "needs /dev/uinput and a compositor"]
     fn a_real_compositor_gets_the_mouse_where_it_reads_uinput() {
-        use punktfunk_core::input::mouse_counts_flags;
+        use rubyfunk_core::input::mouse_counts_flags;
         let mut inj = crate::open(crate::default_backend()).expect("open the injector");
         let t0 = Instant::now();
         let step = |name: &str| {

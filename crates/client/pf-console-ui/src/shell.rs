@@ -203,7 +203,7 @@ const DOWNLOADS_POLL: f64 = 2.0;
 pub struct ConsoleOptions {
     /// Hostname registered as the default pairing device name.
     pub device_name: String,
-    /// This device's code, as [`punktfunk_core::fp::device_code`] spells it. The host's web
+    /// This device's code, as [`rubyfunk_core::fp::device_code`] spells it. The host's web
     /// console shows the same one beside a request for access. `None` shows no code.
     pub device_code: Option<String>,
     /// The About row's version, verbatim. `None` shows this kit's version: right where the

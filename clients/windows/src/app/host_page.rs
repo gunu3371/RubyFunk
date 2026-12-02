@@ -1014,7 +1014,7 @@ fn run_host_action(svc: &Svc, target: &ConnectRequest, a: &ActionInfo) {
     let (svc, target) = (svc.clone(), target.clone());
     svc.note(client::hostcard_action_asking(&label, &target.host.name));
     let _ = std::thread::Builder::new()
-        .name("punktfunk-hostaction".into())
+        .name("rubyfunk-hostaction".into())
         .spawn(move || {
             svc.report(pf_client_core::host_actions::run(
                 &target.host.name,
@@ -1039,10 +1039,10 @@ fn send_logs(svc: &Svc, target: &ConnectRequest) {
     let (svc, target) = (svc.clone(), target.clone());
     svc.note(client::hostcard_sending_logs(&target.host.name));
     let _ = std::thread::Builder::new()
-        .name("punktfunk-sendlogs".into())
+        .name("rubyfunk-sendlogs".into())
         .spawn(move || {
             svc.report(pf_client_core::logring::send_bundle(
-                "punktfunk-client",
+                "rubyfunk-client",
                 &target.host.name,
                 &target.host.addr,
                 (

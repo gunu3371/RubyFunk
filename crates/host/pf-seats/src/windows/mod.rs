@@ -1,6 +1,6 @@
 //! The Windows platform: one local account and one loopback Remote Desktop session per seat.
 //!
-//! The supervisor runs inside the punktfunk service, as LocalSystem. To start a seat it signs the
+//! The supervisor runs inside the rubyfunk service, as LocalSystem. To start a seat it signs the
 //! seat's account in over Remote Desktop to this same machine, through a small RDP client called
 //! the keeper. It then checks that the new session can stream and starts the seat's host there.
 //!

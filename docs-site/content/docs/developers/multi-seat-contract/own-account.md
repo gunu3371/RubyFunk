@@ -15,7 +15,7 @@ and it is a contract seat's host, not the owner's.
 
 `adopt_user` carries `seat`, as `create` does, plus the account's `password`, and
 answers `created`. The supervisor reads the account's uid itself. The password goes once through
-PAM's `login` stack, the one `punktfunk-seat@.service` runs its unit under: `pam_authenticate`,
+PAM's `login` stack, the one `rubyfunk-seat@.service` runs its unit under: `pam_authenticate`,
 then `pam_acct_mgmt`, so a locked or expired account is refused. Nothing keeps it, and
 `credential` is refused for the row. A refusal's code is `credential_wrong`,
 `credential_must_change`, `account_locked`, `account_missing`, `account_not_ordinary`,
@@ -23,7 +23,7 @@ then `pam_acct_mgmt`, so a locked or expired account is refused. Nothing keeps i
 
 ### The check
 
-PAM runs in a child, `punktfunk-seats pam-check <account>`, with an empty
+PAM runs in a child, `rubyfunk-seats pam-check <account>`, with an empty
 environment and the password on stdin; libpam never loads into the daemon. A child that hasn't
 answered in 30 seconds is killed and the answer is `pam_unavailable`. Other commands don't
 wait on it, and the account's uid is read again before the row lands.
@@ -55,16 +55,16 @@ runs and reaches only the row's unit.
 
 Nothing on the account changes: no `useradd`, `usermod` or
 `userdel`, no group, no mode or owner of the home, and the daemon writes nothing inside it.
-The row's files are under `/var/lib/punktfunk-seats` and `/run`: its environment file stays
+The row's files are under `/var/lib/rubyfunk-seats` and `/run`: its environment file stays
 root's, and the host keeps its identity in `seats/<id>/config`, the person's `0700`, not in
-`~/.config/punktfunk`. A stop ends the row's unit and no other process of the user, their
+`~/.config/rubyfunk`. A stop ends the row's unit and no other process of the user, their
 login and SSH included. A delete removes what the row made and gives the account back.
 
 ### The monitor wins
 
 While the person has a session on a seat, a start answers
 `account_at_desk`, and a running unit ends within 2 seconds of their login. Nothing takes the
-row over: their own `punktfunk-host` units are not started or stopped.
+row over: their own `rubyfunk-host` units are not started or stopped.
 
 ### What it does not take
 
@@ -74,17 +74,17 @@ is readable by the person alone.
 
 ### Their runner
 
-The seat's plugin runner is `punktfunk-scripting-seat@<seat id>.service`, a
+The seat's plugin runner is `rubyfunk-scripting-seat@<seat id>.service`, a
 user unit the scripting package ships, in the person's own user manager, which the seat's
 login session starts. The seat's host starts it while `plugin-runner-on` is in its config
 directory, at each of its own starts and when the person switches it on, and stops it when
 they switch it off; `seat-session` stops it with the seat. Nothing enables it, and its roots
 drop-in is in `$XDG_RUNTIME_DIR/systemd/user`, so nothing of it lands in their home. It reads
-the seat's config directory, sees none of `/var/lib/punktfunk-seats` but what it binds and
-none of `~/.config/punktfunk`, runs no loose script, and starts only the packages their
-session installed (`PUNKTFUNK_PERSON_PLUGINS=1`). Where AppArmor restricts user namespaces it
-runs under the profile `punktfunk-scripting-seat`. The seat's host never names their own
-`punktfunk-scripting`.
+the seat's config directory, sees none of `/var/lib/rubyfunk-seats` but what it binds and
+none of `~/.config/rubyfunk`, runs no loose script, and starts only the packages their
+session installed (`RUBYFUNK_PERSON_PLUGINS=1`). Where AppArmor restricts user namespaces it
+runs under the profile `rubyfunk-scripting-seat`. The seat's host never names their own
+`rubyfunk-scripting`.
 
 ## The person's own session
 
@@ -95,14 +95,14 @@ reaches this lane.
 ### The token
 
 At start the seat host writes 32 random bytes as hex to `person-token` in
-`PUNKTFUNK_CONFIG_DIR`, mode `0600`, owned by its uid, in a folder it owns; it refuses a folder
+`RUBYFUNK_CONFIG_DIR`, mode `0600`, owned by its uid, in a folder it owns; it refuses a folder
 that is a link, another uid's, or open to group or others, and the lane stays closed. No copy
 list of the supervisor names the file. The owner's row, the door and a plain host write none
 and take no ticket. A Windows seat keeps its token in memory ([below](#a-windows-seats-person)).
 
 ### The ticket
 
-`punktfunk-host ctl console-url`, run as the person in the seat, signs
+`rubyfunk-host ctl console-url`, run as the person in the seat, signs
 `<unix s>.<32 hex nonce>.<profile id>.<HMAC-SHA256 hex>` over
 `pf-person-session:v1:<unix s>:<nonce>:<profile id>` with the token, and writes a page opening
 `https://127.0.0.1:47992/_auth/person?ticket=<ticket>`.
@@ -127,7 +127,7 @@ profile from the seat's trust copy, `{id, display_name, accent?, has_avatar}`, a
 
 ### On the box
 
-The console sends `X-Punktfunk-Person-Session` and `X-Punktfunk-Person-Profile`
+The console sends `X-RubyFunk-Person-Session` and `X-RubyFunk-Person-Profile`
 with no bearer, and `?as=` naming that profile, to the door (on Windows the box host) from
 loopback. The door asks the
 profile's seat host `POST /api/v1/auth/person/verify` `{"token"}` with its admin token, and
@@ -139,7 +139,7 @@ profile to its own person. It reaches
 `library/overrides` carries the box's shared sets as `box_sets`, which the person reads and
 points at but never changes, and the box's entries as `box_games` and `box_sources`, only for
 the titles and sources the profile's library lists. The owner's host takes the door's word
-with `X-Punktfunk-Person` and its admin token, as for a device's person.
+with `X-RubyFunk-Person` and its admin token, as for a device's person.
 
 ### What only it writes, on a person's own account
 
@@ -180,7 +180,7 @@ the marks above are the same; on Windows the box host checks with the seat host 
 
 ### The pipe
 
-`\\.\pipe\punktfunk-person-<WTS session id>`, owned by SYSTEM, open to SYSTEM
+`\\.\pipe\rubyfunk-person-<WTS session id>`, owned by SYSTEM, open to SYSTEM
 and to the account signed in to the seat's session, labelled medium integrity with no read or
 write up, refusing remote clients. A caller writes
 `ticket\n`. The host reads the caller's token and answers one ticket line only when its user is
@@ -189,7 +189,7 @@ AppContainer; anyone else is hung up on.
 
 ### The way in
 
-`punktfunk-host ctl console-url` in the seat asks there, refuses a pipe SYSTEM
+`rubyfunk-host ctl console-url` in the seat asks there, refuses a pipe SYSTEM
 doesn't own, and prints `https://127.0.0.1:47992/_auth/person?ticket=<ticket>`; `--open` opens
 it, or `/closed?why=refused` when no ticket came. The status tray's Open console runs that in
 a session whose person pipe exists.
@@ -223,11 +223,11 @@ Each start gives it read on `plugin-token`,
 
 ### Its sandbox
 
-Each plugin runs in AppContainer `punktfunk.plugin.<id>.<first 8 of the seat
-id>` and reaches the host on `\\.\pipe\punktfunk-seat-<seat id>-plugin-<id>`, open to the
+Each plugin runs in AppContainer `rubyfunk.plugin.<id>.<first 8 of the seat
+id>` and reaches the host on `\\.\pipe\rubyfunk-seat-<seat id>-plugin-<id>`, open to the
 seat's account and that container, so nothing of it is the box's plugin's of the same id. `~`
 in a manifest is that account's profile. On a person's own account it runs the packages their
-session installed alone (`PUNKTFUNK_PERSON_PLUGINS=1`).
+session installed alone (`RUBYFUNK_PERSON_PLUGINS=1`).
 
 ### Who installs
 
@@ -290,7 +290,7 @@ the supervisor can't read, or one that holds anything it wouldn't write, is no d
 
 A device that is present, or that stays signed in and has no key: a key
 never lets a device on without a fresh proof, so a copied pairing key alone can't reach the seat.
-The seat's `trust/<id>/punktfunk1-paired.json` holds only the box's records of admitted devices,
+The seat's `trust/<id>/rubyfunk1-paired.json` holds only the box's records of admitted devices,
 each as the box wrote it; the other trust files copy as on any seat. The box's file is the door's:
 one that is missing, unreadable, over 8 MiB or not `{"clients": [...]}` gives an empty list. The
 list is rewritten on each change of who is admitted and checked every 2 seconds while the seat
@@ -299,17 +299,17 @@ runs.
 ### The box pin
 
 The first challenge or key proof pins the SHA-256 of the door's
-`/var/lib/punktfunk/native-cert.pem` in `box-pin`. While the certificate differs from it, every
+`/var/lib/rubyfunk/native-cert.pem` in `box-pin`. While the certificate differs from it, every
 challenge and key proof is refused and `doctor` shows `box_pin` as an error; removing the file
 takes a new pin.
 
 ### The audit line
 
-Every `unlock` writes one journal line under the target `punktfunk::audit`:
+Every `unlock` writes one journal line under the target `rubyfunk::audit`:
 `seat`, `account`, `uid`, `device`, `proof`, `result`, `device_failures` and
 `account_failures`. Never the password.
 
 The row's [environment](/docs/developers/multi-seat-contract/supervisor#the-environment-a-seat-host-is-started-with) is a contract seat's, with
-`PUNKTFUNK_SEAT_OWN_ACCOUNT=1` and `PUNKTFUNK_CONFIG_DIR=seats/<id>/config`. From it the runner
+`RUBYFUNK_SEAT_OWN_ACCOUNT=1` and `RUBYFUNK_CONFIG_DIR=seats/<id>/config`. From it the runner
 keeps the session on a private bus, leaves the user's other desktop processes alone and writes no
-seat-only setup into their home, as `PUNKTFUNK_SEAT_OWNER` does on the owner's row.
+seat-only setup into their home, as `RUBYFUNK_SEAT_OWNER` does on the owner's row.

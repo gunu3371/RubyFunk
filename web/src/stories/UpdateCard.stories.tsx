@@ -10,7 +10,7 @@ const base: UpdateStatus = {
 	apply: "full",
 	available: true,
 	channel: "stable",
-	channel_hint: "sudo dnf upgrade --refresh punktfunk",
+	channel_hint: "sudo dnf upgrade --refresh rubyfunk",
 	check_disabled: false,
 	current_version: "0.48.0",
 	install_kind: "dnf",
@@ -60,7 +60,7 @@ export const AvailableByCommand: Story = {
 	args: card({
 		...base,
 		apply: "notify",
-		opt_in_hint: "sudo usermod -aG punktfunk-update punktfunk",
+		opt_in_hint: "sudo usermod -aG rubyfunk-update rubyfunk",
 	}) as never,
 };
 
@@ -93,7 +93,7 @@ export const Failed: Story = {
 			stage: "verify",
 			error: "signature did not match",
 			finished_unix: NOW - 3600,
-			log_path: "/var/lib/punktfunk/logs/update-1.log",
+			log_path: "/var/lib/rubyfunk/logs/update-1.log",
 		},
 	}) as never,
 };

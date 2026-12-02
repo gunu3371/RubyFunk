@@ -161,7 +161,7 @@ pub fn desk_is_ours() -> bool {
             return;
         }
         let started = std::thread::Builder::new()
-            .name("punktfunk-desk-watch".into())
+            .name("rubyfunk-desk-watch".into())
             .spawn(watch_desk);
         if let Err(error) = started {
             tracing::debug!(%error, "desk watch did not start");

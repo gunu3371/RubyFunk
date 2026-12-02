@@ -4,7 +4,7 @@ description: What a plugin declares in its package.json, what its sandbox can ne
 ---
 
 Declare what your plugin needs, and learn what it can never reach whatever it declares. The
-manifest is a `punktfunk` block in the plugin's `package.json`; the
+manifest is a `rubyfunk` block in the plugin's `package.json`; the
 [minimal plugin](/docs/developers/writing-plugins#a-minimal-library-plugin) has one. It ships
 inside the reviewed tarball, so nothing the plugin does at runtime widens it. Without it, a
 plugin does not start.
@@ -29,7 +29,7 @@ No manifest entry and no grant opens these:
 | Never | Paths |
 |---|---|
 | System roots | `/`, the home directory or its parents, `/proc`, `/sys`, `/dev`, `/run` (except `/run/media`) |
-| Keys and the host's own files | `~/.ssh`, `~/.gnupg`, `~/.config/punktfunk` |
+| Keys and the host's own files | `~/.ssh`, `~/.gnupg`, `~/.config/rubyfunk` |
 | Linux: a browser profile, keyring or cloud credential, or a parent of one | `~/.mozilla`, `~/.config/google-chrome`, `~/.var/app/org.mozilla.firefox`, `~/.local/share/keyrings`, `~/.aws`, `~/.kube` and the like, and so `~/.config`, `~/.local` and `~/.var/app` whole |
 | Windows: the same | A profile's `AppData\Local\Google\Chrome\User Data`, `AppData\Roaming\Microsoft\Protect`, `.aws` and their kind |
 | Linux: `/tmp` itself and what a desktop keeps there | `/tmp/.X11-unix`, `/tmp/tmux-*`, an SSH agent's `/tmp/ssh-*` and the like, and `~/.Xauthority`. A `writes` entry under `/tmp` binds only its own path. |
@@ -85,7 +85,7 @@ operator allows it. The host restarts the plugin on a yes. It refuses a port of 
 48010), a plugin without `network`, and every port on Windows (`refused:unsupported`), where a
 plugin's network is as it was.
 
-`@punktfunk/plugin-kit` wraps this as `reachServer(url)`: it answers the address to dial for a
+`@rubyfunk/plugin-kit` wraps this as `reachServer(url)`: it answers the address to dial for a
 server the person configured, wherever that server runs.
 
 ## Folders you can't know in advance
@@ -95,7 +95,7 @@ A package can't know where someone keeps their ROMs or a second Steam library.
 | Who knows the folder | Use |
 |---|---|
 | The launcher's own data, read at run time | `wants: (cfg) => [...]` on `defineLibraryPlugin` |
-| A plugin without `defineLibraryPlugin` | `requestAccess(paths, reason)` from `@punktfunk/plugin-kit` |
+| A plugin without `defineLibraryPlugin` | `requestAccess(paths, reason)` from `@rubyfunk/plugin-kit` |
 | The operator: a save folder, a config directory | A `handedPath()` field in `game` or `config` |
 
 **`wants`.** Before each scan the kit asks the host for every folder the plugin can't reach, then
@@ -106,7 +106,7 @@ themselves: one yes covers them all, and a host before 0.46 refuses the pattern 
 folder.
 
 **A request only creates a pending row.** The operator allows it on the library source in the
-console, or with `punktfunk-host plugins grant`. A grant restarts the plugin. Don't tell users to
+console, or with `rubyfunk-host plugins grant`. A grant restarts the plugin. Don't tell users to
 widen the runner unit or change ACLs by hand.
 
 **`handedPath()`.** The console grants each folder the operator adds there when the form saves,

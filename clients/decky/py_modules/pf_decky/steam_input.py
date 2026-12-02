@@ -2,10 +2,10 @@
 
 The touchscreen reaches the app as ``wl_touch`` only while a layout with "Touchscreen Native
 Support" (``controller_action ts_n``) is active for the game. The plugin ships one
-(``controller_config/punktfunk.vdf``, built on Steam's gamepad-fps template), copies it into
+(``controller_config/rubyfunk.vdf``, built on Steam's gamepad-fps template), copies it into
 ``controller_base/templates/`` so it is also a selectable template, and points each account's
 configset entry for the shortcut's name at it. Steam keys a non-Steam game by its LOWERCASE
-name, so the shortcuts named "Punktfunk" share one entry.
+name, so the shortcuts named "RubyFunk" share one entry.
 
 The client forwards a Steam Controller raw, so every key or mouse binding of its Deck-side
 layout doubles on the host. Both Steam Controllers get a gamepad-only layout too.
@@ -17,8 +17,8 @@ from pathlib import Path
 
 import decky
 
-CONTROLLER_TEMPLATE = "punktfunk.vdf"
-TRITON_TEMPLATE = "punktfunk_triton.vdf"
+CONTROLLER_TEMPLATE = "rubyfunk.vdf"
+TRITON_TEMPLATE = "rubyfunk_triton.vdf"
 
 # Steam's controller type → the template its configset entry names. The Steam Controller 2
 # (triton) has the Deck's inputs, so it takes our layout retyped; the 2015 one (gordon) takes

@@ -1,7 +1,7 @@
 {
-	"name": "Punktfunk",
-	"short_name": "Punktfunk",
-	"description": "Management console for a punktfunk streaming host.",
+	"name": "RubyFunk",
+	"short_name": "RubyFunk",
+	"description": "Management console for a rubyfunk streaming host.",
 	"start_url": "/",
 	"scope": "/",
 	"display": "standalone",

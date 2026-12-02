@@ -1,8 +1,8 @@
-//! punktfunk Android client — the JNI bridge ("nativecore") over `punktfunk-core`.
+//! rubyfunk Android client — the JNI bridge ("nativecore") over `rubyfunk-core`.
 //!
-//! Architecture: the **Rust-heavy** client model (like `punktfunk-client-linux`, *not* the
-//! thin-native-over-C-ABI Apple model). This `cdylib` links `punktfunk-core` directly and drives
-//! the whole `punktfunk/1` protocol through [`punktfunk_core::client::NativeClient`]; Kotlin owns
+//! Architecture: the **Rust-heavy** client model (like `rubyfunk-client-linux`, *not* the
+//! thin-native-over-C-ABI Apple model). This `cdylib` links `rubyfunk-core` directly and drives
+//! the whole `punktfunk/1` protocol through [`rubyfunk_core::client::NativeClient`]; Kotlin owns
 //! only the Android-framework surface (Compose UI, `SurfaceView` lifecycle, input capture, the
 //! Wi-Fi `MulticastLock` + permission UX, Keystore). The JNI seam below is the one place the two
 //! languages meet.
@@ -12,7 +12,7 @@
 //! instead of re-porting it into Kotlin: the audio jitter policy, the trust store, pairing and
 //! **mDNS discovery** ([`discovery`], the same `mdns-sd` browse the Linux/Windows clients use).
 //!
-//! JNI symbols map to `io.unom.punktfunk.kit.NativeBridge` in the `:kit` Gradle module
+//! JNI symbols map to `io.github.gunu3371.rubyfunk.kit.NativeBridge` in the `:kit` Gradle module
 //! (`clients/android`). The surface includes: mDNS host discovery ([`discovery`]) and the session
 //! lifecycle in [`session`] — connect/pair + the trust surface, the per-plane pumps (video →
 //! AMediaCodec, audio ↔ AAudio, mic uplink), input, and rumble/HID feedback ([`feedback`]), and
@@ -110,17 +110,17 @@ mod sys;
 // `decode`'s vsync clock arithmetic, `test`-gated like `au_intake` so its table runs off-device.
 #[cfg(any(target_os = "android", test))]
 mod vsync_grid;
-// Ungated: pure `jni` + `punktfunk_core::wol` (no Android framework), so it links
+// Ungated: pure `jni` + `rubyfunk_core::wol` (no Android framework), so it links
 // into the host workspace build too. Kotlin only ever calls it on device.
 mod wol;
-// Ungated like `wol`: pure `jni` + `punktfunk_core::client::mgmt`.
+// Ungated like `wol`: pure `jni` + `rubyfunk_core::client::mgmt`.
 mod mgmt;
-// Ungated like `wol`: pure `jni` + `punktfunk_core::client::library_watch`.
+// Ungated like `wol`: pure `jni` + `rubyfunk_core::client::library_watch`.
 mod library_watch;
-// Ungated like `wol`: pure `jni` + `punktfunk_core::client` (the reachability probe). Kotlin calls
+// Ungated like `wol`: pure `jni` + `rubyfunk_core::client` (the reachability probe). Kotlin calls
 // it off the main thread to light saved-host "online" pips independently of mDNS.
 mod probe;
-// Ungated like `wol`: pure `jni` + `punktfunk_core::pyrowave`, so its test runs on the host.
+// Ungated like `wol`: pure `jni` + `rubyfunk_core::pyrowave`, so its test runs on the host.
 mod pyrowave_quality;
 
 /// Every `log` record, teed: to logcat (via [`android_logger::AndroidLogger`]), into
@@ -156,7 +156,7 @@ impl log::Log for RingTee {
     }
 }
 
-/// Initialize logging once when the JVM loads the library: logcat under the `punktfunk` tag,
+/// Initialize logging once when the JVM loads the library: logcat under the `rubyfunk` tag,
 /// teed into the client log ring (see [`RingTee`]), and a panic hook that logs each panic before
 /// it unwinds. Core `tracing` events (transport warnings:
 /// socket-buffer clamp, QoS failures) arrive here too: tracing's "log" feature — declared
@@ -172,7 +172,7 @@ pub extern "system" fn JNI_OnLoad(
     let logcat = android_logger::AndroidLogger::new(
         android_logger::Config::default()
             .with_max_level(log::LevelFilter::Info)
-            .with_tag("punktfunk"),
+            .with_tag("rubyfunk"),
     );
     // `set_boxed_logger` (unlike `init_once`) does not set the max level itself.
     if log::set_boxed_logger(Box::new(RingTee(logcat))).is_ok() {
@@ -195,8 +195,8 @@ pub extern "system" fn JNI_OnLoad(
         default_panic(info);
     }));
     log::info!(
-        "punktfunk_android loaded (core ABI v{})",
-        punktfunk_core::ABI_VERSION
+        "rubyfunk_android loaded (core ABI v{})",
+        rubyfunk_core::ABI_VERSION
     );
     jni::sys::JNI_VERSION_1_6
 }
@@ -206,7 +206,7 @@ pub extern "system" fn JNI_OnLoad(
 /// build that drops the host on some ABI degrades to the touch UI rather than an
 /// `UnsatisfiedLinkError`. The `console` module's `cfg` decides it: every Android ABI carries it.
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_io_unom_punktfunk_kit_NativeBridge_nativeConsoleAvailable(
+pub extern "system" fn Java_io_github_gunu3371_rubyfunk_kit_NativeBridge_nativeConsoleAvailable(
     _env: EnvUnowned,
     _this: JObject,
 ) -> jni::sys::jboolean {
@@ -214,11 +214,13 @@ pub extern "system" fn Java_io_unom_punktfunk_kit_NativeBridge_nativeConsoleAvai
 }
 
 /// `NativeBridge.nativeSetLanguages(tags: String)` — word the Rust side's text in the first of
-/// `tags` that Punktfunk ships: a JSON array of BCP-47 tags, most preferred first. The console
+/// `tags` that RubyFunk ships: a JSON array of BCP-47 tags, most preferred first. The console
 /// does this from its `languages`; call it first when the PyroWave row or the stats overlay's
 /// warnings are read with no console. Bad JSON leaves the language as it was.
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_io_unom_punktfunk_kit_NativeBridge_nativeSetLanguages<'local>(
+pub extern "system" fn Java_io_github_gunu3371_rubyfunk_kit_NativeBridge_nativeSetLanguages<
+    'local,
+>(
     mut env: EnvUnowned<'local>,
     _this: JObject<'local>,
     tags: jni::objects::JString<'local>,

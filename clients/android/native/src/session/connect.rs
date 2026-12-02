@@ -5,10 +5,10 @@ use jni::errors::LogErrorAndDefault;
 use jni::objects::{JByteArray, JObject, JString};
 use jni::sys::{jboolean, jint, jlong};
 use jni::EnvUnowned;
-use punktfunk_core::client::{ConnectParams, NativeClient};
-use punktfunk_core::config::{CompositorPref, GamepadPref, Mode};
-use punktfunk_core::quic::v2::hello::ScreenWish;
-use punktfunk_core::quic::v2::msg::{self, ProfileUnlock, Zeroizing};
+use rubyfunk_core::client::{ConnectParams, NativeClient};
+use rubyfunk_core::config::{CompositorPref, GamepadPref, Mode};
+use rubyfunk_core::quic::v2::hello::ScreenWish;
+use rubyfunk_core::quic::v2::msg::{self, ProfileUnlock, Zeroizing};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -29,8 +29,8 @@ static DIAL_PENDING: AtomicBool = AtomicBool::new(false);
 /// (`ConnectErrors.kt`). A typed host rejection gives its `RejectReason::as_str()` token
 /// ("not-armed", "denied", "approval-timeout", …) and what the host said; transport causes give
 /// "crypto", "timeout" or "io", anything else "error", each with no sentence.
-fn error_token(e: &punktfunk_core::error::PunktfunkError) -> (&str, &str) {
-    use punktfunk_core::error::PunktfunkError as E;
+fn error_token(e: &rubyfunk_core::error::RubyFunkError) -> (&str, &str) {
+    use rubyfunk_core::error::RubyFunkError as E;
     match e {
         E::Rejected(r, said) => (r.as_str(), said.as_str()),
         E::Crypto => ("crypto", ""),
@@ -41,7 +41,7 @@ fn error_token(e: &punktfunk_core::error::PunktfunkError) -> (&str, &str) {
 }
 
 /// Keep `e`'s token and sentence for `nativeTakeLastError` and `nativeTakeLastSaid`.
-fn note_error(e: &punktfunk_core::error::PunktfunkError) {
+fn note_error(e: &rubyfunk_core::error::RubyFunkError) {
     let (token, said) = error_token(e);
     *lock_recover(&LAST_ERROR) = token.to_string();
     *lock_recover(&LAST_SAID) = said.to_string();
@@ -50,7 +50,9 @@ fn note_error(e: &punktfunk_core::error::PunktfunkError) {
 /// `NativeBridge.nativeTakeLastSaid(): String` — the host's own sentence with the most recent
 /// refusal, cleared on read (`""` when it said none). Read beside `nativeTakeLastError`.
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_io_unom_punktfunk_kit_NativeBridge_nativeTakeLastSaid<'local>(
+pub extern "system" fn Java_io_github_gunu3371_rubyfunk_kit_NativeBridge_nativeTakeLastSaid<
+    'local,
+>(
     mut env: EnvUnowned<'local>,
     _this: JObject<'local>,
 ) -> JString<'local> {
@@ -62,7 +64,7 @@ pub extern "system" fn Java_io_unom_punktfunk_kit_NativeBridge_nativeTakeLastSai
 /// `NativeBridge.nativeDialPending(): Boolean` — the dial `nativeConnect` is blocked on was
 /// parked by the host for its operator's approval; it now waits for that verdict.
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_io_unom_punktfunk_kit_NativeBridge_nativeDialPending(
+pub extern "system" fn Java_io_github_gunu3371_rubyfunk_kit_NativeBridge_nativeDialPending(
     _env: EnvUnowned,
     _this: JObject,
 ) -> jboolean {
@@ -73,7 +75,9 @@ pub extern "system" fn Java_io_unom_punktfunk_kit_NativeBridge_nativeDialPending
 /// `nativeConnect`/`nativePair`, cleared on read (`""` when none). Call right after a `0`
 /// handle / `""` fingerprint.
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_io_unom_punktfunk_kit_NativeBridge_nativeTakeLastError<'local>(
+pub extern "system" fn Java_io_github_gunu3371_rubyfunk_kit_NativeBridge_nativeTakeLastError<
+    'local,
+>(
     mut env: EnvUnowned<'local>,
     _this: JObject<'local>,
 ) -> JString<'local> {
@@ -83,15 +87,17 @@ pub extern "system" fn Java_io_unom_punktfunk_kit_NativeBridge_nativeTakeLastErr
 }
 
 /// `NativeBridge.nativeGenerateIdentity(): String` — mint a fresh persistent self-signed identity.
-/// Returns `"<certPem>\n-----PUNKTFUNK-KEY-----\n<keyPem>"`, or `""` on failure (logged). Kotlin
+/// Returns `"<certPem>\n-----RUBYFUNK-KEY-----\n<keyPem>"`, or `""` on failure (logged). Kotlin
 /// persists it (Keystore-wrapped) and only calls this again when the store is genuinely empty.
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_io_unom_punktfunk_kit_NativeBridge_nativeGenerateIdentity<'local>(
+pub extern "system" fn Java_io_github_gunu3371_rubyfunk_kit_NativeBridge_nativeGenerateIdentity<
+    'local,
+>(
     mut env: EnvUnowned<'local>,
     _this: JObject<'local>,
 ) -> JString<'local> {
-    let out = match punktfunk_core::quic::endpoint::generate_identity() {
-        Ok((cert, key)) => format!("{cert}\n-----PUNKTFUNK-KEY-----\n{key}"),
+    let out = match rubyfunk_core::quic::endpoint::generate_identity() {
+        Ok((cert, key)) => format!("{cert}\n-----RUBYFUNK-KEY-----\n{key}"),
         Err(e) => {
             log::error!("nativeGenerateIdentity failed: {e}");
             String::new()
@@ -107,28 +113,28 @@ pub extern "system" fn Java_io_unom_punktfunk_kit_NativeBridge_nativeGenerateIde
 /// creation); Kotlin's one connect choke point (`HostConnect.connectToHost`) does. The rest of the
 /// toggle rides explicit per-session parameters (`nativeStartVideo` / `nativeStartAudio`).
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_io_unom_punktfunk_kit_NativeBridge_nativeSetLowLatencyMode(
+pub extern "system" fn Java_io_github_gunu3371_rubyfunk_kit_NativeBridge_nativeSetLowLatencyMode(
     _env: EnvUnowned,
     _this: JObject,
     enabled: jboolean,
 ) {
     jni_guard((), || {
-        punktfunk_core::transport::set_dscp_default(enabled);
+        rubyfunk_core::transport::set_dscp_default(enabled);
     })
 }
 
-/// `debug.punktfunk.force_parts` = 1: arm slice-progressive parts delivery even when the
+/// `debug.rubyfunk.force_parts` = 1: arm slice-progressive parts delivery even when the
 /// Kotlin `FEATURE_PartialFrame` probe said no, for a decoder that may accept
 /// `BUFFER_FLAG_PARTIAL_FRAME` without declaring the feature. Android-only; everywhere else the
 /// probe verdict stands.
 fn force_parts_sysprop() -> bool {
-    crate::sys::sysprop(c"debug.punktfunk.force_parts").as_deref() == Some("1")
+    crate::sys::sysprop(c"debug.rubyfunk.force_parts").as_deref() == Some("1")
 }
 
 /// The rates this session may ask for when the one the user chose will not open, best first.
 ///
 /// **Down the requested rate's own FAMILY, then the 48 kHz floor.** The two families
-/// ([`punktfunk_core::audio::pcm::rate_is_supported`]) are 44.1 / 88.2 / 176.4 kHz and 48 / 96 kHz,
+/// ([`rubyfunk_core::audio::pcm::rate_is_supported`]) are 44.1 / 88.2 / 176.4 kHz and 48 / 96 kHz,
 /// and within a family the lower rates are the same material at half the samples — a 176.4 kHz
 /// interface that will not open is overwhelmingly likely to be an 88.2 or 44.1 kHz one, and asking
 /// there next is asking for the rate the endpoint most plausibly runs at.
@@ -143,7 +149,7 @@ fn force_parts_sysprop() -> bool {
 /// The requested rate is the first rung, so an openable rate is asked for unchanged and a default
 /// session's ladder is one rung long.
 fn rate_fallback_ladder(rate_hz: u32) -> &'static [u32] {
-    const HZ48: u32 = punktfunk_core::audio::SAMPLE_RATE_HZ;
+    const HZ48: u32 = rubyfunk_core::audio::SAMPLE_RATE_HZ;
     match rate_hz {
         176_400 => &[176_400, 88_200, 44_100, HZ48],
         88_200 => &[88_200, 44_100, HZ48],
@@ -171,7 +177,7 @@ fn rate_fallback_ladder(rate_hz: u32) -> &'static [u32] {
 /// resolves to `(0, 0)`. That pair also keeps the `Hello` byte-identical to a legacy one: the
 /// wire encodes an explicit 48 000/16 the same as absent, so the difference is the capability bit.
 fn resolve_requested_audio_format(rate_hz: u32, bits: u8, channels: u8) -> (u32, u8) {
-    const HZ48: u32 = punktfunk_core::audio::SAMPLE_RATE_HZ;
+    const HZ48: u32 = rubyfunk_core::audio::SAMPLE_RATE_HZ;
     /// "This session did not ask for the lossless plane" — see the fn docs for why this is a
     /// pair of zeroes and not the legacy 48 000/16.
     const UNSPECIFIED: (u32, u8) = (0, 0);
@@ -179,8 +185,8 @@ fn resolve_requested_audio_format(rate_hz: u32, bits: u8, channels: u8) -> (u32,
     // nothing, rather than being an error: the request is a preference, and an unrecognized one
     // must not block a connect. The rate set comes from core rather than being re-expressed here,
     // so the host's gate and every client's request validation cannot drift apart.
-    if !punktfunk_core::audio::pcm::depth_is_supported(bits)
-        || !punktfunk_core::audio::pcm::rate_is_supported(rate_hz)
+    if !rubyfunk_core::audio::pcm::depth_is_supported(bits)
+        || !rubyfunk_core::audio::pcm::rate_is_supported(rate_hz)
     {
         return UNSPECIFIED;
     }
@@ -232,7 +238,7 @@ fn audio_rate_is_openable(_rate_hz: u32, _channels: u8) -> bool {
 /// Android ARMv7 always asks for ChaCha because software AES limits these TV-class devices. Other
 /// ABIs keep AES; their hardware acceleration makes the tradeoff target-specific.
 fn video_caps(hdr: bool, ten_bit_sdr: bool, multi_slice: bool) -> u8 {
-    use punktfunk_core::quic::{
+    use rubyfunk_core::quic::{
         VIDEO_CAP_10BIT, VIDEO_CAP_CHACHA20, VIDEO_CAP_HDR, VIDEO_CAP_MULTI_SLICE,
     };
     let mut caps = if cfg!(all(target_os = "android", target_arch = "arm")) {
@@ -264,7 +270,7 @@ fn video_caps(hdr: bool, ten_bit_sdr: bool, multi_slice: bool) -> u8 {
 /// `client_cursor` is Desktop mouse mode with a mouse: Kotlin's `HostCursor` wears the host's
 /// pointer and says when the host composites it instead.
 fn client_caps(pad_audio_ok: bool, keep_host_audio: bool, client_cursor: bool) -> u8 {
-    use punktfunk_core::quic::{
+    use rubyfunk_core::quic::{
         CLIENT_CAP_CURSOR, CLIENT_CAP_KEEP_HOST_AUDIO, CLIENT_CAP_PAD_AUDIO,
     };
     let mut caps = 0;
@@ -284,7 +290,7 @@ fn client_caps(pad_audio_ok: bool, keep_host_audio: bool, client_cursor: bool) -
 /// H.264|HEVC when none is left, so a bogus mask cannot advertise nothing and kill the
 /// handshake. PyroWave is the one bit naming no MediaCodec; it decodes as Vulkan compute.
 fn advertised_codecs(bits: u8) -> u8 {
-    use punktfunk_core::quic::{CODEC_AV1, CODEC_H264, CODEC_HEVC, CODEC_PYROWAVE};
+    use rubyfunk_core::quic::{CODEC_AV1, CODEC_H264, CODEC_HEVC, CODEC_PYROWAVE};
     let known = bits & (CODEC_H264 | CODEC_HEVC | CODEC_AV1 | CODEC_PYROWAVE);
     if known == 0 {
         CODEC_H264 | CODEC_HEVC
@@ -315,7 +321,7 @@ fn identity_of(cert: String, key: String) -> Option<(String, String)> {
 #[cfg(test)]
 mod caps_tests {
     use super::video_caps;
-    use punktfunk_core::quic::{
+    use rubyfunk_core::quic::{
         VIDEO_CAP_10BIT, VIDEO_CAP_CHACHA20, VIDEO_CAP_HDR, VIDEO_CAP_MULTI_SLICE,
     };
 
@@ -503,7 +509,7 @@ fn request_of(env: &jni::Env, request: &JString) -> jni::errors::Result<Option<C
 /// `NativeBridge.nativeConnect(requestJson): Long` — see [`ConnectRequest`]. Returns an opaque
 /// handle, or 0 on failure (`nativeTakeLastError` carries the cause).
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_io_unom_punktfunk_kit_NativeBridge_nativeConnect<'local>(
+pub extern "system" fn Java_io_github_gunu3371_rubyfunk_kit_NativeBridge_nativeConnect<'local>(
     mut env: EnvUnowned<'local>,
     _this: JObject<'local>,
     request: JString<'local>,
@@ -529,7 +535,9 @@ pub extern "system" fn Java_io_unom_punktfunk_kit_NativeBridge_nativeConnect<'lo
 /// "error" before anything is dialed.
 #[unsafe(no_mangle)]
 #[allow(clippy::too_many_arguments)]
-pub extern "system" fn Java_io_unom_punktfunk_kit_NativeBridge_nativeConnectWithUnlock<'local>(
+pub extern "system" fn Java_io_github_gunu3371_rubyfunk_kit_NativeBridge_nativeConnectWithUnlock<
+    'local,
+>(
     mut env: EnvUnowned<'local>,
     _this: JObject<'local>,
     request: JString<'local>,
@@ -542,7 +550,7 @@ pub extern "system" fn Java_io_unom_punktfunk_kit_NativeBridge_nativeConnectWith
 ) -> jlong {
     type Read = Option<(
         ConnectRequest,
-        Option<punktfunk_core::error::Result<ProfileUnlock>>,
+        Option<rubyfunk_core::error::Result<ProfileUnlock>>,
     )>;
     let read: Read = env
         .with_env(|env| -> jni::errors::Result<Read> {
@@ -554,7 +562,7 @@ pub extern "system" fn Java_io_unom_punktfunk_kit_NativeBridge_nativeConnectWith
             }
             // An unlock goes only to a pinned host; refused before its secret is read.
             if parse_hex32(&req.pin_hex).is_none() {
-                let unpinned = punktfunk_core::error::PunktfunkError::InvalidArg(
+                let unpinned = rubyfunk_core::error::RubyFunkError::InvalidArg(
                     "a profile unlock needs a pinned host",
                 );
                 return Ok(Some((req, Some(Err(unpinned)))));
@@ -586,10 +594,10 @@ pub extern "system" fn Java_io_unom_punktfunk_kit_NativeBridge_nativeConnectWith
 
 /// `NativeBridge.nativeProfileUnlockMessage(challenge, seatId, deviceFp, boxFp): ByteArray?` —
 /// the [`msg::UNLOCK_SIGNED_LEN`] bytes a profile's unlock key signs, with SHA-256 as the digest
-/// ([`punktfunk_core::quic::v2::msg::unlock_signed_message`]). `seatId` is the seat's 32
+/// ([`rubyfunk_core::quic::v2::msg::unlock_signed_message`]). `seatId` is the seat's 32
 /// lowercase hex characters; the three arrays are 32 bytes each. Null for anything else.
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_io_unom_punktfunk_kit_NativeBridge_nativeProfileUnlockMessage<
+pub extern "system" fn Java_io_github_gunu3371_rubyfunk_kit_NativeBridge_nativeProfileUnlockMessage<
     'local,
 >(
     env: EnvUnowned<'local>,
@@ -608,7 +616,7 @@ pub extern "system" fn Java_io_unom_punktfunk_kit_NativeBridge_nativeProfileUnlo
 /// ([`msg::profile_unlock_signed_message`]). `profileId` is 1 to 64 of `[A-Za-z0-9_-]`; the three
 /// arrays are 32 bytes each. Null for anything else.
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_io_unom_punktfunk_kit_NativeBridge_nativeLockedProfileUnlockMessage<
+pub extern "system" fn Java_io_github_gunu3371_rubyfunk_kit_NativeBridge_nativeLockedProfileUnlockMessage<
     'local,
 >(
     env: EnvUnowned<'local>,
@@ -699,16 +707,16 @@ fn connect(req: ConnectRequest, prompts_unlock: bool, unlock: Option<ProfileUnlo
     } = req;
     // Which shell asked, for the host's `handshake complete` line. Set before the dial: core reads
     // it once the host says it parses the block.
-    punktfunk_core::client::set_client_label(&dialer);
+    rubyfunk_core::client::set_client_label(&dialer);
     let preset = preset_id.as_deref().and_then(|id| {
-        punktfunk_core::quic::SessionPreset::new(id, preset_name.as_deref().unwrap_or(""))
+        rubyfunk_core::quic::SessionPreset::new(id, preset_name.as_deref().unwrap_or(""))
     });
     let launch = non_empty(launch);
     let profile = non_empty(profile);
     let device_name = device_label(device_name);
     let identity = identity_of(cert, key);
     // Slice-progressive parts, by decoder truth (Kotlin's FEATURE_PartialFrame probe), or forced
-    // on by `debug.punktfunk.force_parts` for a decoder that may take BUFFER_FLAG_PARTIAL_FRAME
+    // on by `debug.rubyfunk.force_parts` for a decoder that may take BUFFER_FLAG_PARTIAL_FRAME
     // input without declaring the feature.
     let force_parts = force_parts_sysprop();
     let frame_parts = frame_parts_ok || force_parts;
@@ -747,14 +755,14 @@ fn connect(req: ConnectRequest, prompts_unlock: bool, unlock: Option<ProfileUnlo
     // Requested surround layout (2 = stereo / 6 = 5.1 / 8 = 7.1); anything else is stereo. The
     // host clamps it and echoes the resolved count in `connector.audio_channels`, which drives the
     // decoder + AAudio layout (read through `client.audio_format()` in `AudioPlayback::start`).
-    let audio_channels = punktfunk_core::audio::normalize_channels(audio_channels);
+    let audio_channels = rubyfunk_core::audio::normalize_channels(audio_channels);
     // The audio format, downgraded to something this device has PROVED it can open before the
     // `Hello` carries it — see `resolve_requested_audio_format` for why it cannot wait until
     // playback.
     let (audio_rate_hz, audio_bits) =
         resolve_requested_audio_format(audio_rate_hz, audio_bits, audio_channels);
     let params = ConnectParams {
-        probe_only: delivery_flags & punktfunk_core::quic::EXT_DELIVERY_PROBE_ONLY != 0,
+        probe_only: delivery_flags & rubyfunk_core::quic::EXT_DELIVERY_PROBE_ONLY != 0,
         compositor: CompositorPref::from_u8(compositor_pref),
         gamepad: GamepadPref::from_u8(gamepad_pref),
         bitrate_kbps, // 0 = host default
@@ -770,8 +778,8 @@ fn connect(req: ConnectRequest, prompts_unlock: bool, unlock: Option<ProfileUnlo
         audio_rate_hz,
         audio_bits,
         // Legacy coupling: libopus here decodes either, and nothing on Android needs the other.
-        audio_layout: punktfunk_core::audio::AudioLayout::Legacy,
-        video_fit: punktfunk_core::video_fit::VideoFit::from_name(&video_fit),
+        audio_layout: rubyfunk_core::audio::AudioLayout::Legacy,
+        video_fit: rubyfunk_core::video_fit::VideoFit::from_name(&video_fit),
         // Codecs this device decodes (`VideoDecoders.decodableCodecBits`). The host echoes its
         // pick in `connector.codec`.
         video_codecs: advertised_codecs(video_codecs),
@@ -781,7 +789,7 @@ fn connect(req: ConnectRequest, prompts_unlock: bool, unlock: Option<ProfileUnlo
         display_hdr: None,
         client_caps: client_caps(pad_audio_ok, keep_host_audio, client_cursor),
         // Slice-progressive delivery, by decoder truth (Kotlin probes FEATURE_PartialFrame on
-        // every decoder this device would use; `debug.punktfunk.force_parts` overrides for the
+        // every decoder this device would use; `debug.rubyfunk.force_parts` overrides for the
         // on-glass experiment): AU prefixes then arrive as `Frame::part` pieces and the decode
         // loop feeds them with BUFFER_FLAG_PARTIAL_FRAME.
         frame_parts,
@@ -818,7 +826,7 @@ fn connect(req: ConnectRequest, prompts_unlock: bool, unlock: Option<ProfileUnlo
             let client = Arc::new(client);
             // A forwardable cursor starts composited by the host until the mouse takes it
             // (Kotlin's HostCursor), so no session starts without a pointer.
-            if client.host_caps() & punktfunk_core::quic::HOST_CAP_CURSOR != 0 {
+            if client.host_caps() & rubyfunk_core::quic::HOST_CAP_CURSOR != 0 {
                 let _ = client.set_cursor_render(false);
             }
             let handle = SessionHandle {
@@ -859,7 +867,7 @@ fn connect(req: ConnectRequest, prompts_unlock: bool, unlock: Option<ProfileUnlo
 /// JNI calls keep their `Arc` until they return; the final drop joins the remaining workers and
 /// closes the connector. Zero, stale, duplicate, and concurrent closes are no-ops.
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_io_unom_punktfunk_kit_NativeBridge_nativeClose(
+pub extern "system" fn Java_io_github_gunu3371_rubyfunk_kit_NativeBridge_nativeClose(
     _env: EnvUnowned,
     _this: JObject,
     handle: jlong,
@@ -880,7 +888,7 @@ pub extern "system" fn Java_io_unom_punktfunk_kit_NativeBridge_nativeClose(
 /// Missing keys are ignored. The table lookup retains the session through this call even when
 /// `nativeClose` removes the key concurrently.
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_io_unom_punktfunk_kit_NativeBridge_nativeDisconnectQuit(
+pub extern "system" fn Java_io_github_gunu3371_rubyfunk_kit_NativeBridge_nativeDisconnectQuit(
     _env: EnvUnowned,
     _this: JObject,
     handle: jlong,
@@ -900,7 +908,7 @@ pub extern "system" fn Java_io_unom_punktfunk_kit_NativeBridge_nativeDisconnectQ
 /// A concurrent close cannot invalidate the table-retained session during this enqueue.
 #[unsafe(no_mangle)]
 #[allow(clippy::too_many_arguments)]
-pub extern "system" fn Java_io_unom_punktfunk_kit_NativeBridge_nativeRequestMode(
+pub extern "system" fn Java_io_github_gunu3371_rubyfunk_kit_NativeBridge_nativeRequestMode(
     _env: EnvUnowned,
     _this: JObject,
     handle: jlong,
@@ -936,7 +944,9 @@ pub extern "system" fn Java_io_unom_punktfunk_kit_NativeBridge_nativeRequestMode
 /// Return the connected host certificate's SHA-256 as 64 lowercase hex characters.
 /// Missing or concurrently closed session keys return an empty string.
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_io_unom_punktfunk_kit_NativeBridge_nativeHostFingerprint<'local>(
+pub extern "system" fn Java_io_github_gunu3371_rubyfunk_kit_NativeBridge_nativeHostFingerprint<
+    'local,
+>(
     mut env: EnvUnowned<'local>,
     _this: JObject<'local>,
     handle: jlong,
@@ -952,12 +962,12 @@ pub extern "system" fn Java_io_unom_punktfunk_kit_NativeBridge_nativeHostFingerp
 /// Report whether the keyed session started on a screen another device opened and sized.
 /// Missing or concurrently closed keys, and a host that does not say, return `false`.
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_io_unom_punktfunk_kit_NativeBridge_nativeSharesScreen(
+pub extern "system" fn Java_io_github_gunu3371_rubyfunk_kit_NativeBridge_nativeSharesScreen(
     _env: EnvUnowned,
     _this: JObject,
     handle: jlong,
 ) -> jboolean {
-    use punktfunk_core::quic::v2::hello::ScreenEcho;
+    use rubyfunk_core::quic::v2::hello::ScreenEcho;
     jni_guard(false, || {
         SESSIONS
             .get(handle)
@@ -968,7 +978,7 @@ pub extern "system" fn Java_io_unom_punktfunk_kit_NativeBridge_nativeSharesScree
 /// Return the reason byte of the host's role echo: `0` as asked, `1` not allowed, `2` monitors
 /// held, `3` unavailable, `4` no monitors. A missing key and a host that sends no echo read `0`.
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_io_unom_punktfunk_kit_NativeBridge_nativeScreenRoleReason(
+pub extern "system" fn Java_io_github_gunu3371_rubyfunk_kit_NativeBridge_nativeScreenRoleReason(
     _env: EnvUnowned,
     _this: JObject,
     handle: jlong,
@@ -985,7 +995,7 @@ pub extern "system" fn Java_io_unom_punktfunk_kit_NativeBridge_nativeScreenRoleR
 /// The stream watchdog polls this to leave a frozen final frame after disconnect. Missing or
 /// concurrently closed keys return `false`; a successful lookup is one atomic client read.
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_io_unom_punktfunk_kit_NativeBridge_nativeSessionEnded(
+pub extern "system" fn Java_io_github_gunu3371_rubyfunk_kit_NativeBridge_nativeSessionEnded(
     _env: EnvUnowned,
     _this: JObject,
     handle: jlong,
@@ -997,12 +1007,12 @@ pub extern "system" fn Java_io_unom_punktfunk_kit_NativeBridge_nativeSessionEnde
     })
 }
 
-/// Return the session's `PunktfunkEndReason` byte for Kotlin's disconnect message.
+/// Return the session's `RubyFunkEndReason` byte for Kotlin's disconnect message.
 ///
 /// `0` means no reason, including a missing or concurrently closed key. A retained lookup
 /// distinguishes deliberate host closure from network loss without exposing session memory.
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_io_unom_punktfunk_kit_NativeBridge_nativeEndReason(
+pub extern "system" fn Java_io_github_gunu3371_rubyfunk_kit_NativeBridge_nativeEndReason(
     _env: EnvUnowned,
     _this: JObject,
     handle: jlong,
@@ -1019,14 +1029,14 @@ pub extern "system" fn Java_io_unom_punktfunk_kit_NativeBridge_nativeEndReason(
 /// (0-based) of a session that ended with `endReason`, on the schedule every client shares; `-1`
 /// means stay ended. Only a lost connection redials.
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_io_unom_punktfunk_kit_NativeBridge_nativeRedialDelayMs(
+pub extern "system" fn Java_io_github_gunu3371_rubyfunk_kit_NativeBridge_nativeRedialDelayMs(
     _env: EnvUnowned,
     _this: JObject,
     end_reason: jint,
     attempt: jint,
 ) -> jlong {
     jni_guard(-1, || {
-        punktfunk_core::client::PunktfunkEndReason::from_u8(end_reason as u8)
+        rubyfunk_core::client::RubyFunkEndReason::from_u8(end_reason as u8)
             .redial_delay(attempt.max(0) as u32)
             .map_or(-1, |d| d.as_millis() as jlong)
     })
@@ -1042,9 +1052,11 @@ fn since_first(since_first_ms: jlong) -> Option<Duration> {
 /// `NativeBridge.nativeWakeRedialDelayMs(autoWake, token, sinceFirstMs)` — milliseconds before
 /// dialing again a host that refused a connect with `token` (`nativeTakeLastError`),
 /// `sinceFirstMs` after its first such refusal (`-1`: the first); `-1` means show the refusal.
-/// The rule every client shares (`punktfunk_core::reject::wake_redial_delay`).
+/// The rule every client shares (`rubyfunk_core::reject::wake_redial_delay`).
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_io_unom_punktfunk_kit_NativeBridge_nativeWakeRedialDelayMs<'local>(
+pub extern "system" fn Java_io_github_gunu3371_rubyfunk_kit_NativeBridge_nativeWakeRedialDelayMs<
+    'local,
+>(
     mut env: EnvUnowned<'local>,
     _this: JObject<'local>,
     auto_wake: jboolean,
@@ -1055,8 +1067,8 @@ pub extern "system" fn Java_io_unom_punktfunk_kit_NativeBridge_nativeWakeRedialD
         .with_env(|env| token.try_to_string(env))
         .resolve::<LogErrorAndDefault>();
     jni_guard(-1, || {
-        let refused = punktfunk_core::reject::RejectReason::from_token(&token);
-        punktfunk_core::reject::wake_redial_delay(
+        let refused = rubyfunk_core::reject::RejectReason::from_token(&token);
+        rubyfunk_core::reject::wake_redial_delay(
             auto_wake,
             refused,
             false,
@@ -1069,7 +1081,7 @@ pub extern "system" fn Java_io_unom_punktfunk_kit_NativeBridge_nativeWakeRedialD
 /// `NativeBridge.nativeSessionWakeRedialDelayMs(handle, autoWake, sinceFirstMs)` — the same for
 /// a session that ended: its typed close counts only before any frame. `-1` for a missing key.
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_io_unom_punktfunk_kit_NativeBridge_nativeSessionWakeRedialDelayMs(
+pub extern "system" fn Java_io_github_gunu3371_rubyfunk_kit_NativeBridge_nativeSessionWakeRedialDelayMs(
     _env: EnvUnowned,
     _this: JObject,
     handle: jlong,
@@ -1093,7 +1105,7 @@ pub extern "system" fn Java_io_unom_punktfunk_kit_NativeBridge_nativeSessionWake
 /// `""` (logged). Blocking — Kotlin calls it off the UI thread.
 #[unsafe(no_mangle)]
 #[allow(clippy::too_many_arguments)]
-pub extern "system" fn Java_io_unom_punktfunk_kit_NativeBridge_nativePair<'local>(
+pub extern "system" fn Java_io_github_gunu3371_rubyfunk_kit_NativeBridge_nativePair<'local>(
     mut env: EnvUnowned<'local>,
     _this: JObject<'local>,
     host: JString<'local>,
@@ -1146,7 +1158,9 @@ pub extern "system" fn Java_io_unom_punktfunk_kit_NativeBridge_nativePair<'local
 /// paired, or `""` with the cause in `nativeTakeLastError`. Never streams. Blocking.
 #[unsafe(no_mangle)]
 #[allow(clippy::too_many_arguments)]
-pub extern "system" fn Java_io_unom_punktfunk_kit_NativeBridge_nativeRequestAccess<'local>(
+pub extern "system" fn Java_io_github_gunu3371_rubyfunk_kit_NativeBridge_nativeRequestAccess<
+    'local,
+>(
     mut env: EnvUnowned<'local>,
     _this: JObject<'local>,
     host: JString<'local>,
@@ -1163,7 +1177,7 @@ pub extern "system" fn Java_io_unom_punktfunk_kit_NativeBridge_nativeRequestAcce
         let host = g(env, &host);
         let cert = g(env, &cert_pem);
         let key = g(env, &key_pem);
-        let pin = punktfunk_core::fp::parse_hex32(&g(env, &pin_hex));
+        let pin = rubyfunk_core::fp::parse_hex32(&g(env, &pin_hex));
         let name = g(env, &name);
 
         let out = if host.is_empty() || cert.is_empty() || key.is_empty() {
@@ -1199,8 +1213,8 @@ pub extern "system" fn Java_io_unom_punktfunk_kit_NativeBridge_nativeRequestAcce
 #[cfg(test)]
 mod tests {
     use super::*;
-    use punktfunk_core::audio::pcm::{BITS_16, BITS_24};
-    use punktfunk_core::audio::SAMPLE_RATE_HZ;
+    use rubyfunk_core::audio::pcm::{BITS_16, BITS_24};
+    use rubyfunk_core::audio::SAMPLE_RATE_HZ;
 
     /// The `Hello` never asks for an audio format this device has not proved it can open: after
     /// the handshake there is no way back, because AAudio grants an explicit rate or fails the
@@ -1319,7 +1333,7 @@ mod tests {
             );
             for &rung in ladder {
                 assert!(
-                    punktfunk_core::audio::pcm::rate_is_supported(rung),
+                    rubyfunk_core::audio::pcm::rate_is_supported(rung),
                     "{rung} Hz is on {rate} Hz's ladder but is not a rate the plane carries"
                 );
             }
@@ -1433,24 +1447,24 @@ mod request_vectors {
 #[cfg(test)]
 mod decoder_tests {
     use super::*;
-    use punktfunk_core::error::PunktfunkError;
-    use punktfunk_core::quic::{
+    use rubyfunk_core::error::RubyFunkError;
+    use rubyfunk_core::quic::{
         CLIENT_CAP_CURSOR, CLIENT_CAP_KEEP_HOST_AUDIO, CLIENT_CAP_PAD_AUDIO, CODEC_AV1, CODEC_H264,
         CODEC_HEVC, CODEC_PYROWAVE,
     };
-    use punktfunk_core::reject::RejectReason;
+    use rubyfunk_core::reject::RejectReason;
 
     /// Tokens Kotlin reads for a transport failure; no typed rejection may take one.
     const TRANSPORT_TOKENS: [&str; 4] = ["crypto", "timeout", "io", "error"];
 
-    fn rejected(reason: RejectReason, said: &str) -> PunktfunkError {
-        PunktfunkError::Rejected(reason, said.to_string())
+    fn rejected(reason: RejectReason, said: &str) -> RubyFunkError {
+        RubyFunkError::Rejected(reason, said.to_string())
     }
 
     #[test]
     fn a_failure_maps_to_the_token_kotlin_matches_and_the_hosts_sentence() {
         // (name, error, token, said)
-        let rows: Vec<(&str, PunktfunkError, &str, &str)> = vec![
+        let rows: Vec<(&str, RubyFunkError, &str, &str)> = vec![
             (
                 "a rejection with no sentence",
                 rejected(RejectReason::PairingNotArmed, ""),
@@ -1471,37 +1485,32 @@ mod decoder_tests {
             ),
             (
                 "a wrong PIN or a changed host",
-                PunktfunkError::Crypto,
+                RubyFunkError::Crypto,
                 "crypto",
                 "",
             ),
-            (
-                "a handshake timeout",
-                PunktfunkError::Timeout,
-                "timeout",
-                "",
-            ),
+            ("a handshake timeout", RubyFunkError::Timeout, "timeout", ""),
             (
                 "a socket failure",
-                PunktfunkError::Io(std::io::Error::other("unreachable")),
+                RubyFunkError::Io(std::io::Error::other("unreachable")),
                 "io",
                 "",
             ),
             (
                 "an invalid argument",
-                PunktfunkError::InvalidArg("x"),
+                RubyFunkError::InvalidArg("x"),
                 "error",
                 "",
             ),
-            ("a malformed packet", PunktfunkError::BadPacket, "error", ""),
-            ("no frame", PunktfunkError::NoFrame, "error", ""),
+            ("a malformed packet", RubyFunkError::BadPacket, "error", ""),
+            ("no frame", RubyFunkError::NoFrame, "error", ""),
             (
                 "an unsupported request",
-                PunktfunkError::Unsupported("x"),
+                RubyFunkError::Unsupported("x"),
                 "error",
                 "",
             ),
-            ("a closed session", PunktfunkError::Closed, "error", ""),
+            ("a closed session", RubyFunkError::Closed, "error", ""),
         ];
         for (name, err, token, said) in rows {
             assert_eq!(error_token(&err), (token, said), "{name}");
@@ -1533,7 +1542,7 @@ mod decoder_tests {
         };
         note_error(&rejected(RejectReason::Busy, "one session at a time"));
         assert_eq!(kept(), ("busy".into(), "one session at a time".into()));
-        note_error(&PunktfunkError::Timeout);
+        note_error(&RubyFunkError::Timeout);
         assert_eq!(kept(), ("timeout".into(), String::new()));
     }
 

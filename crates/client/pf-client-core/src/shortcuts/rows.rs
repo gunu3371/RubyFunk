@@ -6,7 +6,7 @@ use super::Client;
 use crate::host_actions::ActionInfo;
 use crate::overlay_actions::{catalogue, key_legend, OverlayConfig, RingPlatform, SlotId};
 use pf_l10n::client as c;
-use punktfunk_core::input::gamepad as wire;
+use rubyfunk_core::input::gamepad as wire;
 use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::fmt;

@@ -24,14 +24,14 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-pub const DIR: &str = "/run/punktfunk/pads/lent";
+pub const DIR: &str = "/run/rubyfunk/pads/lent";
 const SYS: &str = "/sys";
 /// udev's database: `+input:inputN` holds an input device's properties, `cMAJOR:MINOR` a
 /// character device's.
 const UDEV_DATA: &str = "/run/udev/data";
 const DEVFS: &str = "/dev";
 /// The seat udev's rule puts a refused node on, with root 0600 and no `uaccess` tag.
-const REFUSED_SEAT: &str = "E:ID_SEAT=seat-punktfunk-refused";
+const REFUSED_SEAT: &str = "E:ID_SEAT=seat-rubyfunk-refused";
 /// How long a lend waits for udev to refuse the device's own node. udev takes milliseconds;
 /// two seconds cover a busy queue.
 const REFUSED_WAIT: Duration = Duration::from_secs(2);

@@ -35,17 +35,17 @@ use gl::*;
 /// NVIDIA PCI vendor: the render node this importer falls back to when CUDA cannot name its own.
 const PCI_VENDOR_NVIDIA: u32 = 0x10de;
 
-/// NVIDIA DRM render node: `PUNKTFUNK_ZEROCOPY_RENDER_NODE`, else the node on CUDA device 0's
+/// NVIDIA DRM render node: `RUBYFUNK_ZEROCOPY_RENDER_NODE`, else the node on CUDA device 0's
 /// PCI slot, else the first `/dev/dri/renderD*` whose sysfs PCI vendor is NVIDIA, else
 /// `/dev/dri/renderD128`.
 ///
 /// CUDA's device first, so GL interop and the Vulkan bridge ([`super::vkdev`]) stay on one GPU
 /// of a dual-NVIDIA box. Scan by vendor, not first node: on a hybrid host `renderD128` is the
 /// iGPU. Do not call `pf_gpu::linux_render_node` — this crate is a leaf worker, and that helper
-/// follows the operator's GPU preference and `PUNKTFUNK_RENDER_NODE`, which may name the iGPU.
+/// follows the operator's GPU preference and `RUBYFUNK_RENDER_NODE`, which may name the iGPU.
 fn nvidia_render_node() -> std::path::PathBuf {
     use std::path::{Path, PathBuf};
-    if let Some(p) = std::env::var_os("PUNKTFUNK_ZEROCOPY_RENDER_NODE").filter(|s| !s.is_empty()) {
+    if let Some(p) = std::env::var_os("RUBYFUNK_ZEROCOPY_RENDER_NODE").filter(|s| !s.is_empty()) {
         return PathBuf::from(p);
     }
     let cuda_slot = cuda::device_pci_bus_id().ok();

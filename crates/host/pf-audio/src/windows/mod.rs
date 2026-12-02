@@ -13,9 +13,9 @@ pub mod audio_probe;
 // minted, audio_probe and devnode_cleanup — only one of which provisions pads.
 pub mod devnode_api;
 // Uninstall sweep of every audio devnode the providers (and the probe) mint.
-// `driver uninstall --audio`, from `punktfunk-setup`'s uninstall plan.
+// `driver uninstall --audio`, from `rubyfunk-setup`'s uninstall plan.
 pub mod devnode_cleanup;
-// Minted "Punktfunk Speakers/Microphone": our instances of Valve's streaming-audio
+// Minted "RubyFunk Speakers/Microphone": our instances of Valve's streaming-audio
 // drivers. Wiring-plan tier-0.
 pub mod minted;
 // WASAPI loopback of a minted pad endpoint, plus the tone/probe devtests. Capturing is a

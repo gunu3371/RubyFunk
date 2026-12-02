@@ -1,13 +1,13 @@
-# `punktfunk-gamescope` — gamescope with 10-bit HDR PipeWire capture
+# `rubyfunk-gamescope` — gamescope with 10-bit HDR PipeWire capture
 
 Upstream gamescope's built-in PipeWire node is SDR-only: `build_format_params()` offers `BGRx`
 and `NV12`, and `paint_pipewire()` hardcodes a Gamma-2.2 composite with the SDR screenshot LUT
 set. An HDR game therefore reaches every capture consumer already tone-mapped down — which is
-why the punktfunk gamescope backend has always streamed 8-bit, even though games *can* render
+why the rubyfunk gamescope backend has always streamed 8-bit, even though games *can* render
 HDR on a headless gamescope today (`--hdr-enabled --hdr-debug-force-support`).
 
 The patches here add the missing half, and nothing else. See
-`punktfunk-planning/design/gamescope-hdr-virtual-output.md` for the full design.
+`rubyfunk-planning/design/gamescope-hdr-virtual-output.md` for the full design.
 
 | Patch | What | Upstream? |
 |---|---|---|
@@ -15,11 +15,11 @@ The patches here add the missing half, and nothing else. See
 | `0002-pipewire-optionally-composite-the-cursor-into-the-ca.patch` | `--pipewire-composite-cursor` (off by default): paint the pointer into the capture stream, using the same `MouseCursor::paint` call the scanout composite uses | **Yes** — independently useful to any consumer with no cursor of its own |
 | `0003-headless-advertise-the-virtual-display-s-mode-and-re.patch` | Give `CHeadlessConnector` a real `GetModes()` + `GetValidDynamicRefreshRates()` from the resolved `-W`/`-H`/`-r`, report `GAMESCOPE_SCREEN_TYPE_EXTERNAL` so `update_mode_atoms` publishes the list, and add `--custom-refresh-rates` | **Yes** — a headless session that cannot report its own mode is a plain bug |
 | `0004-pipewire-optionally-composite-the-external-overlay-i.patch` | `--pipewire-composite-external-overlay` (off by default): paint the external overlay layer (mangoapp — the fps/stats readout) into the capture stream | **Yes** — same shape as the cursor patch, same argument |
-| `0005-punktfunk-stamp-the-version-banner-with-pfhdrN.patch` | Append `+pfhdr<N>` to the `--version` banner | **No** — ours only, retired when the functional patches above land upstream |
-| `0006-punktfunk-never-destroy-the-Vulkan-device-or-output-.patch` | Give `g_device` and `g_output` storage that is never destroyed, so their destructors cannot call a Vulkan driver glibc has already unloaded at `exit()` | **Yes** — a plain static-destruction-order bug, not punktfunk-specific |
+| `0005-rubyfunk-stamp-the-version-banner-with-pfhdrN.patch` | Append `+pfhdr<N>` to the `--version` banner | **No** — ours only, retired when the functional patches above land upstream |
+| `0006-rubyfunk-never-destroy-the-Vulkan-device-or-output-.patch` | Give `g_device` and `g_output` storage that is never destroyed, so their destructors cannot call a Vulkan driver glibc has already unloaded at `exit()` | **Yes** — a plain static-destruction-order bug, not rubyfunk-specific |
 | `0007-pipewire-never-leave-pw_buffer-user_data-pointing-at.patch` | Associate `pw_buffer->user_data` with its `pipewire_buffer` for every path out of `add_buffer`, clear it in `remove_buffer` (the last point both halves are known), and null-check the consumers — killing the use-after-free that aborted the session on every capture renegotiation | **Yes** — a plain use-after-free in the PipeWire buffer lifecycle |
 | `0008-steamcompmgr-honor-GAMESCOPE_NO_FOCUS-never-a-focus-.patch` | Honor `GAMESCOPE_NO_FOCUS` (set by hhd-ui and MangoHud, consumed by nobody): such windows are skipped by both focus-candidate collectors, so a mapped-but-unpainted overlay app can no longer win focus and turn the composite black. Compositing is untouched — only focus SELECTION is barred | **Yes** — the atom's setters already exist in the wild; some compositor has to keep the promise |
-| `0009-pipewire-destroy-capture-textures-on-the-compositor-.patch` | Move capture-buffer destruction off the PipeWire thread: `remove_buffer`/stale-push queue the corpse (`bury_buffer`), steamcompmgr reaps on every vblank — including while the stream is paused, which is exactly the linger window. Without it, dropping the last `CVulkanTexture` ref on the PW thread races `vulkan_screenshot` on the same device and SIGSEGVs (NVIDIA `insertBarrier`), so a lingered display is dead and reconnect loses the session. Reported + written by luxus (punktfunk-overlay#9) | **Yes** — the race is upstream's `paint_pipewire` vs `destroy_buffer`; our patches only make the paint path heavier |
+| `0009-pipewire-destroy-capture-textures-on-the-compositor-.patch` | Move capture-buffer destruction off the PipeWire thread: `remove_buffer`/stale-push queue the corpse (`bury_buffer`), steamcompmgr reaps on every vblank — including while the stream is paused, which is exactly the linger window. Without it, dropping the last `CVulkanTexture` ref on the PW thread races `vulkan_screenshot` on the same device and SIGSEGVs (NVIDIA `insertBarrier`), so a lingered display is dead and reconnect loses the session. Reported + written by luxus (rubyfunk-overlay#9) | **Yes** — the race is upstream's `paint_pipewire` vs `destroy_buffer`; our patches only make the paint path heavier |
 | `0010-wlserver-give-the-seat-s-stub-keyboard-the-compiled-.patch` | Set the compiled keymap on `wlserver.wlr.virtual_keyboard_device` too. gamescope builds a keymap from `XKB_DEFAULT_*` but only puts it on `keyboard_group`, while the SEAT carries the keymap-less stub that `wlserver_keyboardfocus()` re-binds on every focus change — so clients get no keymap and fall back to their own `us`, and a headless session (no libinput devices) never recovers | **Yes** — the stub's own comment says it exists "only to set the keymap"; it just never did |
 | `0011-headless-support-adaptive-sync-paint-on-the-game-s-c.patch` | `CHeadlessConnector` advertises VRR (`SupportsVRR()` true; `IsVRRActive()` = `cv_adaptive_sync` — no scanout cycle to honor, so "supported" and "active" collapse into "asked for"), making `--adaptive-sync` paint — and publish to PipeWire — on the game's commit instead of the synthetic vblank tick. `PacesPresents()` (new, default true, headless false) keeps the VRR framerate limiter armed when the target equals the refresh: that skip defers to a display's own pacing, and a display that paces nothing must not be deferred to | **Yes** — a headless output is the ideal adaptive-sync display (its vblank is a fiction), and the tick-quantization loss it removes is measurable by any PipeWire consumer |
 | `0012-steamcompmgr-persist-the-CLI-framerate-limit.patch` | Seed `--framerate-limit` into both screen types' persistent overrides without enabling refresh switching. Later Steam requests can replace or clear the limit | **Yes** — a CLI limit must survive the refresh-policy update in every paint |
@@ -48,27 +48,27 @@ The patches here add the missing half, and nothing else. See
 | `0035-pipewire-write-NVIDIA-s-planar-capture-into-a-buffer.patch` | On NVIDIA, a planar capture is an exportable storage buffer, not an image: luma rows, then chroma rows at the same pitch, exported as a two-plane LINEAR dmabuf. The NV12/P010 pass writes it word by word, so every byte sits where the export says. A pre-Turing card still striped `0035`'s LINEAR image for every importer. A driver that cannot export such a buffer keeps `0035`'s image. Also stamps `+pfhdr33` | **Yes** — upstream's planar export has the same fault |
 | `0036-pipewire-give-a-streaming-host-a-private-capture-node.patch` | Publish a second capture node, `gamescope-capture`, that the `gamescope_pipewire` protocol never names. It is reliable and always shows the whole session. The announced node goes back to upstream's recycling. Steam's Game Recording links to that node when a game starts and sets its focus appid; PipeWire 1.6 hands a reliable frame to one link only, so a host sharing the node froze. Also stamps `+pfhdr34` | No — upstream has one node and one reader |
 | `0037-pipewire-paint-the-focus-window-s-popups-and-subsurf.patch` | Paint the focus window's xdg popups and subsurfaces into the capture, at the capture's scale. `paint_window` draws them only for the base plane, which the capture does not paint, so a native Wayland app streamed without its menus, dropdowns and tooltips. The repaint test follows the tree: each popup and subsurface, its buffer and its position, so one that opens or closes over a still window pushes a frame. `vulkan_screenshot` waits on their acquire points | **Yes** — upstream's own capture loses them the same way |
-| `0038-punktfunk-stamp-pfhdr35-on-the-3.17.0-base.patch` | Stamp `+pfhdr35`, so a banner tells this base from 3.16.31 | **No** — ours only, as `0005` |
+| `0038-rubyfunk-stamp-pfhdr35-on-the-3.17.0-base.patch` | Stamp `+pfhdr35`, so a banner tells this base from 3.16.31 | **No** — ours only, as `0005` |
 | `0039-layer-report-the-window-as-an-X11-surface-s-extent-r.patch` | The WSI layer reports an X11 window's size as its surface's minimum, maximum and current extent, as an X11 driver does. It replaced only the current extent and left the Wayland surface's 1x1 minimum. Proton's fullscreen hack sizes its swapchain from the minimum and turns on for every DPI-scaled window, so a game in a prefix above 96 DPI drew into 1x1 and rebuilt its swapchain every frame | **Yes** — upstream's layer gives Proton the same 1x1 |
-| `0040-punktfunk-stamp-pfhdr36.patch` | Stamp `+pfhdr36`, so a banner shows whether the box has `0039` | **No** — ours only, as `0005` |
+| `0040-rubyfunk-stamp-pfhdr36.patch` | Stamp `+pfhdr36`, so a banner shows whether the box has `0039` | **No** — ours only, as `0005` |
 | `0041-steamcompmgr-run-a-refresh-that-has-a-fraction-to-th.patch` | `-r` reads a decimal, so 59.94 reaches the vblank timer as 59940 mHz. Under adaptive sync the frame limiter takes the refresh's own cycle for a target that divides it, where it built a whole-hertz cycle: 59.94 fps under a 59.94 Hz display | **Yes** — a client panel at 59.94 Hz drops a frame every 17 s against a 60 Hz session |
-| `0042-punktfunk-stamp-pfhdr37.patch` | Stamp `+pfhdr37`: an older gamescope refuses `-r 59.94` and does not start, so the host passes a fraction only from this level | **No** — ours only, as `0005` |
+| `0042-rubyfunk-stamp-pfhdr37.patch` | Stamp `+pfhdr37`: an older gamescope refuses `-r 59.94` and does not start, so the host passes a fraction only from this level | **No** — ours only, as `0005` |
 | `0043-pipewire-declare-an-exported-LINEAR-capture-image-ex.patch` | On Intel, a capture image exported under no modifier is created as external memory. It was a plain LINEAR image the driver was never told is shared, and since `0024` it lives in device memory. Intel's driver puts such an image in compressed memory from Xe2 (Lunar Lake, Battlemage), while the consumer imports `DRM_FORMAT_MOD_LINEAR` and reads the bytes as they lie: an Arc B580 streamed the NV12 capture as columns of noise | **Yes** — upstream leaves the exported image undeclared too; its host-visible memory hides it |
-| `0044-punktfunk-stamp-pfhdr38.patch` | Stamp `+pfhdr38`, so a banner shows whether the box has `0043` | **No** — ours only, as `0005` |
+| `0044-rubyfunk-stamp-pfhdr38.patch` | Stamp `+pfhdr38`, so a banner shows whether the box has `0043` | **No** — ours only, as `0005` |
 | `0045-pipewire-put-a-planar-capture-s-chroma-on-a-16-row-b.patch` | On Intel, an exported NV12/P010 capture image is allocated with its height rounded up to 16, so the driver lays the chroma plane on a 16-row boundary and the export names it there. Intel's encoder reads an imported picture's chroma from such a row whatever row the import names: at 1080 rows it read 8 chroma rows late, so colour sat 16 rows too high over a green bottom edge. The texture keeps the capture's height and the extra rows are never painted | **Yes** — any consumer that hands the capture to Intel's encoder without a copy |
-| `0046-punktfunk-stamp-pfhdr39.patch` | Stamp `+pfhdr39`, so a banner shows whether the box has `0045` | **No** — ours only, as `0005` |
+| `0046-rubyfunk-stamp-pfhdr39.patch` | Stamp `+pfhdr39`, so a banner shows whether the box has `0045` | **No** — ours only, as `0005` |
 | `0047-pipewire-let-a-planar-capture-take-a-tiled-modifier-.patch` | On Intel, the NV12/P010 capture formats list the tiled modifiers the Vulkan driver has for them beside LINEAR, and the buffer takes the one the consumer kept, as `0025` does for packed RGB. Each plane is exported where the driver put it. Intel's full encode entrypoint reads its source as tiled: the media driver copies a LINEAR NV12 first and reads a LINEAR P010 as it lies, so a 10-bit capture came out as the picture repeated 32 times across | **Yes** — any consumer that hands a planar capture to Intel's encoder |
-| `0048-punktfunk-stamp-pfhdr40.patch` | Stamp `+pfhdr40`, so the host knows the planar formats list tiled modifiers | **No** — ours only, as `0005` |
+| `0048-rubyfunk-stamp-pfhdr40.patch` | Stamp `+pfhdr40`, so the host knows the planar formats list tiled modifiers | **No** — ours only, as `0005` |
 | `0049-pipewire-let-an-HDR-P010-capture-write-full-range.patch` | The HDR P010 format offers full range beside limited, and a consumer that names full gets the BT.2100 full-range matrix. It pinned limited, so a host that encodes HDR at full range fell back to packed 10-bit and converted every frame itself. A consumer that names no range still gets limited | **Yes** — any consumer that encodes HDR at full range |
-| `0050-punktfunk-stamp-pfhdr41.patch` | Stamp `+pfhdr41`, so a banner shows whether the box has `0049` | **No** — ours only, as `0005` |
+| `0050-rubyfunk-stamp-pfhdr41.patch` | Stamp `+pfhdr41`, so a banner shows whether the box has `0049` | **No** — ours only, as `0005` |
 | `0051-layer-let-Proton-s-fullscreen-hack-scale-a-game-in-i.patch` | Proton's fullscreen hack scales a DPI-scaled window with a compute pass that views every game image as BGRA8 sRGB and writes an 8-bit BGRA swapchain. The layer offers more formats, so an HDR10 game came out as noise and an RGBA8 game with red and blue swapped. From that swapchain to its last view the layer corrects what Proton creates on the thread: an HDR colorspace gets the layer's own format, each view gets the game image's format, and where that has no sRGB view the pass stores what it samples. A 10-bit SDR game is still stored in Proton's 8 bits | **Yes** — upstream's layer gives Proton the same formats |
-| `0052-punktfunk-stamp-pfhdr42.patch` | Stamp `+pfhdr42`, so a banner shows whether the box has `0051` | **No** — ours only, as `0005` |
+| `0052-rubyfunk-stamp-pfhdr42.patch` | Stamp `+pfhdr42`, so a banner shows whether the box has `0051` | **No** — ours only, as `0005` |
 | `0053-wlserver-announce-the-modifiers-of-keys-injected-ove.patch` | A key from the EIS server reached the seat as a key alone, so the seat never announced Shift, Ctrl or Caps Lock for it. Xwayland up to 24.1 worked the modifiers out from the keys; Xwayland 26 takes them from the compositor alone, as 24.1.5 did, and every letter a remote client typed arrived lowercase. The EIS server has the seat's stub keyboard keep the state of its keys in the session keymap and announce each change | **Yes** — every EIS client types lowercase under Xwayland 26 |
-| `0054-punktfunk-stamp-pfhdr43.patch` | Stamp `+pfhdr43`, so a banner shows whether the box has `0053` | **No** — ours only, as `0005` |
+| `0054-rubyfunk-stamp-pfhdr43.patch` | Stamp `+pfhdr43`, so a banner shows whether the box has `0053` | **No** — ours only, as `0005` |
 | `0055-headless-take-the-size-of-the-screen-the-display-is-.patch` | `--output-size-mm 598x336` gives the headless output a physical size, and `GAMESCOPE_SET_OUTPUT_SIZE_MM` (two root cardinals, millimetres, zero for unknown) changes it while the session runs. `wl_output` and Xwayland's RandR output carry it, as they carry a real connector's EDID size. Steam reads it there and scales its interface for that screen; with no size it knows the resolution alone. Every other backend refuses through `IBackend`'s default | **Yes** — a headless display is shown on a screen its caller knows |
-| `0056-punktfunk-stamp-pfhdr44.patch` | Stamp `+pfhdr44`: an older gamescope refuses `--output-size-mm` and does not start, so the host passes the size only from this level | **No** — ours only, as `0005` |
+| `0056-rubyfunk-stamp-pfhdr44.patch` | Stamp `+pfhdr44`: an older gamescope refuses `--output-size-mm` and does not start, so the host passes the size only from this level | **No** — ours only, as `0005` |
 | `0057-steamcompmgr-keep-Steam-s-Xwayland-at-a-virtual-outp.patch` | In Game Mode Steam asks `GAMESCOPE_XWAYLAND_MODE_CONTROL` for a 1920x1080 server 0 on any external display larger than 1920x1200, then calls that size native, so its interface and every game at the default resolution are upscaled. A backend with a virtual output keeps server 0 at the output's size and acknowledges the request. Other servers and other backends are unchanged | **No** — a real external display keeps Valve's default |
-| `0058-punktfunk-stamp-pfhdr45.patch` | Stamp `+pfhdr45`, so a banner shows whether the box has `0057` | **No** — ours only, as `0005` |
+| `0058-rubyfunk-stamp-pfhdr45.patch` | Stamp `+pfhdr45`, so a banner shows whether the box has `0057` | **No** — ours only, as `0005` |
 
 ### Why the headless patch matters
 
@@ -85,7 +85,7 @@ report 2026-08-08: "gamescope only shows 60hz and there's no other option".
 ### Why the cursor patch matters more than it looks
 
 gamescope keeps the pointer out of its PipeWire node — it lives on a hardware plane for scanout —
-so punktfunk has always reconstructed it from XFixes and blended it into every frame host-side.
+so rubyfunk has always reconstructed it from XFixes and blended it into every frame host-side.
 That blend is what forces the encode path onto its compute colour-conversion arm: the zero-copy
 RGB-direct encode source (`VK_VALVE_video_encode_rgb_conversion`) hands the captured buffer to a
 fixed-function front end with no blend stage. Painting the cursor into the node removes the reason
@@ -100,7 +100,7 @@ PipeWire stream, and the renegotiation is exactly what trips upstream's dangling
 `pw_buffer->user_data`. The signature to recognise:
 
 ```
-punktfunk-gamescope: ../src/pipewire.cpp:88: void destroy_buffer(pipewire_buffer*):
+rubyfunk-gamescope: ../src/pipewire.cpp:88: void destroy_buffer(pipewire_buffer*):
   Assertion `false' failed.
 #5  destroy_buffer(pipewire_buffer*).cold
 ```
@@ -110,7 +110,7 @@ is read out of freed memory and falls off the end of the `switch`. A zeroed slot
 variant of the same fault instead. Two traps when triaging it:
 
 * **It is not HDR-specific.** The abort was first seen right after a 10-bit stream negotiated, so
-  it looked like the HDR path and `PUNKTFUNK_GAMESCOPE_HDR=0` looked like a workaround. It is not
+  it looked like the HDR path and `RUBYFUNK_GAMESCOPE_HDR=0` looked like a workaround. It is not
   — the same abort reproduces on an SDR session with no `--hdr-enabled` in the command line.
   Check the failing process's actual argv before believing an HDR association.
 * **`gamescope-session-plus` hides it.** When our binary crash-loops, the session script retries
@@ -129,12 +129,12 @@ in `CVulkanCmdBuffer::insertBarrier`, timed precisely at stream end — so the d
 keeps lingering for a reconnect is already dead, and the "resumed" session silently becomes a
 fresh compositor with the game lost. The journal signature: a linger line, then a coredump, then
 `kept display was dead — recreating`. Found, fixed and proven live by luxus
-([punktfunk-overlay#9](https://github.com/luxus/punktfunk-overlay/issues/9)) on 4K60 HDR + composited
+([rubyfunk-overlay#9](https://github.com/luxus/punktfunk-overlay/issues/9)) on 4K60 HDR + composited
 cursor, the heaviest paint path we ship.
 
 ## Why the marker exists
 
-punktfunk decides a session's shape **before** the virtual display exists: the bit depth at
+rubyfunk decides a session's shape **before** the virtual display exists: the bit depth at
 handshake time (irrevocable — a PQ stream handed to an 8-bit encoder is a deliberate hard error),
 and whether the host must composite the cursor before the encoder is even opened. Both answers
 must therefore be static properties of the resolved binary, not optimistic negotiations. The host
@@ -227,11 +227,11 @@ The check fails **open** at every ambiguity: no flags expected, or no readable g
 Resolution order, applied identically by the bare spawn, the `GAMESCOPE_BIN` wrapper
 (gamescope-session-plus) and the SteamOS PATH shim:
 
-1. `PUNKTFUNK_GAMESCOPE_BIN` — absolute path override
-2. `punktfunk-gamescope` on `PATH`
+1. `RUBYFUNK_GAMESCOPE_BIN` — absolute path override
+2. `rubyfunk-gamescope` on `PATH`
 3. `gamescope`
 
-So installing this build under the name `punktfunk-gamescope` is enough; nothing replaces the
+So installing this build under the name `rubyfunk-gamescope` is enough; nothing replaces the
 distro's `gamescope`.
 
 ## Building
@@ -250,17 +250,17 @@ own. The WSI layer builds in a second pass that never bundles: it loads into eve
 game's own libwayland-client, and the script fails if the layer does not link the system one.
 The layer also needs Vulkan-Headers ≥ 1.4.335; below that (Debian 13 again) it compiles against a
 pinned copy of the headers, and links nothing from it.
-Every library compiled in ships its notice under `share/doc/punktfunk-gamescope/`. Bump the wraps
+Every library compiled in ships its notice under `share/doc/rubyfunk-gamescope/`. Bump the wraps
 with the pin; each names its release tag beside the commit.
 
 Build into a staging directory on Linux. The system gamescope and file capabilities stay untouched:
 
 ```sh
-PF=/absolute/path/to/punktfunk
+PF=/absolute/path/to/rubyfunk
 STAGE="$PWD/gamescope-stage"
-bash "$PF/packaging/gamescope/build-punktfunk-gamescope.sh" \
+bash "$PF/packaging/gamescope/build-rubyfunk-gamescope.sh" \
     --destdir "$STAGE" --prefix /usr --jobs "$(nproc)"
-"$STAGE/usr/bin/punktfunk-gamescope" --version
+"$STAGE/usr/bin/rubyfunk-gamescope" --version
 ```
 
 The script requires the exact current capability marker before staging the binary. To retain
@@ -294,9 +294,9 @@ we pin, so it can come up short. `xorg-x11-server-Xwayland-devel` is the one tha
 nor a xserver.wrap file was found`, several minutes into an otherwise clean run. If a different
 one surfaces, meson names it — install and re-run with `--srcdir` so the clone is not repeated.
 
-⚠️ `libstdc++-static` is a **punktfunk** requirement, not gamescope's, so no builddep will ever pull
+⚠️ `libstdc++-static` is a **rubyfunk** requirement, not gamescope's, so no builddep will ever pull
 it: the build script links the C++ runtime statically on purpose (see the long comment beside
-`LDFLAGS` in `build-punktfunk-gamescope.sh`). Without it meson fails at configure with a message
+`LDFLAGS` in `build-rubyfunk-gamescope.sh`). Without it meson fails at configure with a message
 that names neither the flag nor the package (2026-08-10, Fedora 44):
 
 ```
@@ -311,34 +311,34 @@ so build with `--srcdir` when diagnosing, or the evidence is gone before you can
 own binary. Mirror it if you install ours system-wide:
 
 ```sh
-setcap 'CAP_SYS_NICE=eip' /usr/bin/punktfunk-gamescope
+setcap 'CAP_SYS_NICE=eip' /usr/bin/rubyfunk-gamescope
 ```
 
 ## How each channel ships it
 
-Four packaging paths, one build recipe — `build-punktfunk-gamescope.sh` — because the two things
+Four packaging paths, one build recipe — `build-rubyfunk-gamescope.sh` — because the two things
 that are easy to get wrong (which patches get applied, and whether wlroots is linked statically)
 must not be decided twice.
 
 | Channel | Built by | Notes |
 |---|---|---|
 | Bazzite / Fedora Atomic | `.gitea/workflows/rpm.yml` → `build-sysext.sh --gamescope` | Inside the matching Fedora container, per major — the binary is soname-coupled to its base exactly like the RPM |
-| Arch / SteamOS | `.gitea/workflows/arch.yml` → `makepkg` on `./PKGBUILD` | Its own pkgbase in the same pacman repo; `punktfunk-host` depends on it |
+| Arch / SteamOS | `.gitea/workflows/arch.yml` → `makepkg` on `./PKGBUILD` | Its own pkgbase in the same pacman repo; `rubyfunk-host` depends on it |
 | NixOS | `packaging/nix/gamescope.nix` (an `overrideAttrs` on nixpkgs' gamescope) | The one path that does NOT call the script — nixpkgs already solves the submodules, and a nix closure names every library it links |
 | Anything else | the script, by hand | See *Building* above |
 
 Both CI builds are **cached on `packaging/gamescope/**`**: this tree depends on nothing else in the
 repo, so a normal push restores a binary instead of spending ten minutes on someone else's C++. A
 failed build is never cached, so the next run retries. The Fedora build warns and lets the rest
-publish. The Arch build is required: `punktfunk-host` depends on it, so a failure stops the publish.
+publish. The Arch build is required: `rubyfunk-host` depends on it, so a failure stops the publish.
 
 Note what is NOT in that table: the `.deb`. Debian/Ubuntu boxes build it by hand for now.
 
 ## Verifying the patch on a box (P0 exit)
 
 ```sh
-punktfunk-gamescope --version                    # version token ends in +pfhdr10
-punktfunk-gamescope --backend headless -W 1920 -H 1080 -r 60 \
+rubyfunk-gamescope --version                    # version token ends in +pfhdr10
+rubyfunk-gamescope --backend headless -W 1920 -H 1080 -r 60 \
     --hdr-enabled --hdr-debug-force-support --pipewire-composite-cursor -- vkcube &
 pw-dump | grep -A40 '"gamescope"'                # node offers xRGB_210LE / xBGR_210LE
 ```
@@ -357,14 +357,14 @@ finishes in a fraction of a second. gamescope starts its child through `gamescop
 staged one goes on `PATH`.
 
 ```sh
-PATH="$STAGE/usr/lib/punktfunk/gamescope:$PATH" \
-python3 - "$STAGE/usr/bin/punktfunk-gamescope" <<'PY'
+PATH="$STAGE/usr/lib/rubyfunk/gamescope:$PATH" \
+python3 - "$STAGE/usr/bin/rubyfunk-gamescope" <<'PY'
 import os
 import subprocess
 import sys
 import time
 
-env = dict(os.environ, DISABLE_GAMESCOPE_WSI="1", PUNKTFUNK_GAMESCOPE_WSI_DISABLE="1",
+env = dict(os.environ, DISABLE_GAMESCOPE_WSI="1", RUBYFUNK_GAMESCOPE_WSI_DISABLE="1",
            MESA_VK_WSI_PRESENT_MODE="fifo")
 for adaptive_sync in (False, True):
     args = [sys.argv[1], "--backend", "headless", "-W", "1280", "-H", "720",
@@ -389,7 +389,7 @@ keyboard, so give the staged binary one. gamescope logs its Wayland display and 
 the EIS socket is the Wayland display's name with `-ei`:
 
 ```sh
-PATH="$STAGE/usr/lib/punktfunk/gamescope:$PATH" "$STAGE/usr/bin/punktfunk-gamescope" \
+PATH="$STAGE/usr/lib/rubyfunk/gamescope:$PATH" "$STAGE/usr/bin/rubyfunk-gamescope" \
     --backend headless -W 1280 -H 720 -r 60 -- vkcube --wsi xcb &
 python3 "$PF/packaging/gamescope/check-injected-modifiers.py" \
     "$XDG_RUNTIME_DIR/gamescope-1-ei" :2

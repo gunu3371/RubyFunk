@@ -1,4 +1,4 @@
-# Build the punktfunk-host RPM and publish it to Gitea's RPM package registry, so Bazzite /
+# Build the rubyfunk-host RPM and publish it to Gitea's RPM package registry, so Bazzite /
 # Fedora Atomic hosts layer + update it with rpm-ostree. Counterpart to deb.yml (apt). Each leg
 # compiles in its own distro's builder image (ci/fedora-rpm.Dockerfile per Fedora release,
 # ci/opensuse-rpm.Dockerfile for Tumbleweed) so the RPM's auto library Requires match the
@@ -53,10 +53,10 @@ on:
       - 'crates/host/pf-vdisplay/**'
       - 'crates/host/pf-win-display/**'
       - 'crates/host/pf-zerocopy/**'
-      - 'crates/host/punktfunk-encode-worker/**'
-      - 'crates/host/punktfunk-host/**'
+      - 'crates/host/rubyfunk-encode-worker/**'
+      - 'crates/host/rubyfunk-host/**'
       - 'crates/install/pf-update/**'
-      - 'crates/install/punktfunk-tray/**'
+      - 'crates/install/rubyfunk-tray/**'
       - 'clients/linux/**'
       - 'clients/session/**'
       - 'clients/shared/**'
@@ -75,14 +75,14 @@ on:
       - 'packaging/linux/*.generator'
       - 'packaging/linux/*.pam'
       - 'packaging/linux/apparmor/**'
-      - 'packaging/linux/punktfunk-scripting-apparmor-confined'
+      - 'packaging/linux/rubyfunk-scripting-apparmor-confined'
       - 'packaging/linux/*.rules'
       - 'packaging/linux/*.service'
       - 'packaging/linux/*.sh'
       - 'packaging/linux/*.tmpfiles'
       - 'packaging/linux/*.sysusers'
       - 'packaging/linux/payload.txt'
-      - 'packaging/linux/90-punktfunk-frame-adapter'
+      - 'packaging/linux/90-rubyfunk-frame-adapter'
       - 'packaging/linux/seat-*'
       - 'packaging/linux/door-*'
       - 'packaging/linux/*.xml'
@@ -95,23 +95,23 @@ on:
       - 'Cargo.toml'
       - 'Cargo.lock'
       - 'rust-toolchain.toml'
-      - 'scripts/60-punktfunk.rules'
-      - 'scripts/60-punktfunk-dualsense.conf'
-      - 'scripts/70-punktfunk-client.rules'
-      - 'scripts/99-punktfunk-net.conf'
-      - 'scripts/99-punktfunk-client-net.conf'
+      - 'scripts/60-rubyfunk.rules'
+      - 'scripts/60-rubyfunk-dualsense.conf'
+      - 'scripts/70-rubyfunk-client.rules'
+      - 'scripts/99-rubyfunk-net.conf'
+      - 'scripts/99-rubyfunk-client-net.conf'
       - 'scripts/headless/**'
       - 'scripts/host.env.example'
-      - 'scripts/io.unom.punktfunk.dm-helper.policy'
+      - 'scripts/io.github.gunu3371.rubyfunk.dm-helper.policy'
       - 'scripts/pf-dm-helper'
-      - 'scripts/punktfunk-host-desktop-session.conf'
-      - 'scripts/punktfunk-host.service'
-      - 'scripts/punktfunk-kde-session.service'
-      - 'scripts/punktfunk-modules.conf'
-      - 'scripts/punktfunk-scripting.service'
-      - 'scripts/punktfunk-scripting-seat@.service'
-      - 'scripts/punktfunk-web-init.service'
-      - 'scripts/punktfunk-web.service'
+      - 'scripts/rubyfunk-host-desktop-session.conf'
+      - 'scripts/rubyfunk-host.service'
+      - 'scripts/rubyfunk-kde-session.service'
+      - 'scripts/rubyfunk-modules.conf'
+      - 'scripts/rubyfunk-scripting.service'
+      - 'scripts/rubyfunk-scripting-seat@.service'
+      - 'scripts/rubyfunk-web-init.service'
+      - 'scripts/rubyfunk-web.service'
       - 'scripts/web-init.sh'
       - 'scripts/ci/assert-cap-matrix.sh'
       - 'scripts/ci/assert-payload-parity.sh'
@@ -161,19 +161,19 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - image: punktfunk-fedora-rpm     # Fedora 43 == Bazzite base
+          - image: rubyfunk-fedora-rpm     # Fedora 43 == Bazzite base
             group: bazzite
             fedver: 43
-          - image: punktfunk-fedora44-rpm   # Fedora 44 == Fedora KDE spin
+          - image: rubyfunk-fedora44-rpm   # Fedora 44 == Fedora KDE spin
             group: fedora-44
             fedver: 44
-          - image: punktfunk-fedora45-rpm   # Fedora 45 == Bazzite 45 + Fedora 45
+          - image: rubyfunk-fedora45-rpm   # Fedora 45 == Bazzite 45 + Fedora 45
             group: fedora-45
             fedver: 45
           # openSUSE Tumbleweed. It has no `fedver`, and the steps that exist once per Fedora
           # release (the patched gamescope, the Bazzite sysext image, the UCM check) are
           # `if: matrix.fedver`.
-          - image: punktfunk-opensuse-rpm
+          - image: rubyfunk-opensuse-rpm
             group: opensuse-tumbleweed
     container:
       image: 192.168.1.58:5010/${{ matrix.image }}:latest
@@ -192,8 +192,8 @@ jobs:
       - name: Prep
         run: |
           git config --global --add safe.directory "$PWD"
-          # bun builds the punktfunk-web console (--with web) and the spec vendors it into
-          # punktfunk-bun, so this job signs those bytes. Baked into the image; the script heals an
+          # bun builds the rubyfunk-web console (--with web) and the spec vendors it into
+          # rubyfunk-bun, so this job signs those bytes. Baked into the image; the script heals an
           # image that lags the pin in ci/bun.env (docker.yml bootstrap note).
           sh ci/install-bun.sh
       # The client link deps are also baked into the fedora-rpm image, but this job runs
@@ -206,16 +206,16 @@ jobs:
           # The host's Vulkan encode hand-rolls its structs, pyrowave-sys bindgens its own vendored
           # copy, and both host and client reach Vulkan through ash, which dlopens the loader. (The
           # HDR gamescope leg further down does need them, and pulls them itself via `dnf builddep
-          # gamescope`.) Matches packaging/rpm/punktfunk.spec, which has no vulkan BuildRequires.
+          # gamescope`.) Matches packaging/rpm/rubyfunk.spec, which has no vulkan BuildRequires.
           dnf -y install gtk4-devel libadwaita-devel SDL3-devel
           # sysext build (packaging/bazzite/build-sysext.sh): squashfs + SELinux labeling.
           # libcap = setcap/getcap: the sysext is the ONLY place the image can acquire
-          # cap_sys_nice=ep on punktfunk-encode-worker (a merged /usr is read-only squashfs and no
+          # cap_sys_nice=ep on rubyfunk-encode-worker (a merged /usr is read-only squashfs and no
           # scriptlet ever runs), and it is also what the build's host-must-be-uncapped assertion
           # and the capability-matrix CI leg read with. Without it the image ships the lever inert.
           dnf -y install squashfs-tools cpio libselinux-utils selinux-policy-targeted libcap
           # Fedora's own gamescope, for its RUNTIME libraries only — never shipped, never run. The
-          # sysext folds in our punktfunk-gamescope and verifies it by executing `--version`, and
+          # sysext folds in our rubyfunk-gamescope and verifies it by executing `--version`, and
           # on a cache hit (the common case) nothing else in this job would have pulled libavif /
           # luajit / seatd / SDL2 in. Cheap, and it tracks gamescope's dep list for us.
           dnf -y install gamescope || true
@@ -235,7 +235,7 @@ jobs:
         # vX.Y.Z tag -> X.Y.Z-1 in the base group (a real release); main push -> <next-minor>-0.ciN.g<sha>
         # in the `<base>-canary` group, whose "0." release sorts below the eventual <next-minor>-1 yet
         # climbs by run number (scripts/ci/pf-version.sh owns the rule). The spec %build stamps
-        # PUNKTFUNK_BUILD_VERSION from these macros into the binary (--version provenance).
+        # RUBYFUNK_BUILD_VERSION from these macros into the binary (--version provenance).
         run: |
           eval "$(bash scripts/ci/pf-version.sh --format rpm)"   # -> PF_VERSION, PF_RELEASE, PF_CHANNEL
           case "$PF_CHANNEL" in
@@ -290,8 +290,8 @@ jobs:
           echo "web console present: $(du -sh web/.output | cut -f1)"
 
       - name: Build RPM
-        # PF_WITH_WEB=1 / PF_WITH_SCRIPTING=1 → also build the punktfunk-web console + the
-        # punktfunk-scripting runner subpackages, and punktfunk-bun, the runtime both require (the
+        # PF_WITH_WEB=1 / PF_WITH_SCRIPTING=1 → also build the rubyfunk-web console + the
+        # rubyfunk-scripting runner subpackages, and rubyfunk-bun, the runtime both require (the
         # publish loop globs them in; the host RPM Recommends both). Bun is ensured in Prep.
         run: |
           PF_VERSION="$PF_VERSION" PF_RELEASE="$PF_RELEASE" \
@@ -333,14 +333,14 @@ jobs:
           bash scripts/ci/assert-cap-matrix.sh --self-test
           # Only the main host package carries binaries; -debuginfo/-debugsource and the
           # client/web/scripting subpackages ship neither and are skipped by the script itself.
-          bash scripts/ci/assert-cap-matrix.sh dist/punktfunk-[0-9]*.rpm
+          bash scripts/ci/assert-cap-matrix.sh dist/rubyfunk-[0-9]*.rpm
 
       # Every path packaging/linux/payload.txt names, read out of the built host, client and seats rpms.
       - name: Assert the shared payload (rpm)
         run: |
           bash scripts/ci/assert-payload-parity.sh --self-test
-          bash scripts/ci/assert-payload-parity.sh dist/punktfunk-[0-9]*.rpm dist/punktfunk-client-[0-9]*.rpm \
-            dist/punktfunk-seats-[0-9]*.rpm
+          bash scripts/ci/assert-payload-parity.sh dist/rubyfunk-[0-9]*.rpm dist/rubyfunk-client-[0-9]*.rpm \
+            dist/rubyfunk-seats-[0-9]*.rpm
 
       # Tumbleweed is rolling and its builder image is a snapshot of it. An empty root makes the
       # answer honest: zypper must satisfy every dependency from today's repository, as a user's
@@ -396,7 +396,7 @@ jobs:
         id: gamescope
         with:
           path: gs-cache
-          key: punktfunk-gamescope-f${{ matrix.fedver }}-${{ hashFiles('packaging/gamescope/**') }}
+          key: rubyfunk-gamescope-f${{ matrix.fedver }}-${{ hashFiles('packaging/gamescope/**') }}
 
       - name: Build the HDR gamescope
         if: matrix.fedver && steps.gamescope.outputs.cache-hit != 'true'
@@ -415,7 +415,7 @@ jobs:
           dnf -y install dnf-plugins-core meson ninja-build glslc || true
           dnf builddep -y gamescope || true
           dnf -y install xorg-x11-server-Xwayland-devel || true
-          # NOT best-effort: build-punktfunk-gamescope.sh appends `-static-libstdc++` to LDFLAGS
+          # NOT best-effort: build-rubyfunk-gamescope.sh appends `-static-libstdc++` to LDFLAGS
           # (so the binary still starts on SteamOS's older libstdc++ — see its comment), and
           # without the static library meson's very FIRST sanity check dies with
           # "cannot find -lstdc++ / have you installed the static version", so nothing builds at
@@ -433,12 +433,12 @@ jobs:
             'pkgconfig(sdl2)' 'pkgconfig(libavif)' 'pkgconfig(libcap)' 'pkgconfig(hwdata)' \
             'pkgconfig(libseat)' 'pkgconfig(xcb-errors)' 'pkgconfig(xcb-ewmh)' \
             'pkgconfig(xcb-icccm)' glslang ||
-            echo "::warning::punktfunk-gamescope build dependencies did not install for f${{ matrix.fedver }}"
+            echo "::warning::rubyfunk-gamescope build dependencies did not install for f${{ matrix.fedver }}"
           # The rest of the Arch package's makedepends that Fedora's older packaged gamescope does
           # not necessarily pull. Best-effort: unlike the static runtime, meson finds fallbacks or
           # does without, and a name that moves between Fedora releases should not fail the job.
           dnf -y install wayland-protocols-devel glm-devel cmake libXcursor-devel libei-devel || true
-          if bash packaging/gamescope/build-punktfunk-gamescope.sh \
+          if bash packaging/gamescope/build-rubyfunk-gamescope.sh \
                --destdir "$PWD/gs-stage" --prefix /usr --jobs "$(nproc)"; then
             # The WHOLE staged tree, not just the binary: it also carries the Vulkan WSI layer built
             # beside the compositor, which is the only thing that can give a nested game an HDR10
@@ -448,9 +448,9 @@ jobs:
           else
             # Warn only, on a tag and on main too — the hard gate is the LAST step of this job.
             # Failing here would skip the sysext build, the sysext feed, AND the release attach
-            # below, so a missing gamescope would also withhold the punktfunk RPMs and the .raw
+            # below, so a missing gamescope would also withhold the rubyfunk RPMs and the .raw
             # images that built perfectly well.
-            echo "::warning::punktfunk-gamescope failed to build for f${{ matrix.fedver }} — the sysext ships without it (gamescope sessions stay SDR)"
+            echo "::warning::rubyfunk-gamescope failed to build for f${{ matrix.fedver }} — the sysext ships without it (gamescope sessions stay SDR)"
           fi
 
       # The same binary, as an ordinary RPM. The sysext below is the Atomic/Bazzite delivery; this
@@ -459,48 +459,48 @@ jobs:
       #
       # Same best-effort rule as the build above: no binary, no package, and the host stays on its
       # existing SDR/host-composited path. The spec re-checks the +pfhdr marker itself.
-      - name: Package punktfunk-gamescope as an RPM
+      - name: Package rubyfunk-gamescope as an RPM
         if: matrix.fedver
         run: |
-          if [ -x gs-cache/usr/bin/punktfunk-gamescope ] && gs-cache/usr/bin/punktfunk-gamescope --version >/dev/null 2>&1; then
+          if [ -x gs-cache/usr/bin/rubyfunk-gamescope ] && gs-cache/usr/bin/rubyfunk-gamescope --version >/dev/null 2>&1; then
             bash packaging/gamescope/build-gamescope-rpm.sh \
               --stage gs-cache \
               --release "$PF_RELEASE"
           else
             # Warn only — see the note on the build step. The gate is the last step of this job.
-            echo "::warning::no usable punktfunk-gamescope for f${{ matrix.fedver }} — skipping its RPM"
+            echo "::warning::no usable rubyfunk-gamescope for f${{ matrix.fedver }} — skipping its RPM"
           fi
 
       # A SECOND signing pass, for this package only. The main "Sign RPMs" step runs before this
       # RPM exists — the gamescope build sits behind its own ~10-minute cache and deliberately
       # runs after the host RPMs are already published — and the repo file we tell users to
-      # install carries gpgcheck=1, so an unsigned punktfunk-gamescope RPM would sit in the
+      # install carries gpgcheck=1, so an unsigned rubyfunk-gamescope RPM would sit in the
       # channel and still be uninstallable ("The package is not signed").
       #
       # Same fail-closed rule as the first pass: sign-rpms.sh hard-fails on refs/tags/v* if the org
       # secret is missing, rather than republishing something a user's dnf will reject.
-      - name: Sign punktfunk-gamescope
+      - name: Sign rubyfunk-gamescope
         if: matrix.fedver
         env:
           RPM_GPG_PRIVATE_KEY: ${{ secrets.RPM_GPG_PRIVATE_KEY }}
           RPM_GPG_PASSPHRASE: ${{ secrets.RPM_GPG_PASSPHRASE }}
         run: |
           shopt -s nullglob
-          rpms=(dist/punktfunk-gamescope-*.rpm)
+          rpms=(dist/rubyfunk-gamescope-*.rpm)
           # No RPM here is the best-effort skip above, already warned about — not a signing failure.
           if [ "${#rpms[@]}" -eq 0 ]; then
-            echo "no punktfunk-gamescope RPM to sign (see the packaging step above)"
+            echo "no rubyfunk-gamescope RPM to sign (see the packaging step above)"
             exit 0
           fi
           bash packaging/rpm/sign-rpms.sh "${rpms[@]}"
 
-      - name: Publish punktfunk-gamescope to the Gitea RPM registry
+      - name: Publish rubyfunk-gamescope to the Gitea RPM registry
         if: matrix.fedver
         env:
           TOKEN: ${{ secrets.REGISTRY_TOKEN }}
         run: |
           shopt -s nullglob
-          for rpm in dist/punktfunk-gamescope-*.rpm; do
+          for rpm in dist/rubyfunk-gamescope-*.rpm; do
             case "$rpm" in *debuginfo*|*debugsource*) continue;; esac
             NAME=$(rpm -qp --qf '%{NAME}' "$rpm" 2>/dev/null)
             VR=$(rpm -qp --qf '%{VERSION}-%{RELEASE}' "$rpm" 2>/dev/null)
@@ -513,8 +513,8 @@ jobs:
           done
 
       # The no-layering Bazzite path: wrap the just-built host + web RPMs into a systemd-sysext
-      # image and publish it to the per-Fedora-major feed (punktfunk-sysext/f43[-canary], …) that
-      # `punktfunk-sysext install|update` reads. Same RPMs, same channels — just no rpm-ostree.
+      # image and publish it to the per-Fedora-major feed (rubyfunk-sysext/f43[-canary], …) that
+      # `rubyfunk-sysext install|update` reads. Same RPMs, same channels — just no rpm-ostree.
       - name: Build the sysext image
         if: matrix.fedver
         run: |
@@ -523,20 +523,20 @@ jobs:
           # whose runtime libs are missing from this container must cost the image its HDR, not the
           # image itself.
           gs=()
-          if [ -x gs-cache/usr/bin/punktfunk-gamescope ] && gs-cache/usr/bin/punktfunk-gamescope --version >/dev/null 2>&1; then
+          if [ -x gs-cache/usr/bin/rubyfunk-gamescope ] && gs-cache/usr/bin/rubyfunk-gamescope --version >/dev/null 2>&1; then
             gs=(--gamescope-stage gs-cache)
-            echo "folding in $(gs-cache/usr/bin/punktfunk-gamescope --version 2>&1 | head -1)"
+            echo "folding in $(gs-cache/usr/bin/rubyfunk-gamescope --version 2>&1 | head -1)"
           else
-            echo "::warning::no usable punktfunk-gamescope for f${{ matrix.fedver }} — the sysext ships without it (gamescope sessions stay SDR)"
+            echo "::warning::no usable rubyfunk-gamescope for f${{ matrix.fedver }} — the sysext ships without it (gamescope sessions stay SDR)"
           fi
           bash packaging/bazzite/build-sysext.sh --version-id "${{ matrix.fedver }}" \
-            --out "dist-sysext/punktfunk-${PF_VERSION}-${PF_RELEASE}-x86-64.raw" \
+            --out "dist-sysext/rubyfunk-${PF_VERSION}-${PF_RELEASE}-x86-64.raw" \
             "${gs[@]}" \
-            dist/punktfunk-"${PF_VERSION}-${PF_RELEASE}"*.rpm \
-            dist/punktfunk-web-"${PF_VERSION}-${PF_RELEASE}"*.rpm \
-            dist/punktfunk-scripting-"${PF_VERSION}-${PF_RELEASE}"*.rpm \
-            dist/punktfunk-seats-"${PF_VERSION}-${PF_RELEASE}"*.rpm \
-            dist/punktfunk-bun-"${PF_VERSION}-${PF_RELEASE}"*.rpm
+            dist/rubyfunk-"${PF_VERSION}-${PF_RELEASE}"*.rpm \
+            dist/rubyfunk-web-"${PF_VERSION}-${PF_RELEASE}"*.rpm \
+            dist/rubyfunk-scripting-"${PF_VERSION}-${PF_RELEASE}"*.rpm \
+            dist/rubyfunk-seats-"${PF_VERSION}-${PF_RELEASE}"*.rpm \
+            dist/rubyfunk-bun-"${PF_VERSION}-${PF_RELEASE}"*.rpm
 
       # Read the capability matrix back OUT of the image that is about to be published — the one
       # channel where getting it wrong is unrepairable, because a merged sysext's /usr is read-only
@@ -549,10 +549,10 @@ jobs:
         if: matrix.fedver
         run: |
           bash scripts/ci/assert-cap-matrix.sh \
-            "dist-sysext/punktfunk-${PF_VERSION}-${PF_RELEASE}-x86-64.raw"
+            "dist-sysext/rubyfunk-${PF_VERSION}-${PF_RELEASE}-x86-64.raw"
 
       # The feed's SHA256SUMS is OpenPGP-signed with the same packages@unom.io key as the RPMs, and
-      # punktfunk-sysext(8) refuses a feed it can't verify — the checksums alone never proved
+      # rubyfunk-sysext(8) refuses a feed it can't verify — the checksums alone never proved
       # anything, sitting on the same registry as the images they describe.
       - name: Publish the sysext feed
         if: matrix.fedver
@@ -565,7 +565,7 @@ jobs:
             *)        FEED="f${{ matrix.fedver }}";        KEEP=0; OTHER="f${{ matrix.fedver }}-canary" ;;
           esac
           KEEP=$KEEP bash packaging/bazzite/publish-sysext-feed.sh "$FEED" \
-            "dist-sysext/punktfunk-${PF_VERSION}-${PF_RELEASE}-x86-64.raw"
+            "dist-sysext/rubyfunk-${PF_VERSION}-${PF_RELEASE}-x86-64.raw"
           # Re-seal this Fedora major's OTHER channel too: stable feeds only publish on a tag, and
           # a key rotation must reach both feeds without rebuilding any image.
           # Best-effort: a channel that has never published yet has no manifest to seal.
@@ -597,20 +597,20 @@ jobs:
       # above only warns when it fails. A tag or a main build that lacks the RPM goes red here.
       #
       # ⚠ LAST step on purpose: failing at the build step instead would skip the sysext image,
-      # the feed publish AND the attach above, withholding the punktfunk RPMs and .raw images
+      # the feed publish AND the attach above, withholding the rubyfunk RPMs and .raw images
       # that built perfectly well. Everything good ships first; the job goes red after.
       - name: A tag or main build must ship the gamescope RPM
         if: matrix.fedver && (startsWith(gitea.ref, 'refs/tags/v') || gitea.ref == 'refs/heads/main')
         run: |
           shopt -s nullglob
-          built=(dist/punktfunk-gamescope-*.rpm)
+          built=(dist/rubyfunk-gamescope-*.rpm)
           keep=()
           for r in "${built[@]}"; do
             case "$r" in *debuginfo*|*debugsource*) continue;; esac
             keep+=("$r")
           done
           if [ ${#keep[@]} -eq 0 ]; then
-            echo "::error::no punktfunk-gamescope RPM was built for f${{ matrix.fedver }} — a tag or main build must not ship without it (the release notes and docs-site say it is installable). Everything else in this job published normally; see the gamescope build step above for the cause."
+            echo "::error::no rubyfunk-gamescope RPM was built for f${{ matrix.fedver }} — a tag or main build must not ship without it (the release notes and docs-site say it is installable). Everything else in this job published normally; see the gamescope build step above for the cause."
             exit 1
           fi
           echo "gamescope RPM present: ${keep[*]}"

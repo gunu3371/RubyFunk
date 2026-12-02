@@ -13,14 +13,14 @@ import {
 import { m } from "@/paraglide/messages";
 
 /**
- * The `punktfunk://connect/` link that opens a client straight onto this host. It carries the
+ * The `rubyfunk://connect/` link that opens a client straight onto this host. It carries the
  * certificate fingerprint, so the device verifies what it reached. No port: clients default to
  * 9777, the same as typing the address by hand.
  */
 export const connectLink = (h: HostInfo): string => {
 	const params = new URLSearchParams({ host: h.local_ip });
 	if (h.fingerprint) params.set("fp", h.fingerprint);
-	return `punktfunk://connect/${h.uniqueid}?${params}`;
+	return `rubyfunk://connect/${h.uniqueid}?${params}`;
 };
 
 /** `value` as a QR code: dark on light in either theme, because that is how scanners read. */

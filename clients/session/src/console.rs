@@ -10,7 +10,7 @@
 //! raises [`ConsoleCmd`]s; worker threads here run everything that blocks — mDNS
 //! discovery, reachability probes, the SPAKE2 pairing ceremony, wake-on-LAN loops,
 //! library fetches, known-hosts persistence — and write results into the shared
-//! models. `PUNKTFUNK_FAKE_LIBRARY=<file.json>` feeds canned entries with no host
+//! models. `RUBYFUNK_FAKE_LIBRARY=<file.json>` feeds canned entries with no host
 //! (portrait paths starting with `/` load from disk), the GPU-only dev path.
 
 // Windows counts `Instant` from boot, so `now - 60 s` panics in a console started at log-in.
@@ -31,7 +31,7 @@ use pf_console_ui::{
 };
 use pf_presenter::overlay::OverlayAction;
 use pf_presenter::ActionOutcome;
-use punktfunk_core::input::gamepad as wire;
+use rubyfunk_core::input::gamepad as wire;
 use std::collections::{HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -146,8 +146,8 @@ impl Launcher {
         &self,
         action: OverlayAction,
         gamepad: &pf_client_core::gamepad::GamepadService,
-        native: punktfunk_core::config::Mode,
-        hdr: Option<punktfunk_core::quic::HdrMeta>,
+        native: rubyfunk_core::config::Mode,
+        hdr: Option<rubyfunk_core::quic::HdrMeta>,
         force_software: Arc<AtomicBool>,
         vulkan: Option<pf_client_core::video::VulkanDecodeDevice>,
     ) -> ActionOutcome {
@@ -285,7 +285,7 @@ pub fn run(target: Option<&str>) -> u8 {
         }
     };
 
-    let fake = std::env::var_os("PUNKTFUNK_FAKE_LIBRARY").is_some();
+    let fake = std::env::var_os("RUBYFUNK_FAKE_LIBRARY").is_some();
     let known = trust::KnownHosts::load();
     let Entry {
         entry,
@@ -343,8 +343,8 @@ pub fn run(target: Option<&str>) -> u8 {
 
     let opts = pf_presenter::SessionOpts {
         window_title: window_label.map_or_else(
-            || "Punktfunk".to_string(),
-            |label| format!("Punktfunk · {label}"),
+            || "RubyFunk".to_string(),
+            |label| format!("RubyFunk · {label}"),
         ),
         fullscreen: fullscreen_mode(),
         window_pos: window_pos(),
@@ -368,8 +368,8 @@ pub fn run(target: Option<&str>) -> u8 {
         // it with nobody reading its stdout, so it persists the size itself.
         on_window_size: crate::session_main::on_window_size(true),
         render_scale: settings_at_start.render_scale,
-        render_scale_max_dim: punktfunk_core::render_scale::max_dimension(&settings_at_start.codec),
-        video_fit: punktfunk_core::video_fit::VideoFit::from_name(&settings_at_start.video_fit),
+        render_scale_max_dim: rubyfunk_core::render_scale::max_dimension(&settings_at_start.codec),
+        video_fit: rubyfunk_core::video_fit::VideoFit::from_name(&settings_at_start.video_fit),
         // Passed when a desktop shell opened this console because a controller connected.
         until_no_pads: arg_flag("--until-no-controller"),
     };
@@ -501,7 +501,7 @@ impl Service {
         let stop_w = stop.clone();
         let bus_w = bus.clone();
         let thread = std::thread::Builder::new()
-            .name("punktfunk-console".into())
+            .name("rubyfunk-console".into())
             .spawn(move || {
                 ServiceState {
                     console,
@@ -582,7 +582,7 @@ impl InFlight {
             return;
         }
         let flight = InFlight(flag.clone());
-        let thread = std::thread::Builder::new().name("punktfunk-probe".into());
+        let thread = std::thread::Builder::new().name("rubyfunk-probe".into());
         let _ = thread.spawn(move || {
             let _flight = flight;
             sweep();
@@ -1001,7 +1001,7 @@ impl ServiceState {
         // this host's to badge.
         let epoch = shared.fetch_epoch();
         std::thread::Builder::new()
-            .name("punktfunk-running".into())
+            .name("rubyfunk-running".into())
             .spawn(move || {
                 let port = stream_port(&fp_hex);
                 let status = library::fetch_status(&addr, mgmt, port, &identity, pin);
@@ -1019,7 +1019,7 @@ impl ServiceState {
         let identity = self.identity.clone();
         let pin = trust::parse_hex32(&fp_hex);
         std::thread::Builder::new()
-            .name("punktfunk-profiles".into())
+            .name("rubyfunk-profiles".into())
             .spawn(move || {
                 let port = stream_port(&fp_hex);
                 let answer = match profiles::fetch_enumerate(&addr, mgmt, port, &identity, pin) {
@@ -1041,7 +1041,7 @@ impl ServiceState {
         let identity = self.identity.clone();
         let pin = trust::parse_hex32(&fp_hex);
         std::thread::Builder::new()
-            .name("punktfunk-avatar".into())
+            .name("rubyfunk-avatar".into())
             .spawn(move || {
                 let port = stream_port(&fp_hex);
                 let api = library::HostApi::new(&addr, mgmt, port, &identity, pin);
@@ -1057,7 +1057,7 @@ impl ServiceState {
         let identity = self.identity.clone();
         let pin = trust::parse_hex32(&fp_hex);
         std::thread::Builder::new()
-            .name("punktfunk-wake-seat".into())
+            .name("rubyfunk-wake-seat".into())
             .spawn(move || {
                 let port = stream_port(&fp_hex);
                 if let Err(e) = profiles::wake(&addr, mgmt, port, &identity, pin, &id) {
@@ -1074,11 +1074,11 @@ impl ServiceState {
         let identity = self.identity.clone();
         let console = self.console.clone();
         std::thread::Builder::new()
-            .name("punktfunk-sendlogs".into())
+            .name("rubyfunk-sendlogs".into())
             .spawn(move || {
                 console.set_notice(
                     pf_client_core::logring::send_bundle(
-                        "punktfunk-session",
+                        "rubyfunk-session",
                         &host_name,
                         &addr,
                         (mgmt, stream_port(&fp_hex)),
@@ -1098,7 +1098,7 @@ impl ServiceState {
         let identity = self.identity.clone();
         let console = self.console.clone();
         std::thread::Builder::new()
-            .name("punktfunk-speedtest".into())
+            .name("rubyfunk-speedtest".into())
             .spawn(move || {
                 console.advance_speed(&key, SpeedPhase::Measuring);
                 let fp = (!fp_hex.is_empty()).then_some(fp_hex.as_str());
@@ -1163,7 +1163,7 @@ impl ServiceState {
         let identity = self.identity.clone();
         let console = self.console.clone();
         std::thread::Builder::new()
-            .name("punktfunk-hostaction".into())
+            .name("rubyfunk-hostaction".into())
             .spawn(move || {
                 let port = stream_port(&fp_hex);
                 console.set_notice(
@@ -1189,7 +1189,7 @@ impl ServiceState {
         let identity = self.identity.clone();
         let console = self.console.clone();
         std::thread::Builder::new()
-            .name("punktfunk-screen".into())
+            .name("rubyfunk-screen".into())
             .spawn(move || {
                 let port = stream_port(&fp_hex);
                 let set = pf_client_core::display_targets::set_pick(
@@ -1221,7 +1221,7 @@ impl ServiceState {
         // As in `refresh_running`: the player may be on another host's shelf by the answer.
         let epoch = shared.fetch_epoch();
         std::thread::Builder::new()
-            .name("punktfunk-endgame".into())
+            .name("rubyfunk-endgame".into())
             .spawn(move || {
                 let port = stream_port(&fp_hex);
                 let outcome = library::end_game(&addr, mgmt, port, &identity, pin, &app_id);
@@ -1242,7 +1242,7 @@ impl ServiceState {
         let identity = self.identity.clone();
         let console = self.console.clone();
         std::thread::Builder::new()
-            .name("punktfunk-local-launch".into())
+            .name("rubyfunk-local-launch".into())
             .spawn(move || {
                 let answer = match trust::parse_hex32(&fp_hex) {
                     Some(pin) => library::launch_local(mgmt, port, &identity, pin, &app_id),
@@ -1271,7 +1271,7 @@ impl ServiceState {
         let console = self.console.clone();
         let epoch = shared.fetch_epoch();
         std::thread::Builder::new()
-            .name("punktfunk-install".into())
+            .name("rubyfunk-install".into())
             .spawn(move || {
                 let port = stream_port(&fp_hex);
                 let outcome =
@@ -1316,7 +1316,7 @@ impl ServiceState {
         );
         let pin = trust::parse_hex32(&fp_hex);
         std::thread::Builder::new()
-            .name("punktfunk-hide".into())
+            .name("rubyfunk-hide".into())
             .spawn(move || {
                 let api = library::HostApi::new(&addr, mgmt, stream_port(&fp_hex), &identity, pin);
                 let outcome = hide::set_hidden(&api, &profile, &app_id, hidden);
@@ -1355,7 +1355,7 @@ impl ServiceState {
         let shared = self.library.clone();
         let pin = trust::parse_hex32(&fp_hex);
         std::thread::Builder::new()
-            .name("punktfunk-hidden".into())
+            .name("rubyfunk-hidden".into())
             .spawn(move || {
                 let api = library::HostApi::new(&addr, mgmt, stream_port(&fp_hex), &identity, pin);
                 let games = match hide::fetch_hidden_from(&api, &profile) {
@@ -1416,8 +1416,8 @@ impl ServiceState {
     fn run_pairing(
         &mut self,
         req: RequestKey,
-        wording: fn(&punktfunk_core::PunktfunkError) -> String,
-        ask: impl FnOnce(&(String, String)) -> Result<trust::Paired, punktfunk_core::PunktfunkError>
+        wording: fn(&rubyfunk_core::RubyFunkError) -> String,
+        ask: impl FnOnce(&(String, String)) -> Result<trust::Paired, rubyfunk_core::RubyFunkError>
             + Send
             + 'static,
     ) {
@@ -1433,7 +1433,7 @@ impl ServiceState {
         let generation = self.pair_gen.fetch_add(1, Ordering::SeqCst) + 1;
         let pair_gen = self.pair_gen.clone();
         std::thread::Builder::new()
-            .name("punktfunk-pair".into())
+            .name("rubyfunk-pair".into())
             .spawn(move || {
                 let current = || pair_gen.load(Ordering::SeqCst) == generation;
                 match ask(&identity) {
@@ -1814,7 +1814,7 @@ fn spawn_wake(
     cancel: Arc<AtomicBool>,
 ) {
     std::thread::Builder::new()
-        .name("punktfunk-wake".into())
+        .name("rubyfunk-wake".into())
         .spawn(move || {
             let status = |seconds: u64, timed_out, online| WakeStatus {
                 req: req.clone(),
@@ -1896,11 +1896,11 @@ fn spawn_fetch(
     // Drops what an older fetch left; the list and phase land only under `req`.
     shared.begin_fetch();
     std::thread::Builder::new()
-        .name("punktfunk-library".into())
+        .name("rubyfunk-library".into())
         .spawn(move || {
             // A waking host is asked for minutes: each write first asks if this fetch is current.
             let mine = || shared.fetch_epoch() == req.epoch;
-            if let Ok(path) = std::env::var("PUNKTFUNK_FAKE_LIBRARY") {
+            if let Ok(path) = std::env::var("RUBYFUNK_FAKE_LIBRARY") {
                 load_fake(&shared, &req, &path);
                 return;
             }

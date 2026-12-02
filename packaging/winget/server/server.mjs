@@ -2,7 +2,7 @@
 // file and the data bind-mounted — same shape as the flatpak server (stock caddy:2-alpine + a
 // bind-mounted Caddyfile), so there is no image to build, publish or pull.
 //
-// Plain HTTP on :3240. Caddy on the same box terminates TLS for winget.punktfunk.unom.io and
+// Plain HTTP on :3240. Caddy on the same box terminates TLS for winget.rubyfunk.unom.io and
 // reverse-proxies here — that TLS is not optional decoration: `winget source add` refuses anything
 // but HTTPS with a publicly trusted certificate.
 //

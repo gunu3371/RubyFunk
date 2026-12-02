@@ -31,7 +31,7 @@ org.freedesktop.impl.portal.ScreenCast=hyprland
 
 Nothing is required: the host finds Hyprland on every connect.
 
-Don't set `PUNKTFUNK_COMPOSITOR`: a pin turns off detection and session following. Every other
+Don't set `RUBYFUNK_COMPOSITOR`: a pin turns off detection and session following. Every other
 option is in [Configuration](/docs/configuration).
 
 The host adds its picker to `~/.config/hypr/xdph.conf` and restarts xdph when that changes. A
@@ -42,8 +42,8 @@ picker you configured there still runs for every share the host didn't ask for.
 From inside your Hyprland session:
 
 ```sh
-systemctl --user enable --now punktfunk-host
-journalctl --user -u punktfunk-host -f    # watch it start and print its fingerprint
+systemctl --user enable --now rubyfunk-host
+journalctl --user -u rubyfunk-host -f    # watch it start and print its fingerprint
 ```
 
 Open [the web console](/docs/web-console) to pair a [client](/docs/clients). To serve Moonlight
@@ -83,14 +83,14 @@ shows black frames. When it's on, the host logs a warning at its first stream. G
 installed. In `hyprland.lua`:
 
 ```lua
-hl.permission("/usr/bin/punktfunk-host", "screencopy", "allow")
+hl.permission("/usr/bin/rubyfunk-host", "screencopy", "allow")
 hl.permission("/usr/(lib|libexec|lib64)/xdg-desktop-portal-hyprland", "screencopy", "allow")
 ```
 
 or in `hyprland.conf`:
 
 ```ini
-permission = /usr/bin/punktfunk-host, screencopy, allow
+permission = /usr/bin/rubyfunk-host, screencopy, allow
 permission = /usr/(lib|libexec|lib64)/xdg-desktop-portal-hyprland, screencopy, allow
 ```
 

@@ -1,5 +1,5 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
-From: punktfunk <packages@unom.io>
+From: rubyfunk <packages@unom.io>
 Date: Sat, 7 Nov 2026 12:00:00 +0100
 Subject: [PATCH 35/38] pipewire: write NVIDIA's planar capture into a buffer
 
@@ -16,7 +16,7 @@ dmabuf. The pass computes each word's address, so the bytes sit where the
 consumer is told they are. A driver that cannot export such a buffer keeps
 the LINEAR-modifier image of 0035.
 
-punktfunk: also stamps the version banner +pfhdr33.
+rubyfunk: also stamps the version banner +pfhdr33.
 ---
  src/meson.build                     |   5 +-
  src/pipewire.cpp                    |   5 +-

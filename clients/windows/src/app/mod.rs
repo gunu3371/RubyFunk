@@ -322,7 +322,7 @@ pub(crate) enum Msg {
     Unlock(Option<unlock::UnlockAsk>),
     /// The device probe finished: the settings page reads it from `AppCtx::probes`.
     Devices,
-    /// A `punktfunk://` link, from argv or a later instance.
+    /// A `rubyfunk://` link, from argv or a later instance.
     Link(String),
     LinkConfirm(Option<Box<LinkStep>>),
     Pads(usize),
@@ -792,7 +792,7 @@ impl Component for Shell {
     }
 
     fn view(&self, _input: &ShellInput, cx: &mut ViewContext<Self>) -> View {
-        cx.window_title("Punktfunk");
+        cx.window_title("RubyFunk");
         // A floor under every layout: below it the header and cards would clip rather than
         // reflow (the pages adapt down to it).
         cx.window_visuals(
@@ -836,7 +836,7 @@ impl Component for Shell {
                 },
             )
             .into(),
-            // The stream runs in the punktfunk-session child's own window; this screen is
+            // The stream runs in the rubyfunk-session child's own window; this screen is
             // its status card.
             Screen::Stream => stream::session_page(pal, &self.ctx, &self.hud),
         };
@@ -846,7 +846,7 @@ impl Component for Shell {
         let back = rules::back(&self.screen, self.dest, self.host_page.is_some(), hidden);
         let caption = TitleBar::new()
             .preferred_height(WindowTitleBarHeight::Tall)
-            .title("Punktfunk")
+            .title("RubyFunk")
             .icon(Icon::image_data(EncodedImage::from_static(APP_ICON)))
             .is_back_button_visible(back.is_some())
             .is_back_button_enabled(true)
@@ -939,7 +939,7 @@ pub fn run(
     App::run_component_with_policy::<Shell>(
         ShellInput(ctx),
         WindowPolicy::new()
-            .title("Punktfunk")
+            .title("RubyFunk")
             .client_size(WINDOW_W, WINDOW_H),
     )
 }
@@ -1088,7 +1088,7 @@ fn entrance(body: View, screen: &Screen, progress: f64) -> View {
         .into()
 }
 
-/// `punktfunk://` links: the receiver thread queues them (from this launch's argv, or from a
+/// `rubyfunk://` links: the receiver thread queues them (from this launch's argv, or from a
 /// later instance over WM_COPYDATA), and this thread posts each one to the shell as it lands.
 fn forward_links(set_link: AsyncSetState<String>) {
     std::thread::Builder::new()
@@ -1104,7 +1104,7 @@ fn forward_links(set_link: AsyncSetState<String>) {
 impl Shared {
     /// The session child's stats window, or `None` as a session starts: the status page shows
     /// it. The child reports once a second.
-    pub(crate) fn show_stats(&self, stats: Option<punktfunk_core::hud::StatsSnapshot>) {
+    pub(crate) fn show_stats(&self, stats: Option<rubyfunk_core::hud::StatsSnapshot>) {
         if let Some(set) = self.set_hud.lock().unwrap().as_ref() {
             set.call(stream::HudSample { stats });
         }

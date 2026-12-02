@@ -13,8 +13,8 @@ use crate::uhid_manager::{PadFeedback, PadProto, UhidManager};
 use anyhow::Result;
 use pf_driver_proto::gamepad::DEVTYPE_SWITCH_PRO;
 use pf_driver_proto::switch as wire;
-use punktfunk_core::input::GamepadFrame;
-use punktfunk_core::quic::{HidOutput, RichInput};
+use rubyfunk_core::input::GamepadFrame;
+use rubyfunk_core::quic::{HidOutput, RichInput};
 
 /// One virtual Switch Pro Controller. Drop removes it.
 pub struct SwitchProMacPad {
@@ -88,7 +88,7 @@ impl PadProto for SwitchProMacProto {
     fn open(&mut self, idx: u8) -> Result<SwitchProMacPad> {
         let id = Identity::of(
             DEVTYPE_SWITCH_PRO,
-            format!("punktfunk-switchpro-{idx}"),
+            format!("rubyfunk-switchpro-{idx}"),
             &wire::RDESC,
         );
         let dev = HidUserDevice::open(&id)?;

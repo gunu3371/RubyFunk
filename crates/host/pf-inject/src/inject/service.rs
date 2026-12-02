@@ -33,7 +33,7 @@ impl InjectorService {
     fn start_inner(pin: Option<std::path::PathBuf>) -> InjectorService {
         let (tx, rx) = std::sync::mpsc::channel::<InputEvent>();
         if let Err(e) = std::thread::Builder::new()
-            .name("punktfunk-injector".into())
+            .name("rubyfunk-injector".into())
             .spawn(move || injector_service_thread(rx, pin))
         {
             tracing::error!(error = %e, "injector service thread spawn failed — pointer/keyboard input disabled");
@@ -308,7 +308,7 @@ fn coalesce(events: &[InputEvent], motion_reports: usize, out: &mut Vec<InputEve
 #[cfg(test)]
 mod tests {
     use super::*;
-    use punktfunk_core::input::{InputEvent, InputKind, SCROLL_FLAG_PRECISE};
+    use rubyfunk_core::input::{InputEvent, InputKind, SCROLL_FLAG_PRECISE};
     use std::cell::RefCell;
     use std::rc::Rc;
 
@@ -572,7 +572,7 @@ mod tests {
     /// stays apart from a finished distance beside it.
     #[test]
     fn coalesce_keeps_the_last_capture_time_and_counts_apart() {
-        use punktfunk_core::input::mouse_counts_flags;
+        use rubyfunk_core::input::mouse_counts_flags;
         let counts = |x, us| InputEvent {
             flags: mouse_counts_flags(us),
             ..mk(InputKind::MouseMove, 0, x, 0)

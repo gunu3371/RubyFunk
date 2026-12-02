@@ -1,6 +1,6 @@
 ---
 title: How It Works
-description: The ideas behind Punktfunk — a virtual display per client, how frames reach the wire, the two protocols, and pairing.
+description: The ideas behind RubyFunk — a virtual display per client, how frames reach the wire, the two protocols, and pairing.
 ---
 
 What happens between your host and your device, in the words the rest of these docs use.
@@ -22,7 +22,7 @@ own mode.
 | **[Umbriel](/docs/umbriel)** | A virtual output created over Umbriel's IPC |
 | **[mango](/docs/mango)** | A headless output created over mango's IPC |
 | **[sway, scroll](/docs/sway)** | A headless output added over the compositor's IPC |
-| **Windows** | Punktfunk's own display driver, which also shows the secure desktop (UAC, lock screen) |
+| **Windows** | RubyFunk's own display driver, which also shows the secure desktop (UAC, lock screen) |
 
 You can stream one of your real monitors instead — see
 [Stream a real monitor](/docs/stream-a-monitor).
@@ -36,7 +36,7 @@ Captured frames stay on the GPU all the way into the encoder. Which encoder runs
 | **NVIDIA** | NVENC | NVENC |
 | **AMD** | Vulkan Video for HEVC and AV1, VAAPI for H.264 | AMF |
 | **Intel** | Vulkan Video for HEVC and AV1, VAAPI for H.264 | QSV |
-| **Other** | Software H.264, only if you set `PUNKTFUNK_ENCODER=software` | Media Foundation |
+| **Other** | Software H.264, only if you set `RUBYFUNK_ENCODER=software` | Media Foundation |
 
 Client and host then agree on a codec: the one the client asks for if the host can encode it,
 otherwise **HEVC**, then **AV1**, then **H.264**, the software encoder's only codec.
@@ -46,7 +46,7 @@ where the host's capture, its encoder and your client all support it. The full b
 
 ## Two protocols
 
-- **punktfunk/2** — Punktfunk's own protocol: control, video and audio over one encrypted QUIC
+- **punktfunk/2** — RubyFunk's own protocol: control, video and audio over one encrypted QUIC
   port, with forward error correction on the video. The [native clients](/docs/clients) (Apple, Android, Linux,
   Windows) use it. It is always on.
 - **GameStream** — the protocol [Moonlight](/docs/moonlight) speaks, so any Moonlight client

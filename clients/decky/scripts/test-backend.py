@@ -54,7 +54,7 @@ def check(name: str, cond: bool):
 #
 # `flatpak run --command=X <app-id> ARGS` — everything after the app id is the APP's argv, so
 # an app id that drifts left silently turns our flags into the client's.
-client._client_argv = lambda: ["/usr/bin/flatpak", "run", "--arch=x86_64", "io.unom.punktfunk"]
+client._client_argv = lambda: ["/usr/bin/flatpak", "run", "--arch=x86_64", "io.github.gunu3371.rubyfunk"]
 client._flatpak = lambda: "/usr/bin/flatpak"
 check(
     "cli argv: flatpak form, app id last",
@@ -63,8 +63,8 @@ check(
         "/usr/bin/flatpak",
         "run",
         "--arch=x86_64",
-        "--command=punktfunk",
-        "io.unom.punktfunk",
+        "--command=rubyfunk",
+        "io.github.gunu3371.rubyfunk",
     ],
 )
 
@@ -78,20 +78,20 @@ import shutil  # noqa: E402
 shutil.rmtree("/tmp/pf-test-native", ignore_errors=True)
 tmp = Path("/tmp/pf-test-native/bin")
 tmp.mkdir(parents=True, exist_ok=True)
-(tmp / "punktfunk-client").write_text("")
-client._client_argv = lambda: [str(tmp / "punktfunk-client")]
+(tmp / "rubyfunk-client").write_text("")
+client._client_argv = lambda: [str(tmp / "rubyfunk-client")]
 check("cli argv: native without a sibling CLI is None", client._cli_argv() is None)
-(tmp / "punktfunk").write_text("")
-check("cli argv: native sibling found", client._cli_argv() == [str(tmp / "punktfunk")])
+(tmp / "rubyfunk").write_text("")
+check("cli argv: native sibling found", client._cli_argv() == [str(tmp / "rubyfunk")])
 
 # ---- _flatpak_ref: the branch must be NAMED, always ---------------------------------------
 #
 # The remote publishes `stable` AND `canary`, so a query that names no branch, such as
-# `flatpak remote-info <origin> io.unom.punktfunk`, fails with "Multiple branches available".
+# `flatpak remote-info <origin> io.github.gunu3371.rubyfunk`, fails with "Multiple branches available".
 # One branch INSTALLED is not enough to make it unambiguous; the ambiguity lives on the remote.
 shutil.rmtree("/tmp/pf-test-home", ignore_errors=True)
 # An arm install (Steam Frame): the resolver must look under the installed arch, not uname's.
-_fp_root = Path("/tmp/pf-test-home/.local/share/flatpak/app/io.unom.punktfunk/aarch64")
+_fp_root = Path("/tmp/pf-test-home/.local/share/flatpak/app/io.github.gunu3371.rubyfunk/aarch64")
 client._flatpak = lambda: "/usr/bin/flatpak"
 client._client_argv = _real_client_argv  # undo the fixture patches above
 
@@ -111,13 +111,13 @@ check("ref: a branch dir without `active` is leftovers, not an install", client.
 _install_branch("canary")
 ref = client._flatpak_ref()
 check("ref: the single installed branch is used", ref == {
-    "scope": "--user", "branch": "canary", "arch": "aarch64", "app_id": "io.unom.punktfunk",
-    "ref": "io.unom.punktfunk//canary",
+    "scope": "--user", "branch": "canary", "arch": "aarch64", "app_id": "io.github.gunu3371.rubyfunk",
+    "ref": "io.github.gunu3371.rubyfunk//canary",
 })
 check(
     "ref: the launcher pins that branch, app id still LAST",
     client._client_argv() == [
-        "/usr/bin/flatpak", "run", "--arch=aarch64", "--branch=canary", "io.unom.punktfunk",
+        "/usr/bin/flatpak", "run", "--arch=aarch64", "--branch=canary", "io.github.gunu3371.rubyfunk",
     ],
 )
 # The pin must survive _cli_argv's rewrite, or the CLI runs a different build than the GUI.
@@ -125,7 +125,7 @@ check(
     "ref: --command= is inserted before the app id, keeping the pin",
     client._cli_argv() == [
         "/usr/bin/flatpak", "run", "--arch=aarch64", "--branch=canary",
-        "--command=punktfunk", "io.unom.punktfunk",
+        "--command=rubyfunk", "io.github.gunu3371.rubyfunk",
     ],
 )
 
@@ -145,17 +145,17 @@ Path("/tmp/pf-test-home").mkdir(parents=True)
 if (Path("/tmp/pf-test-home") / "caseprobe").exists():
     print("skip ref: legacy id (case-insensitive /tmp)")
 else:
-    _fp_root = Path("/tmp/pf-test-home/.local/share/flatpak/app/io.unom.Punktfunk/x86_64")
+    _fp_root = Path("/tmp/pf-test-home/.local/share/flatpak/app/io.github.gunu3371.RubyFunk/x86_64")
     _install_branch("stable")
     ref = client._flatpak_ref()
     check("ref: a legacy-only install resolves under its own id",
-          ref["app_id"] == "io.unom.Punktfunk" and ref["ref"] == "io.unom.Punktfunk//stable")
+          ref["app_id"] == "io.github.gunu3371.RubyFunk" and ref["ref"] == "io.github.gunu3371.RubyFunk//stable")
     check("ref: the launcher runs the legacy id, still LAST",
-          client._client_argv()[-1] == "io.unom.Punktfunk")
-    _fp_root = Path("/tmp/pf-test-home/.local/share/flatpak/app/io.unom.punktfunk/x86_64")
+          client._client_argv()[-1] == "io.github.gunu3371.RubyFunk")
+    _fp_root = Path("/tmp/pf-test-home/.local/share/flatpak/app/io.github.gunu3371.rubyfunk/x86_64")
     _install_branch("stable")
     check("ref: the new id wins once both are installed",
-          client._flatpak_ref()["app_id"] == "io.unom.punktfunk")
+          client._flatpak_ref()["app_id"] == "io.github.gunu3371.rubyfunk")
 
 shutil.rmtree("/tmp/pf-test-home", ignore_errors=True)
 
@@ -311,14 +311,14 @@ check("art: local cache is asked per-app dir first, flat file second", [
 ] == ["library_hero.jpg", "570_library_hero.jpg"])
 check("art: the per-app dir is keyed by appid",
       art._librarycache_candidates(570, "logo.png")[0].parent.name == "570")
-# The icon: without a hash nothing is fetched, but the Punktfunk icon stands in so the overlay
+# The icon: without a hash nothing is fetched, but the RubyFunk icon stands in so the overlay
 # never shows a gray box — and with no plugin assets at all, icon_path is honestly empty.
 got = asyncio.run(main.Plugin().game_art(570, ""))
 check("art: no hash, no assets => no icon path", got["icon_path"] == "")
 Path("/tmp/pf-test-plugin/assets").mkdir(parents=True, exist_ok=True)
 Path("/tmp/pf-test-plugin/assets/icon.png").write_bytes(b"png")
 got = asyncio.run(main.Plugin().game_art(570, ""))
-check("art: no hash => the Punktfunk icon stands in", got["icon_path"].endswith("assets/icon.png") and got["icon_type"] == "png" and got["icon"] == "cG5n")
+check("art: no hash => the RubyFunk icon stands in", got["icon_path"].endswith("assets/icon.png") and got["icon_type"] == "png" and got["icon"] == "cG5n")
 # save_icon: only a real PNG for a real appid is written, into the settings dir, as .png
 decky.DECKY_PLUGIN_SETTINGS_DIR = "/tmp/pf-test-settings"
 shutil.rmtree("/tmp/pf-test-settings", ignore_errors=True)
@@ -360,9 +360,9 @@ except ValueError:
     check("fetch: a body over the cap raises", True)
 
 # ---- _field_from (flatpak info parsing, drives the client update check) ------------------
-info = "        ID: io.unom.punktfunk\n    Origin: punktfunk-origin\n    Commit: abc123def\n"
+info = "        ID: io.github.gunu3371.rubyfunk\n    Origin: rubyfunk-origin\n    Commit: abc123def\n"
 check("field: commit", update._field_from(info, "Commit") == "abc123def")
-check("field: origin", update._field_from(info, "Origin") == "punktfunk-origin")
+check("field: origin", update._field_from(info, "Origin") == "rubyfunk-origin")
 check("field: absent", update._field_from(info, "Nope") == "")
 
 # ---- flatpak runs in the C locale: `flatpak info` labels are localized ------------------
@@ -377,7 +377,7 @@ async def _spy_exec(argv, label, timeout, **kw):
 
 client._exec = _spy_exec
 client._flatpak = lambda: "/usr/bin/flatpak"
-asyncio.run(update._flatpak_capture(["info", "--user", "io.unom.punktfunk//stable"]))
+asyncio.run(update._flatpak_capture(["info", "--user", "io.github.gunu3371.rubyfunk//stable"]))
 check("flatpak: info is read in the C locale", _seen.get("env_extra") == {"LC_ALL": "C"})
 client._exec = _real_exec
 
@@ -496,9 +496,9 @@ client._run_client = _real_run_client
 #
 # It edits a file holding HUNDREDS of other games' controller bindings, in place. Every
 # assertion below is about not touching them.
-empty = steam_input._upsert_configset_entry("", "punktfunk", "template", "punktfunk.vdf")
+empty = steam_input._upsert_configset_entry("", "rubyfunk", "template", "rubyfunk.vdf")
 check("vdf: builds the skeleton when the file is new", '"controller_config"' in empty)
-check("vdf: the entry lands", '"punktfunk"' in empty and '"punktfunk.vdf"' in empty)
+check("vdf: the entry lands", '"rubyfunk"' in empty and '"rubyfunk.vdf"' in empty)
 
 existing = (
     '"controller_config"\n'
@@ -509,20 +509,20 @@ existing = (
     "\t}\n"
     "}\n"
 )
-added = steam_input._upsert_configset_entry(existing, "punktfunk", "template", "punktfunk.vdf")
+added = steam_input._upsert_configset_entry(existing, "rubyfunk", "template", "rubyfunk.vdf")
 check("vdf: an existing game's entry survives insertion", '"halflife2"' in added)
-check("vdf: ours is inserted", '"punktfunk"' in added)
+check("vdf: ours is inserted", '"rubyfunk"' in added)
 
 # Re-running must REPLACE our block, not accumulate a second one (this runs on every plugin
 # session gated only by a localStorage marker, so idempotence is the whole contract).
-twice = steam_input._upsert_configset_entry(added, "punktfunk", "template", "punktfunk.vdf")
-check("vdf: idempotent", twice.count('"punktfunk"\n') == 1)
+twice = steam_input._upsert_configset_entry(added, "rubyfunk", "template", "rubyfunk.vdf")
+check("vdf: idempotent", twice.count('"rubyfunk"\n') == 1)
 check("vdf: neighbour still intact after the rewrite", '"halflife2"' in twice)
 
 # Steam keys non-Steam games by their LOWERCASE name, and files on disk may carry either case —
 # a case-sensitive match would append a duplicate the game never reads.
-mixed = existing.replace('"halflife2"', '"Punktfunk"')
-replaced = steam_input._upsert_configset_entry(mixed, "punktfunk", "template", "punktfunk.vdf")
+mixed = existing.replace('"halflife2"', '"RubyFunk"')
+replaced = steam_input._upsert_configset_entry(mixed, "rubyfunk", "template", "rubyfunk.vdf")
 check("vdf: matches an existing key case-insensitively", replaced.count("unktfunk\"\n") == 1)
 
 # A game title is a quoted key one level into controller_config: a brace in it is text, a quote
@@ -534,16 +534,16 @@ def _entry(quoted_key: str, template: str) -> str:
 _hl2, _portal = _entry("halflife2", "other.vdf"), _entry("portal", "p.vdf")
 for _title in ("half{life", "half}life", "{", "}", "template", 'say "hi"', "back\\slash"):
     _esc = _title.replace("\\", "\\\\").replace('"', '\\"')
-    _ours = _entry(_esc, "punktfunk.vdf")
+    _ours = _entry(_esc, "rubyfunk.vdf")
     _absent = '"controller_config"\n{\n' + _hl2 + _portal + "}\n"
     _first = '"controller_config"\n{\n' + _entry(_esc, "old.vdf") + _hl2 + _portal + "}\n"
-    _got = steam_input._upsert_configset_entry(_absent, _title, "template", "punktfunk.vdf")
+    _got = steam_input._upsert_configset_entry(_absent, _title, "template", "rubyfunk.vdf")
     check(f"vdf: {_title!r} is inserted, every other block intact",
           _got == '"controller_config"\n{\n' + _hl2 + _portal + _ours + "}\n")
     check(f"vdf: {_title!r} is idempotent",
-          steam_input._upsert_configset_entry(_got, _title, "template", "punktfunk.vdf") == _got)
+          steam_input._upsert_configset_entry(_got, _title, "template", "rubyfunk.vdf") == _got)
     check(f"vdf: {_title!r} replaces only its own block",
-          steam_input._upsert_configset_entry(_first, _title, "template", "punktfunk.vdf")
+          steam_input._upsert_configset_entry(_first, _title, "template", "rubyfunk.vdf")
           == '"controller_config"\n{\n' + _ours + _hl2 + _portal + "}\n")
 
 # A raw-forwarded Steam Controller doubles every key binding of its Deck-side layout on the
@@ -556,7 +556,7 @@ with _tf.TemporaryDirectory() as _root:
     (_acct / "configset_controller_neptune.vdf").write_text(existing)
     _real_root, _real_src = steam_input._steam_root, steam_input._controller_template_src
     steam_input._steam_root = lambda: Path(_root)
-    steam_input._controller_template_src = lambda: _PLUGIN / "controller_config" / "punktfunk.vdf"
+    steam_input._controller_template_src = lambda: _PLUGIN / "controller_config" / "rubyfunk.vdf"
     _got = asyncio.run(steam_input.apply_controller_config("Hollow Knight"))
     steam_input._steam_root, steam_input._controller_template_src = _real_root, _real_src
     check("layouts: applied for the account", _got["ok"] and "configset:1" in _got["applied"])
@@ -568,7 +568,7 @@ with _tf.TemporaryDirectory() as _root:
     check("layouts: the triton copy is typed triton", '"controller_type"\t\t"controller_triton"' in _triton)
     check("layouts: no neptune type left in it", '"controller_neptune"' not in _triton)
 
-# ---- host: this device's punktfunk-host, through its own CLI -------------------------------
+# ---- host: this device's rubyfunk-host, through its own CLI -------------------------------
 #
 # The binary named in every synced entry's launch options and the one every `ctl steam` call
 # runs: the user unit's ExecStart first, then a package, then a source build.
@@ -577,36 +577,36 @@ import tempfile as _tmp  # noqa: E402
 
 from pf_decky import host  # noqa: E402
 
-check("unit: the binary of ExecStart", host._unit_bin("ExecStart=/a/punktfunk-host serve", "/h") == "/a/punktfunk-host")
+check("unit: the binary of ExecStart", host._unit_bin("ExecStart=/a/rubyfunk-host serve", "/h") == "/a/rubyfunk-host")
 check("unit: the last ExecStart wins, and a reset names none",
-      host._unit_bin("ExecStart=/a/punktfunk-host serve\nExecStart=\n", "/h") is None)
-check("unit: %h and systemd's prefixes", host._unit_bin("ExecStart=-!%h/x/punktfunk-host serve", "/h") == "/h/x/punktfunk-host")
-check("unit: a relative path is none", host._unit_bin("ExecStart=punktfunk-host serve", "/h") is None)
-check("unit: another program is none", host._unit_bin("ExecStart=/usr/bin/env punktfunk-host", "/h") is None)
+      host._unit_bin("ExecStart=/a/rubyfunk-host serve\nExecStart=\n", "/h") is None)
+check("unit: %h and systemd's prefixes", host._unit_bin("ExecStart=-!%h/x/rubyfunk-host serve", "/h") == "/h/x/rubyfunk-host")
+check("unit: a relative path is none", host._unit_bin("ExecStart=rubyfunk-host serve", "/h") is None)
+check("unit: another program is none", host._unit_bin("ExecStart=/usr/bin/env rubyfunk-host", "/h") is None)
 check("unit: no ExecStart is none", host._unit_bin("[Service]\nRestart=always\n", "/h") is None)
 
 _real_which, _real_home = host.shutil.which, decky.DECKY_USER_HOME
 with _tmp.TemporaryDirectory(dir="/tmp") as _home:
     decky.DECKY_USER_HOME = _home
-    _unit = Path(_home) / ".config" / "systemd" / "user" / "punktfunk-host.service"
+    _unit = Path(_home) / ".config" / "systemd" / "user" / "rubyfunk-host.service"
     _unit.parent.mkdir(parents=True)
-    _built = Path(_home) / "punktfunk" / "target-steamos" / "release" / "punktfunk-host"
+    _built = Path(_home) / "rubyfunk" / "target-steamos" / "release" / "rubyfunk-host"
     host.shutil.which = lambda name, path=None: None
     check("host bin: none anywhere is None", host.host_bin() is None)
     _built.parent.mkdir(parents=True)
     _built.write_text("")
     check("host bin: a source build", host.host_bin() == str(_built))
-    host.shutil.which = lambda name, path=None: "/usr/bin/punktfunk-host" if name == "punktfunk-host" else None
-    check("host bin: a package before a source build", host.host_bin() == "/usr/bin/punktfunk-host")
-    _own = Path(_home) / "opt" / "punktfunk-host"
+    host.shutil.which = lambda name, path=None: "/usr/bin/rubyfunk-host" if name == "rubyfunk-host" else None
+    check("host bin: a package before a source build", host.host_bin() == "/usr/bin/rubyfunk-host")
+    _own = Path(_home) / "opt" / "rubyfunk-host"
     _own.parent.mkdir()
     _own.write_text("")
-    _unit.write_text("[Service]\nExecStart=%h/opt/punktfunk-host serve --open\n")
+    _unit.write_text("[Service]\nExecStart=%h/opt/rubyfunk-host serve --open\n")
     check("host bin: the unit's ExecStart before both", host.host_bin() == str(_own))
     check("host bin: the bridge answers it as a path",
           asyncio.run(main.Plugin().host_bin()) == {"path": str(_own)})
-    _unit.write_text("[Service]\nExecStart=/nowhere/punktfunk-host serve\n")
-    check("host bin: a unit naming a missing file falls through", host.host_bin() == "/usr/bin/punktfunk-host")
+    _unit.write_text("[Service]\nExecStart=/nowhere/rubyfunk-host serve\n")
+    check("host bin: a unit naming a missing file falls through", host.host_bin() == "/usr/bin/rubyfunk-host")
 host.shutil.which, decky.DECKY_USER_HOME = _real_which, _real_home
 
 _host_calls: list = []
@@ -619,12 +619,12 @@ async def _host_exec(argv, label, timeout, **kw):
 
 
 _real_host_bin = host.host_bin
-host.host_bin = lambda: "/usr/bin/punktfunk-host"
+host.host_bin = lambda: "/usr/bin/rubyfunk-host"
 client._exec = _host_exec
 _host_answer = (0, '{"steam_owns_desk": true, "sources": [], "entries": []}', "")
 got = asyncio.run(main.Plugin().local_entries())
 check("entries: argv is `ctl steam entries --json`",
-      _host_calls[-1][0] == ["/usr/bin/punktfunk-host", "ctl", "steam", "entries", "--json"])
+      _host_calls[-1][0] == ["/usr/bin/rubyfunk-host", "ctl", "steam", "entries", "--json"])
 check("entries: the body merged under ok", got == {"steam_owns_desk": True, "sources": [], "entries": [], "ok": True})
 _host_answer = (0, "not json", "")
 check("entries: unreadable output is a failure",
@@ -637,7 +637,7 @@ _png = b"\x89PNG\r\n\x1a\n...."
 _host_answer = (0, _png, "")
 got = asyncio.run(main.Plugin().local_art("rom-manager:snes/Super Metroid (USA)", "hero"))
 check("art: argv is `ctl steam art <id> <kind>`, bytes kept",
-      _host_calls[-1][0] == ["/usr/bin/punktfunk-host", "ctl", "steam", "art",
+      _host_calls[-1][0] == ["/usr/bin/rubyfunk-host", "ctl", "steam", "art",
                              "rom-manager:snes/Super Metroid (USA)", "hero"]
       and _host_calls[-1][1].get("text") is False)
 check("art: a png comes back base64", got == {"ok": True, "data": _b64.b64encode(_png).decode(), "type": "png"})
@@ -656,7 +656,7 @@ _host_answer = (0, "", "")
 _map = {"version": 1, "entries": {"rom-manager:snes/chrono": 2890012345}, "own": [2764001122]}
 check("map: sent", asyncio.run(main.Plugin().local_map(_map)) == {"ok": True})
 check("map: argv is `ctl steam map`, the map on stdin",
-      _host_calls[-1][0] == ["/usr/bin/punktfunk-host", "ctl", "steam", "map"]
+      _host_calls[-1][0] == ["/usr/bin/rubyfunk-host", "ctl", "steam", "map"]
       and json.loads(_host_calls[-1][1]["stdin_text"]) == _map)
 _host_calls.clear()
 for _name, _bad in (
@@ -765,11 +765,11 @@ import os  # noqa: E402
 with tempfile.TemporaryDirectory(dir="/tmp") as _fake:
     _bin, _proc = Path(_fake) / "usr/bin", Path(_fake) / "proc"
     for _pid, _exe in (
-        ("101", _bin / "punktfunk-session"),
-        ("102", f"{_bin / 'punktfunk-client'} (deleted)"),
-        ("103", _bin / "punktfunk"),
-        ("104", _bin / "punktfunk-host"),
-        ("105", "/opt/other/bin/punktfunk-session"),
+        ("101", _bin / "rubyfunk-session"),
+        ("102", f"{_bin / 'rubyfunk-client'} (deleted)"),
+        ("103", _bin / "rubyfunk"),
+        ("104", _bin / "rubyfunk-host"),
+        ("105", "/opt/other/bin/rubyfunk-session"),
     ):
         (_proc / _pid).mkdir(parents=True)
         os.symlink(str(_exe), _proc / _pid / "exe")
@@ -778,12 +778,12 @@ with tempfile.TemporaryDirectory(dir="/tmp") as _fake:
     check("kill: the session, the shell and the CLI in the client's bindir, nothing else",
           session._native_pids(_bin, _proc) == [101, 102, 103])
     check("kill: the session's name is past what the kernel keeps of one",
-          len("punktfunk-session") > 15 and len(client.NATIVE_BIN) > 15)
+          len("rubyfunk-session") > 15 and len(client.NATIVE_BIN) > 15)
 
 _victim = subprocess.Popen(["sleep", "30"])
 _real_native_pids, _real_argv, _real_flatpak = session._native_pids, client._client_argv, client._flatpak
 session._native_pids = lambda bindir, proc=None: [_victim.pid]
-client._client_argv = lambda: ["/usr/bin/punktfunk-client"]
+client._client_argv = lambda: ["/usr/bin/rubyfunk-client"]
 client._flatpak = lambda: "/usr/bin/flatpak"
 got = asyncio.run(main.Plugin().kill_stream())
 try:

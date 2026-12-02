@@ -16,12 +16,12 @@ the wire.
 
 ```mermaid The host half: a virtual display to packets
 graph LR
-  VD[Virtual display<br/>pf-vdisplay] --> CAP[Capture<br/>pf-capture] --> ENC[Encode<br/>pf-encode] --> TX[Send<br/>punktfunk-core]
+  VD[Virtual display<br/>pf-vdisplay] --> CAP[Capture<br/>pf-capture] --> ENC[Encode<br/>pf-encode] --> TX[Send<br/>rubyfunk-core]
 ```
 
 ```mermaid The client half: packets to a picture
 graph LR
-  RX[Receive<br/>punktfunk-core] --> DEC[Decode<br/>pf-client-video] --> PRES[Present<br/>pf-presenter]
+  RX[Receive<br/>rubyfunk-core] --> DEC[Decode<br/>pf-client-video] --> PRES[Present<br/>pf-presenter]
 ```
 
 | Stage | What happens | Crates |
@@ -29,8 +29,8 @@ graph LR
 | Virtual display | The client's hello names `WxH@Hz`. The host creates an output at that mode and removes it when the client leaves. | `pf-vdisplay` |
 | Capture | The frame arrives as a GPU buffer, not as pixels in memory. | `pf-capture`, `pf-zerocopy` |
 | Encode | One backend turns it into an access unit: one encoded frame. | `pf-encode`, `pf-encode-win`, `pf-encode-core` |
-| Send | The access unit is split into packets, given error correction, sealed and paced onto UDP. | `punktfunk-core` |
-| Receive | Packets are opened, reordered and repaired back into the access unit. | `punktfunk-core`, `pf-client-core` |
+| Send | The access unit is split into packets, given error correction, sealed and paced onto UDP. | `rubyfunk-core` |
+| Receive | Packets are opened, reordered and repaired back into the access unit. | `rubyfunk-core`, `pf-client-core` |
 | Decode | A ladder tries the platform's hardware decoder first, then a CPU decoder. | `pf-client-video`, `pf-vkdecode`, `pf-vaapi`, `pf-v4l2dec`, `pf-dxvadec`, `pf-bitstream` |
 | Present | The picture is drawn at the display's own cadence, with the overlay on top. | `pf-presenter`, `pf-console-ui` |
 
@@ -48,7 +48,7 @@ comes back.
 | Audio | A PipeWire sink the host owns | WASAPI loopback | A Core Audio process tap |
 
 Each compositor keeps its own backend behind the `VirtualDisplay` trait, and each encoder sits
-behind `Encoder`. `PUNKTFUNK_ENCODER` pins a backend.
+behind `Encoder`. `RUBYFUNK_ENCODER` pins a backend.
 
 On Windows the driver encodes inside WUDFHost and hands access units to the host through a
 shared section. `crates/host/pf-driver-proto` defines that contract, and the host refuses a
@@ -62,18 +62,18 @@ driver older than `MIN_DRIVER_PROTOCOL_VERSION`, so the installer ships both tog
 | Apple | VideoToolbox | Metal |
 | Android | `AMediaCodec` | A `SurfaceView` |
 
-The Linux and Windows apps are thin shells: each starts `punktfunk-session`, which owns the
-stream window. Apple and Android link `punktfunk-core` into their own apps.
+The Linux and Windows apps are thin shells: each starts `rubyfunk-session`, which owns the
+stream window. Apple and Android link `rubyfunk-core` into their own apps.
 
 ## An input event, glass to host
 
 ```mermaid An input event's way to the game
 graph LR
-  CAP[Capture<br/>client] --> SEND[Encode<br/>punktfunk-core] -->|QUIC| INJ[Inject<br/>pf-inject] --> APP[Game or desktop]
+  CAP[Capture<br/>client] --> SEND[Encode<br/>rubyfunk-core] -->|QUIC| INJ[Inject<br/>pf-inject] --> APP[Game or desktop]
 ```
 
 1. The client captures keyboard, mouse, touch, pen and gamepads.
-2. `punktfunk-core` sends them over the QUIC connection: motion and stick positions as datagrams
+2. `rubyfunk-core` sends them over the QUIC connection: motion and stick positions as datagrams
    where the newest wins, key and button presses on the reliable control stream.
 3. The host hands them to `pf-inject`, which makes them real input for the session's desktop.
 4. Rumble, lights and other controller feedback go back to the client on the same connection.
@@ -89,7 +89,7 @@ graph LR
     RUN[Plugin runner]
     CTL[CLI and tray]
   end
-  subgraph PROC[punktfunk-host serve]
+  subgraph PROC[rubyfunk-host serve]
     PF2[punktfunk/2 plane]
     GS[GameStream plane]
     API[Management API]
@@ -103,18 +103,18 @@ graph LR
 
 | Process | Does |
 |---|---|
-| `punktfunk-host serve` | Every session, both protocols, the management API, the game library |
-| `punktfunk-encode-worker` | Linux: PyroWave and the NVIDIA frame convert, at raised GPU priority |
-| `punktfunk-capture-worker` | Windows: capture and encode of a mirrored or shared screen, as the signed-in user |
+| `rubyfunk-host serve` | Every session, both protocols, the management API, the game library |
+| `rubyfunk-encode-worker` | Linux: PyroWave and the NVIDIA frame convert, at raised GPU priority |
+| `rubyfunk-capture-worker` | Windows: capture and encode of a mirrored or shared screen, as the signed-in user |
 | The UMDF drivers | Windows: the virtual display, which also encodes, plus gamepads, mouse and touchpad |
 | The web console (`web/`) | The admin UI, on Bun. Its server holds the admin token and proxies `/api/**`, so the token never reaches the browser |
 | The plugin runner (`sdk/`) | Each plugin in a sandbox of its own, on Bun |
-| `punktfunk-tray` | The status icon |
-| `punktfunk-seats` | Linux: a root daemon that starts one host per seat ([Multi-seat](/docs/developers/multi-seat-contract)) |
+| `rubyfunk-tray` | The status icon |
+| `rubyfunk-seats` | Linux: a root daemon that starts one host per seat ([Multi-seat](/docs/developers/multi-seat-contract)) |
 
 ## Two protocols
 
-Both run in one `punktfunk-host serve` process.
+Both run in one `rubyfunk-host serve` process.
 
 | | `punktfunk/2` | GameStream |
 |---|---|---|
@@ -122,8 +122,8 @@ Both run in one `punktfunk-host serve` process.
 | On | Always | `serve --gamestream`, trusted LAN only |
 | Control | QUIC: pairing, mode changes, clock sync, adaptive bitrate, clipboard | HTTPS pairing, RTSP, ENet |
 | Video | Raw UDP on the QUIC port, GF(2¹⁶) Leopard FEC, up to 65535 shards a block | UDP, GF(2⁸) Reed–Solomon FEC, at most 255 shards a block |
-| Discovery | mDNS `_punktfunk._udp` | mDNS `_nvstream._tcp` |
-| Code | `punktfunk-core`, `punktfunk-host/src/native*` | `punktfunk-host/src/gamestream` |
+| Discovery | mDNS `_rubyfunk._udp` | mDNS `_nvstream._tcp` |
+| Code | `rubyfunk-core`, `rubyfunk-host/src/native*` | `rubyfunk-host/src/gamestream` |
 
 `--webtransport` adds a third plane, which serves `punktfunk/2` to the browser client at `/pf2`.
 `--no-default-features --features pyrowave` builds a host without the GameStream code. Port
@@ -131,8 +131,8 @@ numbers: [Ports](/docs/ports).
 
 ## Rules every change keeps
 
-- **One core, linked everywhere.** Protocol, FEC and crypto live once in `punktfunk-core`. Other
-  languages reach it through a versioned C ABI, `punktfunk-ffi`.
+- **One core, linked everywhere.** Protocol, FEC and crypto live once in `rubyfunk-core`. Other
+  languages reach it through a versioned C ABI, `rubyfunk-ffi`.
 - **No async on the hot path.** The per-frame pipeline runs on native threads. `tokio` and
   `quinn` sit behind the `quic` feature and serve the control plane only.
 - **The virtual display runs at the client's mode.** The host scales the picture only when the
@@ -144,11 +144,11 @@ numbers: [Ports](/docs/ports).
   surface, and `PROTOCOL_VERSION` in `pf-driver-proto` the Windows driver. Never ride one bump on
   another.
 - **Resolve once.** A session decides its encoder backend once, at the handshake, and every
-  rebuild inside it reads that value. The capture and encode crates read each `PUNKTFUNK_*`
+  rebuild inside it reads that value. The capture and encode crates read each `RUBYFUNK_*`
   switch in one file, once per open.
 - **Model and shell.** A decision that has needed more than one fix becomes a pure model: an
   enum state, a `step` from an observation to actions, and a table test whose rows name the
   fixes they pin. The shell around it samples the OS and executes the actions.
 
 The reasoning behind the last two, and behind the capture contract, is in
-[`docs/adr/`](https://git.unom.io/unom/punktfunk/src/branch/main/docs/adr).
+[`docs/adr/`](https://github.com/gunu3371/RubyFunk/blob/main/docs/adr).

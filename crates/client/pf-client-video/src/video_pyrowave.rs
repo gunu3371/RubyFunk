@@ -30,8 +30,8 @@ use crate::video_vk::{QueueLock, VulkanDecodeDevice};
 use anyhow::{bail, Context as _, Result};
 use ash::vk;
 use ash::vk::Handle as _;
-use punktfunk_core::au::{AuBuf, AuMemory};
 use pyrowave_sys as pw;
+use rubyfunk_core::au::{AuBuf, AuMemory};
 use std::ffi::{c_char, c_void, CString};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -64,7 +64,7 @@ const REFUSAL_LOG_EVERY: Duration = Duration::from_secs(5);
 /// shared by every client) and the device's `maxImageDimension2D`. A sequence header can
 /// announce 16384², and a rebuild allocates planes and a payload ring at the size it names.
 fn check_resize(width: u32, height: u32, device_max: u32, retired: usize) -> Result<()> {
-    let ceiling = device_max.min(punktfunk_core::render_scale::max_dimension("pyrowave"));
+    let ceiling = device_max.min(rubyfunk_core::render_scale::max_dimension("pyrowave"));
     if !(MIN_DIM..=ceiling).contains(&width) || !(MIN_DIM..=ceiling).contains(&height) {
         bail!("pyrowave size {width}x{height} is outside {MIN_DIM}..={ceiling} px per axis");
     }

@@ -76,7 +76,7 @@ class Keyboard:
     def __init__(self, socket):
         self.lib = load_libei()
         self.ei = self.lib.ei_new_sender(None)
-        self.lib.ei_configure_name(self.ei, b"punktfunk modifier check")
+        self.lib.ei_configure_name(self.ei, b"rubyfunk modifier check")
         err = self.lib.ei_setup_backend_socket(self.ei, socket.encode())
         if err:
             sys.exit(f"connect {socket}: errno {-err}")

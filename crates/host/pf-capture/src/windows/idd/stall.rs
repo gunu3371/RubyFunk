@@ -1,8 +1,8 @@
 //! Capture-stall reporting for IDD-push: the log lines for a hole that
 //! [`StallWatch`] found, with the OS display events that coincide.
 //!
-//! Probes (`PUNKTFUNK_IDD_DIAG`) ride the report as evidence and name no class. The DxgKrnl
-//! ETW session (`PUNKTFUNK_IDD_DIAG` or `PUNKTFUNK_IDD_FLOW`) rides it too and feeds
+//! Probes (`RUBYFUNK_IDD_DIAG`) ride the report as evidence and name no class. The DxgKrnl
+//! ETW session (`RUBYFUNK_IDD_DIAG` or `RUBYFUNK_IDD_FLOW`) rides it too and feeds
 //! [`attribute`]: with it on, a still-pointer hole reads damage-idle only when every
 //! presenter before it was DWM.
 
@@ -98,7 +98,7 @@ impl StallWatch {
             probes = evidence.probes.as_ref().map(tracing::field::display),
             etw = evidence.etw.as_deref().unwrap_or("unavailable"),
             // Presents from any process vs virtual-display kernel-queue adds, both
-            // only while the ETW session runs (PUNKTFUNK_IDD_DIAG or PUNKTFUNK_IDD_FLOW).
+            // only while the ETW session runs (RUBYFUNK_IDD_DIAG or RUBYFUNK_IDD_FLOW).
             etw_presents = evidence.etw_counts.map(|c| c.presents),
             etw_queue_adds = evidence.etw_counts.map(|c| c.queue_adds),
             // 0 = nothing to compose. >0 = damage existed and DWM composed none of it.
@@ -129,7 +129,7 @@ impl StallWatch {
                     "capture stalls repeat without a stable period — suspect a connected-but-\
                      inactive display's standby servicing (connected_inactive), then \
                      display-poller software (SteelSeries GG, SignalRGB). Lowering the GPU \
-                     priority (setx /M PFVD_NO_RT_GPU 1, PUNKTFUNK_GPU_PRIORITY_CLASS=high) \
+                     priority (setx /M PFVD_NO_RT_GPU 1, RUBYFUNK_GPU_PRIORITY_CLASS=high) \
                      has quieted some AMD boxes without finding the cause. A compose-silence \
                      tally doesn't clear the display stack: a frozen presenter reads the same"
                 );
@@ -180,7 +180,7 @@ impl StallWatch {
                      connected_inactive lists a display, keep it active while streaming (a \
                      laptop panel: `topology: primary`), turn off \
                      its auto input scan, or unplug it at the GPU. Lowering the GPU priority \
-                     (setx /M PFVD_NO_RT_GPU 1, PUNKTFUNK_GPU_PRIORITY_CLASS=high) has quieted \
+                     (setx /M PFVD_NO_RT_GPU 1, RUBYFUNK_GPU_PRIORITY_CLASS=high) has quieted \
                      some AMD boxes without finding the cause"
                 );
             }

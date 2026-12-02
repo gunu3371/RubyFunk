@@ -3,7 +3,7 @@ title: Play on this device
 description: Play a host's games on the PC it runs on, with no stream — what you need, what the host's card shows, and how Steam's Game Mode, controllers and emulators fit.
 ---
 
-Start a game from the Punktfunk app on the PC that runs your host, and it plays on that PC's own
+Start a game from the RubyFunk app on the PC that runs your host, and it plays on that PC's own
 screen with no stream. It is for the box under the TV that already runs a host and should be the
 console too.
 
@@ -13,7 +13,7 @@ games there; every other host streams.
 ## What you need
 
 - A [host](/docs/install) running on this machine, and the Linux app, the Windows app, the
-  controller interface or the [`punktfunk` command](/docs/clients#scripting-the-punktfunk-cli) on
+  controller interface or the [`rubyfunk` command](/docs/clients#scripting-the-rubyfunk-cli) on
   the same machine, [paired](/docs/pairing) with it.
 - **Launch games** in that app's [access](/docs/access-levels#individual-grants). **Full control**
   has it.
@@ -39,7 +39,7 @@ play at the box while you are signed in there.
    nothing and lets go of your controllers, so the game has them.
 
 Back from **Starting the game…** leaves that screen and cancels nothing. From a terminal,
-`punktfunk launch <host> --game <id>` starts the game, and `--exec` waits until it ends.
+`rubyfunk launch <host> --game <id>` starts the game, and `--exec` waits until it ends.
 
 ## While it plays
 
@@ -54,7 +54,7 @@ running.
 **End game** closes the game like any other: [Ending a game](/docs/game-library#ending-a-game).
 The web console's **Home** lists it as **On this PC's screen**, with **End now**. A game at the
 desk ends only when named: a call that ends every game nobody streams, such as
-`punktfunk-host ctl end-game`, leaves it.
+`rubyfunk-host ctl end-game`, leaves it.
 
 Launches and play time count in the title's [stats](/docs/game-library#play-stats) and for the
 owner profile. The host runs the same game events and launch holds as for a stream, with the plane
@@ -73,7 +73,7 @@ choice, clipboard or network speed test, and no **Desktop** tile.
 
 ## Another device streams
 
-Punktfunk doesn't guard the screen against a stream from another device. The default **Your
+RubyFunk doesn't guard the screen against a stream from another device. The default **Your
 monitors while streaming** switches the box's monitors off for the stream, and the game at the desk
 loses them. To share the box, pick the **Desk PC** preset ([Virtual
 displays](/docs/virtual-displays#pick-a-preset)) or give each person a
@@ -86,16 +86,16 @@ In Game Mode every game starts through Steam, so Steam shows it and Steam Input 
 - **A Steam game**, your own non-Steam entries included, is started by the running Steam.
 - **Any other game** needs an entry of its own in Steam's library. The Decky plugin adds them from
   **Games in Steam** ([Steam Deck](/docs/steam-deck#games-in-steam)). Without one the app says
-  **This game isn't in Steam yet. Add its source to Steam in the Punktfunk panel.**
+  **This game isn't in Steam yet. Add its source to Steam in the RubyFunk panel.**
 
 An entry runs in Steam's own tree under the game's name and art, with its own Steam Input layout.
-It starts from the app, or from Steam's library with no Punktfunk on screen, and exiting it from
+It starts from the app, or from Steam's library with no RubyFunk on screen, and exiting it from
 Steam ends it. The host still tracks it and credits its play time. The host must be running when
 you start an entry from Steam.
 
 Steam keeps one controller layout per name. Two games with the same name, such as one game on two
-platforms, share one layout. A game named like one you stream shares that stream's Punktfunk
-layout, touch included. An entry gets no Punktfunk layout of its own: Steam's default applies,
+platforms, share one layout. A game named like one you stream shares that stream's RubyFunk
+layout, touch included. An entry gets no RubyFunk layout of its own: Steam's default applies,
 then yours.
 
 ## Controllers and emulators
@@ -146,12 +146,12 @@ A Windows host starts games for the signed-in user. Sign in at the PC.
 
 A Linux host needs a running desktop session, or a gamescope. Sign in at the box.
 
-### This game isn't in Steam yet. Add its source to Steam in the Punktfunk panel.
+### This game isn't in Steam yet. Add its source to Steam in the RubyFunk panel.
 
 Game Mode starts Steam games and the entries the Decky plugin added. Switch the game's source on
 under **Games in Steam**.
 
-### Update Punktfunk on this device to play here.
+### Update RubyFunk on this device to play here.
 
 The host on this device is older than the app. [Update](/docs/updating) it.
 

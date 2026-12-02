@@ -20,11 +20,11 @@ import { parse as parseYaml } from "yaml";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const API = process.env.PF_GITEA_API ?? "https://git.unom.io/api/v1";
-const REPO = process.env.PF_GITEA_REPO ?? "unom/punktfunk";
+const REPO = process.env.PF_GITEA_REPO ?? "unom/rubyfunk";
 // A package none of the releases carries manifests for is left out, so the source can ship before
 // a package's first stable tag.
-const PACKAGE_IDS = ["unom.PunktfunkHost", "unom.PunktfunkClient"];
-const SOURCE_IDENTIFIER = process.env.PF_SOURCE_ID ?? "unom.punktfunk";
+const PACKAGE_IDS = ["gunu3371.RubyFunkHost", "gunu3371.RubyFunkClient"];
+const SOURCE_IDENTIFIER = process.env.PF_SOURCE_ID ?? "gunu3371.rubyfunk";
 // The API contract this source implements. Advertised via /information so a future client can
 // negotiate; bump only alongside a real change to the response shapes.
 const SERVER_SUPPORTED_VERSIONS = ["1.1.0"];

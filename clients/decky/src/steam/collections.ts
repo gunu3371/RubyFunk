@@ -64,7 +64,7 @@ export async function fileIn(name: string, appIds: number[]): Promise<void> {
       write(STORAGE_KEY_LOCAL_COLLECTIONS, JSON.stringify({ ...made(), [name]: fresh.id }));
     }
   } catch (e) {
-    console.warn("punktfunk: collection not filed", name, e);
+    console.warn("rubyfunk: collection not filed", name, e);
   }
 }
 
@@ -85,7 +85,7 @@ export function tidyCollections(home: Map<number, string>): void {
       }
     }
   } catch (e) {
-    console.warn("punktfunk: collections not tidied", e);
+    console.warn("rubyfunk: collections not tidied", e);
   }
 }
 
@@ -108,7 +108,7 @@ export function unfile(appIds: number[]): void {
       c.AsDragDropCollection?.()?.RemoveApps(apps);
     }
   } catch (e) {
-    console.warn("punktfunk: synced entries not unfiled", e);
+    console.warn("rubyfunk: synced entries not unfiled", e);
   }
 }
 
@@ -129,6 +129,6 @@ export async function dropEmptyCollections(): Promise<void> {
     }
     write(STORAGE_KEY_LOCAL_COLLECTIONS, JSON.stringify(record));
   } catch (e) {
-    console.warn("punktfunk: empty collections not deleted", e);
+    console.warn("rubyfunk: empty collections not deleted", e);
   }
 }

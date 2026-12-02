@@ -963,7 +963,7 @@ pub(super) fn frame_interval_ns(refresh_mhz: u32, fallback_mhz: u32) -> i64 {
         (0, f) => f,
         (r, _) => r,
     };
-    punktfunk_core::config::millihz_period_ns(mhz) as i64
+    rubyfunk_core::config::millihz_period_ns(mhz) as i64
 }
 
 /// Whether a present error is `VK_ERROR_DEVICE_LOST` in its chain. A lost device is

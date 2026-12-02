@@ -161,10 +161,10 @@ impl PadKind {
     }
 }
 
-/// The stamp on a seat's pad: `punktfunk-seat:<mark>/<rest>`. The mark is the seat's account,
+/// The stamp on a seat's pad: `rubyfunk-seat:<mark>/<rest>`. The mark is the seat's account,
 /// or on a uhid pad the token the supervisor's record holds; the udev fence trusts the record.
 pub fn seat_phys(mark: &str, rest: &str) -> String {
-    format!("punktfunk-seat:{mark}/{rest}")
+    format!("rubyfunk-seat:{mark}/{rest}")
 }
 
 /// The seat a PlayStation pad's MAC carries ([`pf_driver_proto::gamepad::mark_ps_seat`]): 16
@@ -467,7 +467,7 @@ impl Status {
 /// One request, one answer: `(status, port, relay)`.
 fn ask(request: &[u8]) -> Result<(Status, u16, Option<OwnedFd>)> {
     let stream = UnixStream::connect(SOCKET).with_context(|| {
-        format!("connect to the seat pad broker at {SOCKET} (is punktfunk-seats running?)")
+        format!("connect to the seat pad broker at {SOCKET} (is rubyfunk-seats running?)")
     })?;
     let _ = stream.set_read_timeout(Some(TIMEOUT));
     let _ = stream.set_write_timeout(Some(TIMEOUT));
@@ -553,8 +553,8 @@ pub fn build(
         let mut id = kind
             .uhid(index, gamepad_only)
             .ok_or_else(|| anyhow!("no table for the {} pad", kind.label()))?;
-        // The backend's own `punktfunk/<tag>/<index>`, under the seat's mark.
-        let own = id.phys.trim_start_matches("punktfunk/").to_owned();
+        // The backend's own `rubyfunk/<tag>/<index>`, under the seat's mark.
+        let own = id.phys.trim_start_matches("rubyfunk/").to_owned();
         id.phys = seat_phys(mark, &own);
         Brokered::Uhid(UhidDevice::open(&id.as_create2())?)
     };
@@ -967,10 +967,10 @@ mod tests {
             );
         }
         let ds = PadKind::DualSense.uhid(2, false).unwrap();
-        assert_eq!(ds.phys, "punktfunk/dualsense/2");
+        assert_eq!(ds.phys, "rubyfunk/dualsense/2");
         assert_eq!(
-            seat_phys("pf-seat-1", ds.phys.trim_start_matches("punktfunk/")),
-            "punktfunk-seat:pf-seat-1/dualsense/2"
+            seat_phys("pf-seat-1", ds.phys.trim_start_matches("rubyfunk/")),
+            "rubyfunk-seat:pf-seat-1/dualsense/2"
         );
     }
 

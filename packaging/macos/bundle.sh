@@ -1,5 +1,5 @@
 #!/bin/sh
-# Assemble and sign "Punktfunk Host.app": the host, its menu bar UI, bun and the bun payloads.
+# Assemble and sign "RubyFunk Host.app": the host, its menu bar UI, bun and the bun payloads.
 #
 # A restricted entitlement and every privacy grant attach to a signed bundle, so the host
 # cannot run as a bare binary on macOS. This script builds that bundle; it installs nothing.
@@ -9,23 +9,23 @@
 #
 # Each option falls back to an environment variable: PF_BINARY, PF_IDENTITY, PF_PROFILE,
 # PF_TEAM_ID, PF_VERSION, PF_OUT, PF_BUN, PF_PAYLOADS, PF_UI_LIB, PF_UI_RESOURCES.
-#   binary    the built punktfunk-host (arm64)
+#   binary    the built rubyfunk-host (arm64)
 #   identity  "Developer ID Application" (release), "Apple Development", a certificate hash,
 #             or - for an ad hoc signature (no profile, no virtual gamepads)
-#   profile   a .provisionprofile for io.unom.punktfunk.host that carries
+#   profile   a .provisionprofile for io.github.gunu3371.rubyfunk.host that carries
 #             com.apple.developer.hid.virtual.device, of the identity's kind
 #   team id   the ten-character Apple team id of the profile
 #   version   dotted digits, such as 0.47.0; the binary's own version comes from its build
 #   bun       fetch-bun.sh's output; payloads, build-payloads.sh's
-#   ui        a prebuilt libPunktfunkHostUI.dylib and its SwiftPM resource bundle; without
+#   ui        a prebuilt libRubyFunkHostUI.dylib and its SwiftPM resource bundle; without
 #             them the script builds packaging/macos/HostUI when that package exists
 set -eu
 
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/../.." && pwd)
 plistbuddy=/usr/libexec/PlistBuddy
-bundle_id=io.unom.punktfunk.host
-ui_name=PunktfunkHostUI
+bundle_id=io.github.gunu3371.rubyfunk.host
+ui_name=RubyFunkHostUI
 
 die() {
     echo "bundle.sh: $*" >&2
@@ -105,12 +105,12 @@ if [ -z "$ui_lib" ] && [ -f "$here/HostUI/Package.swift" ]; then
 fi
 [ -z "$ui_lib" ] || [ -f "$ui_lib" ] || die "$ui_lib isn't a file"
 
-app="$out/Punktfunk Host.app"
+app="$out/RubyFunk Host.app"
 contents=$app/Contents
 rm -rf "$app"
 mkdir -p "$contents/MacOS" "$contents/Library/LaunchAgents" "$contents/Resources/licenses"
-cp "$binary" "$contents/MacOS/punktfunk-host"
-cp "$here/io.unom.punktfunk.host.plist" "$contents/Library/LaunchAgents/$bundle_id.plist"
+cp "$binary" "$contents/MacOS/rubyfunk-host"
+cp "$here/io.github.gunu3371.rubyfunk.host.plist" "$contents/Library/LaunchAgents/$bundle_id.plist"
 cp "$here/Info.plist" "$contents/Info.plist"
 "$plistbuddy" -c "Set :CFBundleShortVersionString $version" -c "Set :CFBundleVersion $version" \
     "$contents/Info.plist"
@@ -146,7 +146,7 @@ done
 # The Apple client's icon, compiled under the name Info.plist asks for. Assets.car carries the
 # layered icon for macOS 26, AppIcon.icns the flat one for macOS 15.
 if xcrun -f actool >/dev/null 2>&1; then
-    cp -R "$root/clients/apple/App/punktfunk_Logo.icon" "$work/AppIcon.icon"
+    cp -R "$root/clients/apple/App/rubyfunk_Logo.icon" "$work/AppIcon.icon"
     xcrun actool --compile "$contents/Resources" --output-partial-info-plist "$work/icon.plist" \
         --app-icon AppIcon --include-all-app-icons --enable-on-demand-resources NO \
         --development-region en --target-device mac --minimum-deployment-target 15.0 \

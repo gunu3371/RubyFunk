@@ -1,6 +1,6 @@
 # Input injection: the per-OS injector backends (wlroots virtual-input, KWin fake_input,
 # libei/reis, gamescope-EI on Linux; SendInput on Windows) + the virtual-gamepad HID stack
-# (uinput/uhid/usbip on Linux, the UMDF drivers on Windows). Consumes punktfunk_core::input (the
+# (uinput/uhid/usbip on Linux, the UMDF drivers on Windows). Consumes rubyfunk_core::input (the
 # neutral GamepadEvent/InputEvent vocabulary) and the pf-driver-proto wire contract; NEVER reaches
 # the orchestrator (the one gamescope-EI socket path is the shared pf-paths contract, not a
 # vdisplay reach-in).
@@ -10,13 +10,13 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license = "MIT OR Apache-2.0"
-description = "punktfunk host input injection: per-OS keyboard/mouse injectors + the virtual-gamepad HID backends behind one InputInjector trait."
+description = "rubyfunk host input injection: per-OS keyboard/mouse injectors + the virtual-gamepad HID backends behind one InputInjector trait."
 publish = false
 
 [dependencies]
 # The input wire types (`input`, `quic::{RichInput, HidOutput, Pen*}`) live outside the `quic`
 # feature, so the input crate never builds quinn, rustls or opus.
-punktfunk-core = { path = "../../core/punktfunk-core", default-features = false }
+rubyfunk-core = { path = "../../core/rubyfunk-core", default-features = false }
 pf-driver-proto = { path = "../pf-driver-proto" }
 pf-host-config = { path = "../pf-host-config" }
 pf-paths = { path = "../pf-paths" }
@@ -99,7 +99,7 @@ windows = { version = "0.62", features = [
 ] }
 
 [dev-dependencies]
-# Reads `crates/core/punktfunk-core/testdata/gamepad-button-vectors.json`.
+# Reads `crates/core/rubyfunk-core/testdata/gamepad-button-vectors.json`.
 serde_json = "1"
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]

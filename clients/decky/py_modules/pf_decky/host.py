@@ -1,7 +1,7 @@
 """This device's own host, through its CLI: what may be synced into Steam, an entry's art, and the
 map of what was synced.
 
-The plugin reads none of the host's files and dials none of its ports: ``punktfunk-host ctl``
+The plugin reads none of the host's files and dials none of its ports: ``rubyfunk-host ctl``
 reads the host's token itself. Every call runs the one binary :func:`host_bin` finds, which is
 also the path the synced entries name in Steam's launch options.
 """
@@ -17,14 +17,14 @@ import decky
 
 from . import art, client
 
-HOST_BIN = "punktfunk-host"
+HOST_BIN = "rubyfunk-host"
 # What a SteamOS install from source builds, when no unit and no package names a binary.
-_SOURCE_BUILD = ("punktfunk", "target-steamos", "release", HOST_BIN)
+_SOURCE_BUILD = ("rubyfunk", "target-steamos", "release", HOST_BIN)
 
 
 def _unit_bin(text: str, home: str) -> str | None:
     """The binary of a unit's last ``ExecStart=``: ``%h`` expanded, systemd's ``-@:+!`` prefixes
-    dropped. None for a reset (``ExecStart=``) or a command that is not ``punktfunk-host``."""
+    dropped. None for a reset (``ExecStart=``) or a command that is not ``rubyfunk-host``."""
     lines = [ln.strip()[len("ExecStart="):] for ln in text.splitlines()
              if ln.strip().startswith("ExecStart=")]
     words = lines[-1].split() if lines else []
@@ -35,10 +35,10 @@ def _unit_bin(text: str, home: str) -> str | None:
 
 
 def host_bin() -> str | None:
-    """Absolute path of this device's ``punktfunk-host``: the user unit's ``ExecStart=``, else the
+    """Absolute path of this device's ``rubyfunk-host``: the user unit's ``ExecStart=``, else the
     client's prefixes, else a source build. None when none of them is a file."""
     home = decky.DECKY_USER_HOME
-    unit = Path(home) / ".config" / "systemd" / "user" / "punktfunk-host.service"
+    unit = Path(home) / ".config" / "systemd" / "user" / "rubyfunk-host.service"
     try:
         found = _unit_bin(unit.read_text(encoding="utf-8"), home)
     except OSError:
@@ -57,7 +57,7 @@ def host_bin() -> str | None:
 async def _run_host(
     args: list[str], timeout: float = 20.0, stdin_text: str | None = None, text: bool = True
 ) -> tuple[int, str | bytes, str]:
-    """Run ``punktfunk-host <args>`` as :func:`client._exec` runs the CLI; ``text=False`` keeps
+    """Run ``rubyfunk-host <args>`` as :func:`client._exec` runs the CLI; ``text=False`` keeps
     stdout as bytes. ``(-1, "", "")`` when there is no host binary or the call times out."""
     path = host_bin()
     return await client._exec(

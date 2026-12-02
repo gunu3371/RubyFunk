@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!--
   Themed-icon layer (Android 13+): the three shapes and the leaf gradient of the brand's
-  Punktfunk_Logo_Symbol_Mono_Dark export, paths verbatim, at the foreground's scale. The launcher
+  RubyFunk_Logo_Symbol_Mono_Dark export, paths verbatim, at the foreground's scale. The launcher
   tints this layer one colour and keeps only its alpha: the back disc is full, the front disc 0.6
   (the step from #f2f1fe to #8c7df5), and the leaf fades from full to clear over the front disc.
   The back disc is cut where the front disc covers it, as the export's opaque fill hides it.

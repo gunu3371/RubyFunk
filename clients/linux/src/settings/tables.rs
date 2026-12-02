@@ -8,7 +8,7 @@ pub use pf_client_core::session::AUDIO_FORMATS;
 use pf_client_core::settings::{MouseMode, TouchMode};
 use pf_client_core::trust::{HudCorner, StatsVerbosity};
 use pf_l10n::client;
-use punktfunk_core::hud::{stats_scale, STATS_SCALE_PCTS};
+use rubyfunk_core::hud::{stats_scale, STATS_SCALE_PCTS};
 
 /// A message, read when a row is built, so a table holds what to say and not the words.
 pub type Text = fn() -> &'static str;
@@ -20,10 +20,10 @@ pub fn texts(table: &[Text]) -> Vec<&'static str> {
 
 pub use pf_client_core::settings::{CODECS, REFRESH};
 /// Render-scale multipliers. `1.0` = Native; applied at connect and each match-window resize.
-pub use punktfunk_core::render_scale::PRESETS as RENDER_SCALES;
+pub use rubyfunk_core::render_scale::PRESETS as RENDER_SCALES;
 /// Sizes by family; the Resolution row lists one family at a time behind the Aspect row.
 /// `(0, 0)` = the native size of the monitor the window is on, resolved at connect.
-pub use punktfunk_core::resolutions::{aspect_of, nearest, ASPECTS};
+pub use rubyfunk_core::resolutions::{aspect_of, nearest, ASPECTS};
 
 /// Where each picker sits for a given settings snapshot. Factored out because two places need
 /// exactly this: seeding the dialog, and putting ONE row back to the inherited value when its
@@ -68,8 +68,7 @@ pub mod index {
 
     /// A stop's entry, or Custom for a typed scale.
     pub fn render_scale(s: &Settings) -> u32 {
-        punktfunk_core::render_scale::preset_index(s.render_scale)
-            .map_or(CUSTOM_SCALE, |i| i as u32)
+        rubyfunk_core::render_scale::preset_index(s.render_scale).map_or(CUSTOM_SCALE, |i| i as u32)
     }
 
     pub fn codec(s: &Settings) -> u32 {

@@ -1,6 +1,6 @@
 #!/bin/sh
 # Live check of a macOS host's virtual displays over loopback.
-# Usage: macos-virtual-display-check.sh <punktfunk-host> <punktfunk-probe> [port]
+# Usage: macos-virtual-display-check.sh <rubyfunk-host> <rubyfunk-probe> [port]
 #
 # Needs a logged-in desktop session, and Screen Recording for the process that runs the host
 # (the terminal it inherits from). Run it on a test machine: the default-topology cases make
@@ -9,7 +9,7 @@
 # slower than CHANGE_LIMIT_MS (default 1000) fails as one.
 set -u
 
-usage="usage: $0 <punktfunk-host> <punktfunk-probe> [port]"
+usage="usage: $0 <rubyfunk-host> <rubyfunk-probe> [port]"
 abs() { case $1 in /*) echo "$1" ;; *) echo "$PWD/$1" ;; esac; }
 HOST=$(abs "${1:?$usage}")
 PROBE=$(abs "${2:?$usage}")
@@ -29,9 +29,9 @@ check() { if eval "$2"; then pass "$1"; else fail "$1"; fi; }
 plain() { sed -E 's/\x1b\[[0-9;]*m//g' "$1"; }
 sleep_s() { perl -e "select(undef,undef,undef,$1)"; }
 
-# A Punktfunk client streaming to another machine: running now would change its desktop.
+# A RubyFunk client streaming to another machine: running now would change its desktop.
 client_streaming() {
-    for pid in $(pgrep -f "Punktfunk.app/Contents/MacOS/Punktfunk"); do
+    for pid in $(pgrep -f "RubyFunk.app/Contents/MacOS/RubyFunk"); do
         if lsof -nP -i -a -p "$pid" 2>/dev/null | grep -- '->' |
             grep -vqE -- '->(127\.0\.0\.1|\[::1\])'; then
             return 0
@@ -40,16 +40,16 @@ client_streaming() {
     return 1
 }
 
-# The mode of each online Punktfunk virtual display (`WxH@Hz`), as CoreGraphics lists it.
+# The mode of each online RubyFunk virtual display (`WxH@Hz`), as CoreGraphics lists it.
 our_displays() {
     L="$WORK/list"
-    mkdir -p "$L/config/punktfunk" "$L/data" "$L/state" "$L/cache"
-    env PUNKTFUNK_CONFIG_DIR="$L/config/punktfunk" XDG_CONFIG_HOME="$L/config" \
+    mkdir -p "$L/config/rubyfunk" "$L/data" "$L/state" "$L/cache"
+    env RUBYFUNK_CONFIG_DIR="$L/config/rubyfunk" XDG_CONFIG_HOME="$L/config" \
         XDG_DATA_HOME="$L/data" XDG_STATE_HOME="$L/state" XDG_CACHE_HOME="$L/cache" \
-        "$HOST" list-monitors 2>/dev/null | awk '/punktfunk virtual display/ { print $2 }'
+        "$HOST" list-monitors 2>/dev/null | awk '/rubyfunk virtual display/ { print $2 }'
 }
 
-# Wait until no Punktfunk display is listed, for at most 15 s.
+# Wait until no RubyFunk display is listed, for at most 15 s.
 wait_gone() {
     i=0
     while [ -n "$(our_displays)" ] && [ $i -lt 30 ]; do
@@ -59,11 +59,11 @@ wait_gone() {
 }
 
 if client_streaming; then
-    echo "a Punktfunk client is streaming to another machine: not running"
+    echo "a RubyFunk client is streaming to another machine: not running"
     exit 3
 fi
 if [ -n "$(our_displays)" ]; then
-    echo "a Punktfunk display is already on this desktop: not running"
+    echo "a RubyFunk display is already on this desktop: not running"
     exit 3
 fi
 
@@ -73,23 +73,23 @@ start_host() {
     S="$WORK/$1"
     TOPO=$4
     for side in host probe; do
-        mkdir -p "$S/$side/config/punktfunk" "$S/$side/data" "$S/$side/state" \
+        mkdir -p "$S/$side/config/rubyfunk" "$S/$side/data" "$S/$side/state" \
             "$S/$side/cache" "$S/$side/tmp"
     done
     # Extend, twice over: the settings file, and the knob an unconfigured host reads.
     if [ "$TOPO" = extend ]; then
         printf '{"version":1,"preset":"custom","topology":"extend"}\n' \
-            >"$S/host/config/punktfunk/display-settings.json"
+            >"$S/host/config/rubyfunk/display-settings.json"
     fi
     (
         cd "$S/host/tmp" || exit 2
-        export PUNKTFUNK_CONFIG_DIR="$S/host/config/punktfunk"
+        export RUBYFUNK_CONFIG_DIR="$S/host/config/rubyfunk"
         export XDG_CONFIG_HOME="$S/host/config" XDG_DATA_HOME="$S/host/data"
         export XDG_STATE_HOME="$S/host/state" XDG_CACHE_HOME="$S/host/cache" TMPDIR="$S/host/tmp"
-        [ "$TOPO" = extend ] && export PUNKTFUNK_KWIN_VIRTUAL_PRIMARY=0
-        export PUNKTFUNK_AUDIO_OUTPUT_MODE=host_and_client
+        [ "$TOPO" = extend ] && export RUBYFUNK_KWIN_VIRTUAL_PRIMARY=0
+        export RUBYFUNK_AUDIO_OUTPUT_MODE=host_and_client
         export RUST_LOG=info
-        exec "$HOST" punktfunk1-host --source virtual --port "$PORT" --seconds "$3" \
+        exec "$HOST" rubyfunk1-host --source virtual --port "$PORT" --seconds "$3" \
             --max-sessions "$2" --allow-tofu --no-mdns
     ) >"$S/host.log" 2>&1 &
     hostpid=$!
@@ -111,7 +111,7 @@ session() {
         export XDG_CONFIG_HOME="$S/probe/config" XDG_DATA_HOME="$S/probe/data"
         export XDG_STATE_HOME="$S/probe/state" XDG_CACHE_HOME="$S/probe/cache"
         export TMPDIR="$S/probe/tmp" RUST_LOG=info
-        [ -n "${HDR:-}" ] && export PUNKTFUNK_CLIENT_HDR=1
+        [ -n "${HDR:-}" ] && export RUBYFUNK_CLIENT_HDR=1
         exec "$PROBE" --connect "127.0.0.1:$PORT" --mode "$mode" --codec hevc --quit "$@"
     ) >"$S/probe-$n.log" 2>&1 &
     probepid=$!
@@ -194,7 +194,7 @@ ends() {
     check "no letterbox" "! grep -q letterboxed '$S/host.txt'"
     check "the host removed $count display(s)" \
         "[ \"\$(grep -c 'virtual display removed' '$S/host.txt')\" -eq $count ]"
-    check "no Punktfunk display is left" "[ ! -s '$S/after.txt' ]"
+    check "no RubyFunk display is left" "[ ! -s '$S/after.txt' ]"
 }
 
 # Five window resizes inside the first mode; the last is a common panel's own mode.
@@ -267,7 +267,7 @@ changed 1 1 1600x900
 ends 1
 
 if [ -n "$(our_displays)" ]; then
-    echo "WARNING: a Punktfunk display is still listed; quit the host to remove it"
+    echo "WARNING: a RubyFunk display is still listed; quit the host to remove it"
 fi
 echo
 echo "passed $PASSES, failed $FAILS; logs in $WORK"

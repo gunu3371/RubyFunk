@@ -927,7 +927,7 @@ pub(super) fn set_host_screen(svc: &Svc, target: &ConnectRequest, pick: &Pick, n
     };
     let name = name.to_string();
     let _ = std::thread::Builder::new()
-        .name("punktfunk-screen".into())
+        .name("rubyfunk-screen".into())
         .spawn(move || {
             let h = &target.host;
             let fp = h.pin_or_empty();

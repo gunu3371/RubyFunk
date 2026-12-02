@@ -1,4 +1,4 @@
-//! `pf-l10n apple`: `Localizable.xcstrings` and `L10n.swift` for the `PunktfunkShared` module.
+//! `pf-l10n apple`: `Localizable.xcstrings` and `L10n.swift` for the `RubyFunkShared` module.
 //!
 //! `L10n` has one accessor per message, named in camelCase. A message without placeholders is
 //! a `LocalizedStringResource`: `Text(L10n.playerStatsScalePct)`, or
@@ -14,7 +14,7 @@
 //! catalog's `%N$` picks them out.
 //!
 //! Two more catalogs hold text the system reads outside the app's code. `AppShortcuts.xcstrings`
-//! is keyed by the English phrase a `PunktfunkShortcuts` literal spells, `{host}` written
+//! is keyed by the English phrase a `RubyFunkShortcuts` literal spells, `{host}` written
 //! `${host}`; it comes from the `apple_shortcut_*_phrase` messages. `InfoPlist.xcstrings` is
 //! keyed by Info.plist key; `USAGE` says which message fills which.
 
@@ -498,12 +498,12 @@ mod tests {
         // The Bluetooth text fills both keys.
         let plist = &files[3].1;
         assert_eq!(
-            plist.matches("Bluetooth lets Punktfunk").count(),
+            plist.matches("Bluetooth lets RubyFunk").count(),
             2,
             "{plist}"
         );
         assert_eq!(
-            plist.matches("Bluetooth lässt Punktfunk").count(),
+            plist.matches("Bluetooth lässt RubyFunk").count(),
             2,
             "{plist}"
         );

@@ -8,7 +8,7 @@
 //! ([`machine_pins`]). Only administrators and SYSTEM write the stores `machine_pins` reads, so a
 //! process that merely took the listener's port can't get its own certificate pinned.
 //!
-//! - Turning seats on and `punktfunk-seat-keeper trust --replace` record the leaf of that moment.
+//! - Turning seats on and `rubyfunk-seat-keeper trust --replace` record the leaf of that moment.
 //!   The plain `trust` never replaces a different stored pin.
 //! - A seat start that meets a new leaf the machine holds records it and starts. Any other new
 //!   leaf refuses the start with `rdp_pin_changed`.
@@ -189,7 +189,7 @@ pub(super) fn load_pin(root: &SecretRoot) -> WinResult<[u8; 32]> {
     load_pin_optional(root)?.ok_or_else(|| {
         backend_error(
             "rdp_pin_missing",
-            "RDP certificate pin is missing; run 'punktfunk-seat-keeper trust' elevated",
+            "RDP certificate pin is missing; run 'rubyfunk-seat-keeper trust' elevated",
         )
     })
 }

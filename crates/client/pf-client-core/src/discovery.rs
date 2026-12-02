@@ -1,4 +1,4 @@
-//! mDNS browse of `_punktfunk._udp` (TXT `fp`/`pair`/`id`; host crate
+//! mDNS browse of `_rubyfunk._udp` (TXT `fp`/`pair`/`id`; host crate
 //! `discovery.rs`). A worker streams [`DiscoveryEvent`]; it exits when the
 //! receiver is dropped, which wakes it, so an empty LAN still stops.
 //!
@@ -12,11 +12,11 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
-/// DNS-SD type hosts advertise. See host crate `punktfunk_host::hostsys::discovery`.
-const SERVICE_TYPE: &str = "_punktfunk._udp.local.";
+/// DNS-SD type hosts advertise. See host crate `rubyfunk_host::hostsys::discovery`.
+const SERVICE_TYPE: &str = "_rubyfunk._udp.local.";
 
 pub use crate::host_list::{fold, same_host, Adverts, DiscoveryEvent};
-pub use punktfunk_core::discovery::DiscoveredHost;
+pub use rubyfunk_core::discovery::DiscoveredHost;
 
 /// Cheap-to-clone handle: force an immediate re-query. A request after the
 /// browse ends is never read.
@@ -175,7 +175,7 @@ fn try_browse_with(
     let (rescan, asked) = Rescan::pair();
     let worker = daemon.clone();
     let spawned = std::thread::Builder::new()
-        .name("punktfunk-mdns".into())
+        .name("rubyfunk-mdns".into())
         .spawn(move || {
             // What the last SearchStarted named: the one line in a bug report that says
             // whether the browse has any interface at all.
@@ -211,7 +211,7 @@ fn try_browse_with(
                         let props = info.get_properties();
                         let v4: Vec<std::net::Ipv4Addr> =
                             info.get_addresses_v4().into_iter().collect();
-                        let Some(host) = punktfunk_core::discovery::advert_from_txt(
+                        let Some(host) = rubyfunk_core::discovery::advert_from_txt(
                             info.get_fullname(),
                             info.get_port(),
                             &v4,
@@ -292,9 +292,9 @@ mod tests {
             rescan,
             polls: 0,
         };
-        let mut fp_less = host("id-1", "desk._punktfunk._udp.local.", "192.168.1.9");
+        let mut fp_less = host("id-1", "desk._rubyfunk._udp.local.", "192.168.1.9");
         fp_less.fp_hex = String::new();
-        let mut moved = host("id-2", "desk._punktfunk._udp.local.", "192.168.1.20");
+        let mut moved = host("id-2", "desk._rubyfunk._udp.local.", "192.168.1.20");
         moved.fp_hex = "bb".into();
 
         tx.try_send(DiscoveryEvent::Resolved(fp_less.clone()))

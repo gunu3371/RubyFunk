@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# Type-check and lint punktfunk's Windows-gated capture and display Rust from a dev box that is not
+# Type-check and lint rubyfunk's Windows-gated capture and display Rust from a dev box that is not
 # Windows.
 #
 #   scripts/xcheck.sh                    # clippy -D warnings — the default
@@ -12,7 +12,7 @@
 #
 # CI compiles `#[cfg(target_os = "windows")]` code only on Windows, so a Windows-side edit made on a
 # Mac is otherwise unverifiable until that job runs. None of pf-frame, pf-win-display, pf-capture
-# and pf-vdisplay takes punktfunk-core with its `quic` feature (pf-win-display and pf-vdisplay take
+# and pf-vdisplay takes rubyfunk-core with its `quic` feature (pf-win-display and pf-vdisplay take
 # it with default features off), so their Windows closure has no ring or opus build script that
 # needs the MSVC toolchain, and cargo checks them in the real workspace.
 #

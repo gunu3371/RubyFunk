@@ -2,7 +2,7 @@
 //! subcommand, against the f64 analogue of its HLSL), [`reframe_selftest_at`] for the scale
 //! pass, and the f16 codec both upload and read back through.
 //!
-//! Does not run in a session. Pin with `punktfunk-host hdr-p010-selftest WxH [vendor]`
+//! Does not run in a session. Pin with `rubyfunk-host hdr-p010-selftest WxH [vendor]`
 //! at a session size (1080 is not 16-aligned — encoder align16 pool seam). `vendor`
 //! is a PCI id (`0x8086` Intel / `0x10de` NVIDIA / `0x1002` AMD); a PASS is only
 //! for that GPU.

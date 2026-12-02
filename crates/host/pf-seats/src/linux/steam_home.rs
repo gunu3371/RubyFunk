@@ -328,7 +328,7 @@ mod tests {
             "clientregistry.blob",
             "local.vdf",
             "loginusers.vdf",
-            ".punktfunk-seats",
+            ".rubyfunk-seats",
         ] {
             assert!(crate::steam::skipped(skipped), "{skipped}");
         }
@@ -358,7 +358,7 @@ mod tests {
             listed,
             [
                 steam.to_string_lossy().into_owned(),
-                "/run/media/punktfunk/games".to_owned(),
+                "/run/media/rubyfunk/games".to_owned(),
             ]
         );
         std::fs::write(&file, "steam's own").unwrap();
@@ -436,7 +436,7 @@ mod tests {
         };
         let users = [
             user("root", 0, "", true),
-            user("seat", 975, "punktfunk-seat=0123", true),
+            user("seat", 975, "rubyfunk-seat=0123", true),
             user("late", 1002, "", true),
             user("bare", 1000, "", false),
             user("early", 1001, "", true),

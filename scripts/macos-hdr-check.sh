@@ -1,16 +1,16 @@
 #!/bin/sh
 # Live check of HDR on a macOS host's virtual display, over loopback: test bars drawn above
 # white on the display must reach the client at their own brightness, white at 203 nits.
-# Usage: macos-hdr-check.sh <punktfunk-host> <punktfunk-probe> [port]
+# Usage: macos-hdr-check.sh <rubyfunk-host> <rubyfunk-probe> [port]
 #        macos-hdr-check.sh --read <stream.h265>     (judge a stream a run left behind)
 #
 # Needs swiftc, ffmpeg and python3, a logged-in desktop session, and Screen Recording for the
-# process that runs the host (the terminal it inherits from). A display named Punktfunk sits
+# process that runs the host (the terminal it inherits from). A display named RubyFunk sits
 # beside the others for about 20 s and shows the bars; the other displays stay as they are.
 # Sends no input.
 set -u
 
-usage="usage: $0 <punktfunk-host> <punktfunk-probe> [port] | --read <stream.h265>"
+usage="usage: $0 <rubyfunk-host> <rubyfunk-probe> [port] | --read <stream.h265>"
 abs() { case $1 in /*) echo "$1" ;; *) echo "$PWD/$1" ;; esac; }
 plain() { sed -E 's/\x1b\[[0-9;]*m//g' "$1"; }
 sleep_s() { perl -e "select(undef,undef,undef,$1)"; }
@@ -29,20 +29,20 @@ session() {
     swiftc -O -o "$WORK/bars" "$HERE/../crates/host/pf-capture/examples/mac_hdr_bars.swift" \
         2>"$WORK/swiftc.log" || { echo "the bar pattern did not build: $WORK/swiftc.log"; exit 2; }
     for side in host probe; do
-        mkdir -p "$WORK/$side/config/punktfunk" "$WORK/$side/data" "$WORK/$side/state" \
+        mkdir -p "$WORK/$side/config/rubyfunk" "$WORK/$side/data" "$WORK/$side/state" \
             "$WORK/$side/cache" "$WORK/$side/tmp"
     done
     # Extend: the virtual display joins the desk and no other display changes.
     printf '{"version":1,"preset":"custom","topology":"extend"}\n' \
-        >"$WORK/host/config/punktfunk/display-settings.json"
+        >"$WORK/host/config/rubyfunk/display-settings.json"
     (
         cd "$WORK/host/tmp" || exit 2
-        export PUNKTFUNK_CONFIG_DIR="$WORK/host/config/punktfunk"
+        export RUBYFUNK_CONFIG_DIR="$WORK/host/config/rubyfunk"
         export XDG_CONFIG_HOME="$WORK/host/config" XDG_DATA_HOME="$WORK/host/data"
         export XDG_STATE_HOME="$WORK/host/state" XDG_CACHE_HOME="$WORK/host/cache"
-        export TMPDIR="$WORK/host/tmp" PUNKTFUNK_KWIN_VIRTUAL_PRIMARY=0
-        export PUNKTFUNK_AUDIO_OUTPUT_MODE=host_and_client RUST_LOG=info
-        exec "$host" punktfunk1-host --source virtual --port "$port" --seconds 30 \
+        export TMPDIR="$WORK/host/tmp" RUBYFUNK_KWIN_VIRTUAL_PRIMARY=0
+        export RUBYFUNK_AUDIO_OUTPUT_MODE=host_and_client RUST_LOG=info
+        exec "$host" rubyfunk1-host --source virtual --port "$port" --seconds 30 \
             --max-sessions 1 --allow-tofu --no-mdns
     ) >"$WORK/host.log" 2>&1 &
     hostpid=$!
@@ -56,7 +56,7 @@ session() {
         cd "$WORK/probe/tmp" || exit 2
         export XDG_CONFIG_HOME="$WORK/probe/config" XDG_DATA_HOME="$WORK/probe/data"
         export XDG_STATE_HOME="$WORK/probe/state" XDG_CACHE_HOME="$WORK/probe/cache"
-        export TMPDIR="$WORK/probe/tmp" RUST_LOG=info PUNKTFUNK_CLIENT_HDR=1
+        export TMPDIR="$WORK/probe/tmp" RUST_LOG=info RUBYFUNK_CLIENT_HDR=1
         exec "$probe" --connect "127.0.0.1:$port" --mode 1920x1080x60 --codec hevc --quit \
             --seconds 12 --out "$WORK/stream.h265"
     ) >"$WORK/probe.log" 2>&1

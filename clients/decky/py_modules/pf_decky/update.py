@@ -120,7 +120,7 @@ def _ssl_context() -> ssl.SSLContext:
 def _fetch_json(url: str, timeout: float = 8.0) -> dict:
     """Blocking HTTPS GET of a small JSON document (run in an executor)."""
     req = urllib.request.Request(
-        url, headers={"Accept": "application/json", "User-Agent": "punktfunk-decky"}
+        url, headers={"Accept": "application/json", "User-Agent": "rubyfunk-decky"}
     )
     with urllib.request.urlopen(req, timeout=timeout, context=_ssl_context()) as resp:
         return json.loads(resp.read().decode("utf-8", errors="replace"))
@@ -274,7 +274,7 @@ async def update_client() -> dict:
 
     * flatpak: ``flatpak update`` on the full ref, in the scope it is installed in.
     * native with the packaged root helper and the group opt-in: ``--apply-update``, which starts
-      the parameterless ``punktfunk-client-update.service`` through polkit. Nothing is passed in;
+      the parameterless ``rubyfunk-client-update.service`` through polkit. Nothing is passed in;
       the helper derives everything from root-owned state.
     * anything else (sysext, nix, a source build, no opt-in): ``manual`` with the command to run.
       :func:`check_update` reports the same, so the panel offers no button.

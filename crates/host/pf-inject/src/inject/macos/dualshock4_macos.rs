@@ -13,8 +13,8 @@ use crate::hid_user_device::{HidUserDevice, Identity};
 use crate::uhid_manager::{PadFeedback, PadProto, UhidManager};
 use anyhow::Result;
 use pf_driver_proto::gamepad::DEVTYPE_DUALSHOCK4;
-use punktfunk_core::input::GamepadFrame;
-use punktfunk_core::quic::{HidOutput, RichInput};
+use rubyfunk_core::input::GamepadFrame;
+use rubyfunk_core::quic::{HidOutput, RichInput};
 
 /// The identity of pad `index`: feature replies `0x12` (pairing MAC from `index`), `0x02` and
 /// `0xA3`.
@@ -27,7 +27,7 @@ pub(crate) fn identity(index: u8) -> Identity {
         ],
         ..Identity::of(
             DEVTYPE_DUALSHOCK4,
-            format!("punktfunk-ds4-{index}"),
+            format!("rubyfunk-ds4-{index}"),
             DS4_RDESC,
         )
     }

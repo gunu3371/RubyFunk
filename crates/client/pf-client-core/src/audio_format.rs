@@ -28,8 +28,8 @@ pub const AUDIO_FORMAT_LOSSLESS_1764: &str = "lossless1764";
 /// Values are shared verbatim with Apple `AudioFormatChoice` and Android `AUDIO_FORMAT_*`.
 /// A preset round-trips between the clients (`presets.rs`); a spelling mismatch is
 /// stored as-is and silently falls back to the global default. Change in lockstep with
-/// `clients/apple/Sources/PunktfunkShared/EffectiveSettings.swift` and
-/// `clients/android/app/src/main/kotlin/io/unom/punktfunk/Settings.kt`.
+/// `clients/apple/Sources/RubyFunkShared/EffectiveSettings.swift` and
+/// `clients/android/app/src/main/kotlin/io/github/gunu3371/rubyfunk/Settings.kt`.
 ///
 /// 16-bit is omitted at every rate: ~1.5 Mbps for what 256 kbps Opus already is.
 pub const AUDIO_FORMATS: &[(&str, crate::settings::Label)] = &[
@@ -68,7 +68,7 @@ pub const AUDIO_CHANNELS: &[(u8, crate::settings::Label)] = &[
 /// not 48 000/16 — any non-zero pair is the lossless plane. Unknown strings return `None`
 /// (do not fail the connect).
 pub fn audio_format_wire(setting: &str) -> Option<(u32, u8)> {
-    use punktfunk_core::audio::pcm::BITS_24;
+    use rubyfunk_core::audio::pcm::BITS_24;
     let rate_hz = match setting {
         AUDIO_FORMAT_LOSSLESS_441 => 44_100,
         AUDIO_FORMAT_LOSSLESS_48 => 48_000,
@@ -90,7 +90,7 @@ pub fn surround_over_limit(setting: &str, channels: u8) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use punktfunk_core::audio::pcm;
+    use rubyfunk_core::audio::pcm;
 
     /// A settled 1500-MTU QUIC datagram, the number the host's ladder test uses.
     const DGRAM: usize = 1400;

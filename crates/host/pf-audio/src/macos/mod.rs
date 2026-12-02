@@ -88,7 +88,7 @@ pub(super) fn per_session_sink_possible() -> bool {
 /// Apps record a capture device, and only an audio server plug-in can add one.
 pub(super) fn open_virtual_mic(_channels: u32) -> Result<Box<dyn VirtualMic>> {
     anyhow::bail!(
-        "open virtual mic: macOS needs the Punktfunk audio server plug-in, which this host does \
+        "open virtual mic: macOS needs the RubyFunk audio server plug-in, which this host does \
          not install yet"
     )
 }
@@ -236,7 +236,7 @@ impl TapCapturer {
         let watcher = {
             let (watch, id, hz) = (watch.clone(), tap.id, format.mSampleRate);
             std::thread::Builder::new()
-                .name("punktfunk-tapwatch".into())
+                .name("rubyfunk-tapwatch".into())
                 .spawn(move || watch_tap(&watch, id, hz, replay))
                 .context("spawn the process tap watcher")?
                 .thread()
@@ -646,7 +646,7 @@ impl Tap {
         unsafe {
             desc.setPrivate(true);
             desc.setMuteBehavior(mute);
-            desc.setName(&NSString::from_str("Punktfunk desktop audio"));
+            desc.setName(&NSString::from_str("RubyFunk desktop audio"));
         }
         // SAFETY: `UUID` returns the description's own non-null NSUUID.
         let uid = unsafe { desc.UUID() }.UUIDString().to_string();
@@ -682,7 +682,7 @@ impl Aggregate {
     fn create(tap_uids: &[&str]) -> Result<Aggregate> {
         static SEQ: AtomicU64 = AtomicU64::new(0);
         let uid = format!(
-            "io.unom.punktfunk.audio-tap-{}-{}",
+            "io.github.gunu3371.rubyfunk.audio-tap-{}-{}",
             std::process::id(),
             SEQ.fetch_add(1, Ordering::Relaxed)
         );
@@ -699,7 +699,7 @@ impl Aggregate {
                 .collect();
             let taps = NSArray::from_retained_slice(&sub_taps);
             let uid = NSString::from_str(&uid);
-            let name = NSString::from_str("Punktfunk desktop audio");
+            let name = NSString::from_str("RubyFunk desktop audio");
             let keys = [
                 key(kAudioAggregateDeviceUIDKey),
                 key(kAudioAggregateDeviceNameKey),

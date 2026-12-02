@@ -1,4 +1,4 @@
-// POST /api/v1/game/handoff — `punktfunk-host play` asks for a launch from inside the Steam entry
+// POST /api/v1/game/handoff — `rubyfunk-host play` asks for a launch from inside the Steam entry
 // a title was synced as, with the host's own token. The console never does, so it answers here
 // and never relays the call with the admin bearer. Wins over the `/api/**` catch-all by h3
 // route specificity.

@@ -92,7 +92,7 @@ pub fn input2_data(ev: &[u8]) -> &[u8] {
 }
 
 /// What a PlayStation pad's name ends in when its client may not move the pointer. Udev keeps
-/// libinput off that pad's touchpad (`60-punktfunk.rules`); games still read it.
+/// libinput off that pad's touchpad (`60-rubyfunk.rules`); games still read it.
 pub const GAMEPAD_ONLY_NAME: &str = " (gamepad only)";
 
 /// `name`, marked [`GAMEPAD_ONLY_NAME`] when `gamepad_only`.
@@ -237,7 +237,7 @@ impl UhidDevice {
             .custom_flags(libc::O_NONBLOCK)
             .open(UHID_PATH)
             .with_context(|| {
-                format!("open {UHID_PATH} (is the 60-punktfunk.rules uhid rule installed + are you in 'input'?)")
+                format!("open {UHID_PATH} (is the 60-rubyfunk.rules uhid rule installed + are you in 'input'?)")
             })?;
         let mut dev = UhidDevice {
             fd,

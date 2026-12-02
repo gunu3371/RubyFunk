@@ -1,7 +1,7 @@
 //! `display-disturb` — deterministic display-stack disturbance generator (Windows).
 //!
 //! Reproduces both stall classes of the vdisplay stall-immunity bench on demand (design:
-//! punktfunk-planning `design/vdisplay-disturbance-immunity.md`):
+//! rubyfunk-planning `design/vdisplay-disturbance-immunity.md`):
 //!
 //! * `ddc` — Class 2: DDC/CI traffic through the win32k → dxgkrnl → miniport I2C path, exactly
 //!   what Twinkle-Tray/PowerDisplay-class tools emit after every HPD blip (one VCP read ≈ 40 ms,

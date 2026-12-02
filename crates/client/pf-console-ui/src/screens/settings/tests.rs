@@ -501,15 +501,15 @@ pub(crate) fn fake_home() {
     HOME.get_or_init(|| {
         let dir = std::env::temp_dir().join(format!("pf-settings-test-{}", std::process::id()));
         let cfg = if cfg!(windows) {
-            dir.join("punktfunk")
+            dir.join("rubyfunk")
         } else {
-            dir.join(".config/punktfunk")
+            dir.join(".config/rubyfunk")
         };
         std::fs::create_dir_all(&cfg).unwrap();
         // SAFETY: runs at most once, inside `get_or_init` — concurrent `fake_home`
         // callers block until it returns, and nothing else in this binary mutates
         // this variable.
-        unsafe { std::env::set_var("PUNKTFUNK_CONFIG_DIR", &cfg) };
+        unsafe { std::env::set_var("RUBYFUNK_CONFIG_DIR", &cfg) };
         dir
     });
 }

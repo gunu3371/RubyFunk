@@ -10,7 +10,7 @@
 //! - `trust/<id>/`: the seat's trust copy ([`super::trust_copy`]).
 //! - `library/`: the box library ([`super::library_copy`]).
 //! - `seats/hosts/<id>/mgmt-token`: the token the box presents to that seat host's loopback
-//!   API. It belongs to the `punktfunk` user and not to the seat group, because every seat user
+//!   API. It belongs to the `rubyfunk` user and not to the seat group, because every seat user
 //!   is in that group.
 //!
 //! The ACLs that keep the games folder and the save exchanges writable are in [`super::acl`].
@@ -46,7 +46,7 @@ pub(super) fn games_dir(state: &Path) -> PathBuf {
     state.join("games")
 }
 
-/// The box's library, the door's `PUNKTFUNK_LIBRARY_DIR` (`punktfunk-door.service`).
+/// The box's library, the door's `RUBYFUNK_LIBRARY_DIR` (`rubyfunk-door.service`).
 pub(super) fn box_library_dir(state: &Path) -> PathBuf {
     state.join("library")
 }
@@ -71,10 +71,10 @@ pub(super) fn host_dir(state: &Path, id: &SeatId) -> PathBuf {
     hosts_dir(state).join(id.as_str())
 }
 
-/// The owner of a seat's token file: the `punktfunk` user's `(uid, gid)` when it exists, else
+/// The owner of a seat's token file: the `rubyfunk` user's `(uid, gid)` when it exists, else
 /// root, so the box host reads it as itself and no seat user can.
-pub(super) fn token_owner(punktfunk: Option<&Passwd>) -> (u32, u32) {
-    punktfunk.map_or((0, 0), |user| (user.uid, user.gid))
+pub(super) fn token_owner(rubyfunk: Option<&Passwd>) -> (u32, u32) {
+    rubyfunk.map_or((0, 0), |user| (user.uid, user.gid))
 }
 
 /// Writes `line` as the seat's token file, `0600` in a `0700` directory, both owned by `owner`.
@@ -157,7 +157,7 @@ fn check_owned(path: &Path, forbidden: u32) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Prepares the shared games library. It has the group `punktfunk-games`, is setgid, and has a
+/// Prepares the shared games library. It has the group `rubyfunk-games`, is setgid, and has a
 /// default ACL, so a file that one seat creates is writable by the other seats.
 ///
 /// Every seat writes in this tree, so root trusts no path in it. Each folder is opened through
@@ -377,13 +377,13 @@ mod tests {
     }
 
     #[test]
-    fn the_token_belongs_to_the_punktfunk_user_when_there_is_one() {
+    fn the_token_belongs_to_the_rubyfunk_user_when_there_is_one() {
         let user = Passwd {
-            name: "punktfunk".into(),
+            name: "rubyfunk".into(),
             uid: 972,
             gid: 969,
             gecos: String::new(),
-            home: PathBuf::from("/var/lib/punktfunk"),
+            home: PathBuf::from("/var/lib/rubyfunk"),
         };
         assert_eq!(token_owner(Some(&user)), (972, 969));
         assert_eq!(token_owner(None), (0, 0));
@@ -397,15 +397,15 @@ mod tests {
         let box_dir = temp.path();
         let me = std::fs::metadata(box_dir).unwrap();
         let owner = (me.uid(), me.gid());
-        write_host_token(box_dir, &id(), "PUNKTFUNK_MGMT_TOKEN=aa\n", owner).unwrap();
-        write_host_token(box_dir, &id(), "PUNKTFUNK_MGMT_TOKEN=bb\n", owner).unwrap();
+        write_host_token(box_dir, &id(), "RUBYFUNK_MGMT_TOKEN=aa\n", owner).unwrap();
+        write_host_token(box_dir, &id(), "RUBYFUNK_MGMT_TOKEN=bb\n", owner).unwrap();
         let dir = host_dir(box_dir, &id());
         assert_eq!(mode(&dir), 0o700);
         assert_eq!(mode(&hosts_dir(box_dir)), 0o711);
         assert_eq!(mode(&dir.join("mgmt-token")), 0o600);
         assert_eq!(
             std::fs::read_to_string(dir.join("mgmt-token")).unwrap(),
-            "PUNKTFUNK_MGMT_TOKEN=bb\n"
+            "RUBYFUNK_MGMT_TOKEN=bb\n"
         );
         assert!(!dir.join("mgmt-token.tmp").exists());
         remove_seat_dirs(box_dir, &id()).unwrap();

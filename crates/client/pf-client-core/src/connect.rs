@@ -11,8 +11,8 @@
 //! plans, spawns the session and re-exports every item here.
 
 use crate::trust::{same_pin, KnownHost, KnownHosts};
-use punktfunk_core::discovery::DiscoveredHost;
-use punktfunk_core::quic::v2::msg::ProfileUnlock;
+use rubyfunk_core::discovery::DiscoveredHost;
+use rubyfunk_core::quic::v2::msg::ProfileUnlock;
 
 /// The key a host's card, its presence and its connect go by: the pin, else `addr:port`, so
 /// unpinned records at two addresses never share one. A pinned-preset card's key is its host's
@@ -284,7 +284,7 @@ impl TrustRoute {
     pub fn offers_request(&self, host: &HostTarget) -> bool {
         let parses = host
             .pin()
-            .and_then(punktfunk_core::fp::parse_hex32)
+            .and_then(rubyfunk_core::fp::parse_hex32)
             .is_some();
         *self != TrustRoute::FingerprintChanged && parses
     }
@@ -362,7 +362,7 @@ pub fn exit_route(
     wake_armed: bool,
     log: Option<&str>,
 ) -> ExitRoute {
-    use punktfunk_core::reject::RejectReason;
+    use rubyfunk_core::reject::RejectReason;
     match outcome {
         ConnectOutcome::Ended(None) | ConnectOutcome::Cancelled => ExitRoute::Silent,
         ConnectOutcome::Ended(Some(reason)) => ExitRoute::Banner(reason.clone()),
@@ -732,7 +732,7 @@ pub enum ConnectOutcome {
     /// The host answered and refused, saying why. Never a wake.
     Refused {
         msg: String,
-        reason: punktfunk_core::reject::RejectReason,
+        reason: rubyfunk_core::reject::RejectReason,
     },
     /// No pin, or the pin no longer matches. Never retried silently.
     TrustRejected(String),
@@ -848,7 +848,7 @@ pub struct SessionError {
     pub trust_rejected: bool,
     /// The host's typed refusal (`"refused": "<token>"`). A token this build doesn't know
     /// reads as `None`, an untyped failure.
-    pub refused: Option<punktfunk_core::reject::RejectReason>,
+    pub refused: Option<rubyfunk_core::reject::RejectReason>,
 }
 
 #[cfg(test)]
@@ -875,7 +875,7 @@ pub(crate) mod tests {
     /// (2baeaf8, 75accd5, a2f891e).
     #[test]
     fn card_key_table() {
-        use punktfunk_core::discovery::DiscoveredHost;
+        use rubyfunk_core::discovery::DiscoveredHost;
         let (pin, other) = ("ab".repeat(32), "cd".repeat(32));
         let desk = host("Desk", "10.0.0.2", "1", &pin);
         let typed = host("Typed", "10.0.0.2", "2", "");
@@ -1025,7 +1025,7 @@ pub(crate) mod tests {
     /// refusal redials once, a locked profile prompts, and only an armed dial that failed wakes.
     #[test]
     fn exit_route_decides_once_for_every_shell() {
-        use punktfunk_core::reject::RejectReason as R;
+        use rubyfunk_core::reject::RejectReason as R;
         use ConnectOutcome as O;
         use ExitRoute::*;
         let refused = |reason| O::Refused {
@@ -1113,7 +1113,7 @@ pub(crate) mod tests {
         }
         assert_eq!(
             O::died_banner(1, Some("C:\\logs\\client.log")),
-            "The session didn't start (punktfunk-session exited with code 1). Check C:\\logs\\client.log."
+            "The session didn't start (rubyfunk-session exited with code 1). Check C:\\logs\\client.log."
         );
     }
 
@@ -1121,7 +1121,7 @@ pub(crate) mod tests {
     /// session exits. What a dial named is read at its own exit and at no later one.
     #[test]
     fn a_connect_attempt_reads_its_own_exit() {
-        use punktfunk_core::reject::RejectReason as R;
+        use rubyfunk_core::reject::RejectReason as R;
         use ExitRoute::*;
         let at = |fp: &str, addr: &str| HostTarget::typed("".into(), addr.into(), 9777).dialing(fp);
         let (a, b) = ("a".repeat(64), "b".repeat(64));
@@ -1196,7 +1196,7 @@ pub(crate) mod tests {
     #[test]
     fn an_unlock_dial_waits_for_its_desktop_and_knows_what_was_refused() {
         use crate::unlock::Pending;
-        use punktfunk_core::reject::RejectReason as R;
+        use rubyfunk_core::reject::RejectReason as R;
         let locked = ConnectOutcome::Refused {
             msg: "Wrong password.".into(),
             reason: R::ProfileLocked,
@@ -1231,7 +1231,7 @@ pub(crate) mod tests {
     /// GTK, then WinUI.
     #[test]
     fn connect_steps_table() {
-        use punktfunk_core::reject::RejectReason as R;
+        use rubyfunk_core::reject::RejectReason as R;
         use ExitRoute::*;
         let (pin, other) = ("ab".repeat(32), "cd".repeat(32));
         let desk = host("Desk", "10.0.0.2", "1", &pin);
@@ -1551,7 +1551,7 @@ pub(crate) mod tests {
     fn session_exits_classify_once() {
         use ConnectOutcome as O;
         // A contract line says more than a code.
-        use punktfunk_core::reject::RejectReason as R;
+        use rubyfunk_core::reject::RejectReason as R;
         let err = |msg: &str, trust_rejected, refused| SessionError {
             msg: msg.into(),
             trust_rejected,

@@ -24,7 +24,7 @@ use pf_console_ui::{
     Console, ConsoleBus, ConsoleCmd, ConsoleEntry, ConsoleHandles, ConsoleOptions, InputSource,
     Insets, Key, SnapshotStore, Viewport,
 };
-use punktfunk_core::config::GamepadPref;
+use rubyfunk_core::config::GamepadPref;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 

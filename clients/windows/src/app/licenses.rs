@@ -6,7 +6,7 @@ use pf_fluent::{Palette, Token};
 use pf_l10n::{client, desktop};
 use windows_reactor::*;
 
-/// punktfunk's own license (MIT OR Apache-2.0).
+/// rubyfunk's own license (MIT OR Apache-2.0).
 const APP_LICENSE: &str = concat!(
     include_str!("../../../../LICENSE-MIT"),
     "\n\n================================ Apache-2.0 ================================\n\n",
@@ -23,7 +23,7 @@ const THIRD_PARTY_NOTICES: &str = include_str!("../../THIRD-PARTY-NOTICES.txt");
 pub(crate) fn licenses_page(pal: &Palette) -> View {
     let app_card = card(
         vstack((
-            text("Punktfunk")
+            text("RubyFunk")
                 .font_size(15.0)
                 .font_weight(FontWeight::SEMI_BOLD),
             text(client::about_license_statement())
@@ -66,7 +66,7 @@ pub(crate) fn licenses_page(pal: &Palette) -> View {
 
     page(vec![
         page_header(client::about_licenses_title(), Vec::new()),
-        section(pal, "Punktfunk"),
+        section(pal, "RubyFunk"),
         app_card.into(),
         section(pal, desktop::desktop_licenses_section_bundled()),
         natives_card.into(),

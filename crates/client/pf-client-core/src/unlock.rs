@@ -9,7 +9,7 @@
 //! and nowhere else.
 
 use crate::profiles::{ChallengeNames, UnlockChallenge, UnlockNeed};
-use punktfunk_core::quic::v2::msg::{self, ProfileUnlock, Zeroizing};
+use rubyfunk_core::quic::v2::msg::{self, ProfileUnlock, Zeroizing};
 
 /// What a shell does before it dials a profile.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -113,10 +113,7 @@ impl<'a> DeviceKey<'a> {
     pub fn new(keys: &'a dyn DeviceKeys, box_fp: &[u8; 32], profile_id: &str) -> Option<Self> {
         is_profile_id(profile_id).then(|| DeviceKey {
             keys,
-            name: format!(
-                "punktfunk-unlock-{}-{profile_id}",
-                crate::trust::hex(box_fp)
-            ),
+            name: format!("rubyfunk-unlock-{}-{profile_id}", crate::trust::hex(box_fp)),
         })
     }
 
@@ -278,7 +275,7 @@ pub fn key_unlock(
     key: &DeviceKey,
 ) -> Option<ProfileUnlock> {
     let box_fp = api.pin?;
-    let device_fp = punktfunk_core::quic::endpoint::fingerprint_of_pem(&api.identity.0).ok()?;
+    let device_fp = rubyfunk_core::quic::endpoint::fingerprint_of_pem(&api.identity.0).ok()?;
     let challenge = crate::profiles::unlock_challenge(api, profile_id)
         .map_err(|e| tracing::info!(error = %e, "unlock challenge unavailable"))
         .ok()?;
@@ -359,7 +356,7 @@ mod tests {
     }
 
     fn calls(keys: &Fake) -> Vec<String> {
-        let name = format!("punktfunk-unlock-{}-9a3f1c2b7e40", "bb".repeat(32));
+        let name = format!("rubyfunk-unlock-{}-9a3f1c2b7e40", "bb".repeat(32));
         keys.calls
             .borrow()
             .iter()
@@ -566,10 +563,7 @@ mod tests {
         for (bad, line) in [
             ("", "Enter the password."),
             (long.as_str(), "That password is too long."),
-            (
-                "a\0b",
-                "That password has a character Punktfunk can't send.",
-            ),
+            ("a\0b", "That password has a character RubyFunk can't send."),
         ] {
             let got = prompt_unlock(pw(bad), true, Some(&key(&keys)));
             assert_eq!(got.err(), Some(line));
@@ -596,7 +590,7 @@ mod tests {
         assert_eq!(proof.secret.as_slice(), &[7; 256][..]);
         let signed = keys.signed.borrow();
         assert_eq!(
-            crate::trust::hex(&punktfunk_core::tls::cert_fingerprint(&signed)),
+            crate::trust::hex(&rubyfunk_core::tls::cert_fingerprint(&signed)),
             "31de46821f3058729b14c3585ad13159085ecb0d18c87194a34b1bddc8ddc31a"
         );
         assert_eq!(calls(&keys), ["sign K"]);
@@ -698,7 +692,7 @@ mod tests {
             let (device, host) = (b32(&case["device"]), b32(&case["box"]));
             let proof = key_proof((&challenge, &profile), &device, &host, &key(&keys));
             assert_eq!(proof.unwrap().kind, msg::UNLOCK_KEY_PROOF);
-            let signed = punktfunk_core::tls::cert_fingerprint(&keys.signed.borrow());
+            let signed = rubyfunk_core::tls::cert_fingerprint(&keys.signed.borrow());
             assert_eq!(
                 crate::trust::hex(&signed),
                 case["sha256"],
@@ -779,7 +773,7 @@ mod tests {
         let keys = Fake::default();
         assert_eq!(
             key(&keys).name(),
-            format!("punktfunk-unlock-{}-9a3f1c2b7e40", "bb".repeat(32))
+            format!("rubyfunk-unlock-{}-9a3f1c2b7e40", "bb".repeat(32))
         );
         let long = "a".repeat(65);
         for bad in ["", "../x", "kid desk", "k\u{e4}", long.as_str()] {

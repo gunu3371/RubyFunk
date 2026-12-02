@@ -25,7 +25,7 @@ use objc2_app_kit::{
 };
 use objc2_foundation::{NSArray, NSData, NSDictionary, NSString};
 
-use punktfunk_core::clipboard::CLIP_FETCH_CAP;
+use rubyfunk_core::clipboard::CLIP_FETCH_CAP;
 
 use super::macfmt::{self, Ledger};
 use super::{ClipEvent, PasteResponder, WIRE_PNG};
@@ -252,7 +252,7 @@ impl MacClipboard {
         let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
         let cw = Arc::clone(&current_wire);
         let join = std::thread::Builder::new()
-            .name("punktfunk-clipboard-mac".into())
+            .name("rubyfunk-clipboard-mac".into())
             .spawn(move || run(board, cmd_rx, clip_tx, cw, ready_tx))
             .context("spawn macOS clipboard thread")?;
         match tokio::time::timeout(Duration::from_secs(3), ready_rx).await {
@@ -410,7 +410,7 @@ mod tests {
     fn private_name() -> String {
         static N: AtomicU32 = AtomicU32::new(0);
         format!(
-            "io.unom.punktfunk.clipboard-test.{}.{}",
+            "io.github.gunu3371.rubyfunk.clipboard-test.{}.{}",
             std::process::id(),
             N.fetch_add(1, Ordering::Relaxed)
         )

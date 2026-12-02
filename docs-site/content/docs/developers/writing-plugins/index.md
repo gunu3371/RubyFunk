@@ -1,12 +1,12 @@
 ---
 title: Writing plugins
-description: Build a host plugin with @punktfunk/plugin-kit — what a plugin is, a minimal library source, testing it on a host and publishing it.
+description: Build a host plugin with @rubyfunk/plugin-kit — what a plugin is, a minimal library source, testing it on a host and publishing it.
 ---
 
 A plugin is an npm package that the host's plugin runner loads and supervises. Take one from an
 empty folder to a package operators install from the console. Most plugins are library sources,
-like [`punktfunk-plugin-steam`](https://git.unom.io/unom/punktfunk-plugin-steam);
-[`punktfunk-plugin-rom-manager`](https://git.unom.io/unom/punktfunk-plugin-rom-manager) also has
+like [`rubyfunk-plugin-steam`](https://git.unom.io/unom/punktfunk-plugin-steam);
+[`rubyfunk-plugin-rom-manager`](https://git.unom.io/unom/punktfunk-plugin-rom-manager) also has
 its own console page.
 
 | A plugin can | How |
@@ -16,7 +16,7 @@ its own console page.
 | Add a page to the console, or a tab to each game's page | [Recipes](/docs/developers/writing-plugins/recipes) |
 | Do work before a game starts | [Hold a launch](/docs/developers/writing-plugins/recipes#hold-a-launch) |
 | Download titles on demand | [Install a title](/docs/developers/writing-plugins/recipes#install-a-title) |
-| React to host events | `definePlugin` from `@punktfunk/host` |
+| React to host events | `definePlugin` from `@rubyfunk/host` |
 
 ## How a plugin runs
 
@@ -25,9 +25,9 @@ graph LR
   RUN[Runner] --> P[Your plugin<br/>in a sandbox] -->|own token| API[Host API] --> LIB[Game library]
 ```
 
-The runner (`punktfunk-scripting`) starts every package listed in `<config>/plugins/package.json`
-whose name is `@<scope>/plugin-*` or `punktfunk-plugin-*`. `<config>` is `~/.config/punktfunk` on
-Linux and `%ProgramData%\punktfunk` on Windows.
+The runner (`rubyfunk-scripting`) starts every package listed in `<config>/plugins/package.json`
+whose name is `@<scope>/plugin-*` or `rubyfunk-plugin-*`. `<config>` is `~/.config/rubyfunk` on
+Linux and `%ProgramData%\rubyfunk` on Windows.
 
 - It imports the package's `module` (else `main`) entry. The default export must be a plugin
   definition.
@@ -41,7 +41,7 @@ Linux and `%ProgramData%\punktfunk` on Windows.
 
 | | Linux | Windows |
 |---|---|---|
-| Isolation | One bubblewrap sandbox per plugin, with its own PID namespace | One AppContainer per plugin, `punktfunk.plugin.<id>`, under the runner's `NT AUTHORITY\LocalService` account |
+| Isolation | One bubblewrap sandbox per plugin, with its own PID namespace | One AppContainer per plugin, `rubyfunk.plugin.<id>`, under the runner's `NT AUTHORITY\LocalService` account |
 | Files | `/usr`, its own code, its state dir, the manifest's paths and the operator's grants | Program Files, its own code, its state dir, the manifest's paths and the operator's grants; user profiles are closed |
 | Network | None unless the manifest sets `network`; on this computer only the ports the operator allowed | None unless the manifest sets `network`; never loopback |
 | Host API | A socket the runner forwards; `connect()` finds it | A named pipe per plugin; `connect()` finds it |
@@ -51,7 +51,7 @@ What a plugin may touch is declared up front, in its
 
 ## A minimal library plugin
 
-`@punktfunk/plugin-kit/library` supplies everything except the scan: the sync loop, file watching,
+`@rubyfunk/plugin-kit/library` supplies everything except the scan: the sync loop, file watching,
 the console settings form and the CLI. Four files:
 
 ```json title="package.json"
@@ -60,18 +60,18 @@ the console settings form and the CLI. Four files:
   "version": "0.1.0",
   "type": "module",
   "module": "./dist/index.js",
-  "bin": { "punktfunk-plugin-hello": "./dist/cli.js" },
+  "bin": { "rubyfunk-plugin-hello": "./dist/cli.js" },
   "files": ["dist"],
   "scripts": {
-    "build": "bun build src/index.ts src/cli.ts --target=bun --outdir dist --external effect --external '@punktfunk/*'",
+    "build": "bun build src/index.ts src/cli.ts --target=bun --outdir dist --external effect --external '@rubyfunk/*'",
     "test": "bun test"
   },
   "dependencies": {
-    "@punktfunk/host": "^0.6.0",
-    "@punktfunk/plugin-kit": "^0.16.0",
+    "@rubyfunk/host": "^0.6.0",
+    "@rubyfunk/plugin-kit": "^0.16.0",
     "effect": "4.0.1"
   },
-  "punktfunk": {
+  "rubyfunk": {
     "schema": 1,
     "id": "hello",
     "reads": ["~/.local/share/hello"],
@@ -87,7 +87,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { Effect, Schema } from "effect";
-import { defineLibraryPlugin } from "@punktfunk/plugin-kit/library";
+import { defineLibraryPlugin } from "@rubyfunk/plugin-kit/library";
 
 const dir = () => path.join(os.homedir(), ".local/share/hello");
 const db = () => path.join(dir(), "games.json");
@@ -120,7 +120,7 @@ import { plugin } from "./plugin.js";
 await plugin.cli();
 ```
 
-Before `bun install`, add `@punktfunk:registry=https://git.unom.io/api/packages/unom/npm/` to
+Before `bun install`, add `@rubyfunk:registry=https://git.unom.io/api/packages/unom/npm/` to
 `.npmrc`.
 
 ### What happens with it
@@ -136,7 +136,7 @@ graph LR
 - The plugin never starts a game. The host builds the command itself, from the `exec` template
   the manifest declared and the values the entry supplies.
 - Other `launch` kinds cover the common launchers; the table is on `LaunchSpec` in
-  [`plugin-kit/src/wire.ts`](https://git.unom.io/unom/punktfunk/src/branch/main/plugin-kit/src/wire.ts).
+  [`plugin-kit/src/wire.ts`](https://github.com/gunu3371/RubyFunk/blob/main/plugin-kit/src/wire.ts).
 - Add `detect: { install_dir }` to a title whose launch hands off and exits, so the host can
   still tell when the game quits.
 
@@ -154,12 +154,12 @@ On a Linux host, install the packed tarball like any plugin. `plugins add` resta
 
 ```sh
 bun run build && bun pm pack --destination /tmp/pf-dev
-punktfunk-host plugins add /tmp/pf-dev/you-plugin-hello-0.1.0.tgz --allow-public-registry
-journalctl --user -u punktfunk-scripting -f
-punktfunk-host plugins remove @you/plugin-hello   # when you're done
+rubyfunk-host plugins add /tmp/pf-dev/you-plugin-hello-0.1.0.tgz --allow-public-registry
+journalctl --user -u rubyfunk-scripting -f
+rubyfunk-host plugins remove @you/plugin-hello   # when you're done
 ```
 
-Any package outside the `@punktfunk` scope needs `--allow-public-registry`.
+Any package outside the `@rubyfunk` scope needs `--allow-public-registry`.
 
 Before a release, guard your title ids. With the previous version installed,
 `bun src/cli.ts parity --snapshot before.json` records what the host lists for your source;
@@ -171,10 +171,10 @@ non-zero on any change. A changed id breaks pins and art caches on every client.
 1. Publish under a scoped name, `@<scope>/plugin-<id>`, to an HTTPS npm registry. The
    first-party repos publish from CI on a `v*` tag with `bun publish`.
 2. From the public npm registry, operators can install it by name:
-   `punktfunk-host plugins add @<scope>/plugin-<id> --allow-public-registry`. The console shows
+   `rubyfunk-host plugins add @<scope>/plugin-<id> --allow-public-registry`. The console shows
    it as **Installed via CLI**.
 3. To appear under **Browse** as **Verified**, open a pull request against
-   [`punktfunk-plugin-index`](https://git.unom.io/unom/punktfunk-plugin-index): add an entry to
+   [`rubyfunk-plugin-index`](https://git.unom.io/unom/punktfunk-plugin-index): add an entry to
    `v1/index.json` pinning the exact `version` and the registry's `integrity` hash, then run
    `bun run validate`. unom reviews that tarball; each new version is a new pull request.
 4. To run your own catalog, serve an `index.json` in the same format over HTTPS, with its ed25519

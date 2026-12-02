@@ -26,7 +26,7 @@ graph TD
 - **A bug** reported on improve unom gets its tracker issue by itself
   ([Reporting an Issue](/docs/report-an-issue)).
 - **A new player-facing setting** needs the maintainer's yes first
-  ([docs/settings.md](https://git.unom.io/unom/punktfunk/src/branch/main/docs/settings.md)).
+  ([docs/settings.md](https://github.com/gunu3371/RubyFunk/blob/main/docs/settings.md)).
 - **A security report** goes to **security@punktfunk.com**, never to an issue.
 
 ## Git hooks
@@ -86,10 +86,10 @@ These are checked in, and CI fails when the committed copy drifts:
 
 | File | Regenerate |
 |---|---|
-| `include/punktfunk_core.h`, `include/punktfunk_console.h` | `cargo run -p gen-headers` |
-| `api/openapi.json` | `cargo run -p punktfunk-host -- openapi > api/openapi.json` |
+| `include/rubyfunk_core.h`, `include/rubyfunk_console.h` | `cargo run -p gen-headers` |
+| `api/openapi.json` | `cargo run -p rubyfunk-host -- openapi > api/openapi.json` |
 | `docs-site/public/openapi.json` | `cp api/openapi.json docs-site/public/openapi.json` |
-| `sdk/src/gen/punktfunk.ts` | `cd sdk && bun run gen` |
+| `sdk/src/gen/rubyfunk.ts` | `cd sdk && bun run gen` |
 | `docs-site/src/data/platforms.json` | `cp packaging/platforms.json docs-site/src/data/platforms.json` |
 | `THIRD-PARTY-NOTICES.txt` (and the clients' copies) | `bash scripts/gen-third-party-notices.sh` |
 | `web/bun.nix`, `sdk/bun.nix` | `sh scripts/ci/check-bun-nix.sh --fix` |
@@ -108,24 +108,24 @@ Every user-facing fact has one home, and everything else links to it:
 |---|---|---|
 | [docs-site](https://docs.punktfunk.unom.io) (`docs-site/content/`) | Every user-facing fact: install, config, features, troubleshooting | Design rationale |
 | READMEs | Build notes, traps, and links into the docs | User walkthroughs |
-| [punktfunk.unom.io](https://punktfunk.unom.io) (separate repo) | Marketing, downloads, blog | Instructions |
+| [rubyfunk.unom.io](https://punktfunk.unom.io) (separate repo) | Marketing, downloads, blog | Instructions |
 
 When a change moves a user-facing fact, update the page that owns it in the same pull request. How
 to write a page, diagrams included:
-[docs/writing.md §4c](https://git.unom.io/unom/punktfunk/src/branch/main/docs/writing.md#4c-docs-pages).
+[docs/writing.md §4c](https://github.com/gunu3371/RubyFunk/blob/main/docs/writing.md#4c-docs-pages).
 
 CI checks the textual half:
 
-- `check-docs-drift.sh`: the OpenAPI and `platforms.json` snapshots, the `PUNKTFUNK_*` and
+- `check-docs-drift.sh`: the OpenAPI and `platforms.json` snapshots, the `RUBYFUNK_*` and
   `PFVD_*` names the docs mention, and the host commands in [Host CLI](/docs/host-cli).
 - `check-docs-links.sh`: page links, heading anchors and relative file links.
 
-A new `PUNKTFUNK_*` or `PFVD_*` variable needs a docs mention, or a line in
+A new `RUBYFUNK_*` or `PFVD_*` variable needs a docs mention, or a line in
 `scripts/ci/docs-undocumented-env-baseline.txt` in the same commit.
 
 ## Writing rules
 
-[docs/writing.md](https://git.unom.io/unom/punktfunk/src/branch/main/docs/writing.md) is the house
+[docs/writing.md](https://github.com/gunu3371/RubyFunk/blob/main/docs/writing.md) is the house
 style for commits and the pull-request title (§1), the changelog (§2), comments (§3), error messages
 (§4) and docs pages (§4c), with a checklist for every pull request (§5).
 `scripts/ci/check-writing.sh` enforces the lengths and fails the pull request.
@@ -136,4 +136,4 @@ A commit subject is `type(scope): summary`: imperative, at most 72 characters, o
 
 Contributions are licensed MIT OR Apache-2.0 (inbound = outbound), copyleft code is never pasted,
 and every dependency must be permissive. The terms:
-[CONTRIBUTING.md](https://git.unom.io/unom/punktfunk/src/branch/main/CONTRIBUTING.md#licensing-of-contributions-inbound--outbound).
+[CONTRIBUTING.md](https://github.com/gunu3371/RubyFunk/blob/main/CONTRIBUTING.md#licensing-of-contributions-inbound--outbound).

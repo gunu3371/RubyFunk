@@ -26,8 +26,8 @@ In the console, open **Automation** → **Add hook**, pick the event under **Whe
 matches a whole domain) and **Run a command** or **Call a webhook** under **Then**. **Only for a
 specific client or game** narrows it. **Save** asks for the console password.
 
-The console writes `~/.config/punktfunk/hooks.json` (Windows:
-`%ProgramData%\punktfunk\hooks.json`). You can edit that file by hand or `PUT` it to
+The console writes `~/.config/rubyfunk/hooks.json` (Windows:
+`%ProgramData%\rubyfunk\hooks.json`). You can edit that file by hand or `PUT` it to
 `/api/v1/hooks`; changes apply from the next event.
 
 The console sets no hooks for a profile on an existing account, on Linux and Windows: its hooks
@@ -37,13 +37,13 @@ didn't set.
 ```json
 {
   "hooks": [
-    { "on": "stream.started", "run": "/home/me/.config/punktfunk/scripts/on-stream.sh" },
+    { "on": "stream.started", "run": "/home/me/.config/rubyfunk/scripts/on-stream.sh" },
     { "on": "client.connected",
       "filter": { "fingerprint": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08" },
       "run": "kscreen-doctor output.HDMI-A-1.mode.3840x2160@60" },
     { "on": "pairing.pending",
       "webhook": "https://ha.local/api/webhook/punktfunk",
-      "hmac_secret_file": "/home/me/.config/punktfunk/webhook-secret" }
+      "hmac_secret_file": "/home/me/.config/rubyfunk/webhook-secret" }
   ]
 }
 ```
@@ -58,7 +58,7 @@ didn't set.
 | `debounce_ms` | Minimum gap between firings of this hook. Default 0. |
 | `hold` | Only with `on: game.launching` or `on: host.sleeping`: the launch or the sleep waits for this hook, up to `timeout_s`. |
 | `elevated` | Windows: runs `run` as administrator. See [Run as administrator](#run-as-administrator). |
-| `hmac_secret_file` | Signs webhooks with `X-Punktfunk-Signature: sha256=<hex HMAC-SHA256 of the body>`. |
+| `hmac_secret_file` | Signs webhooks with `X-RubyFunk-Signature: sha256=<hex HMAC-SHA256 of the body>`. |
 
 Filter on `fingerprint`, not `client`: names aren't unique and change on rename. The console's
 device picker stores the fingerprint; `GET /api/v1/clients` lists both.
@@ -96,7 +96,7 @@ signed-in user's full administrator rights, without a UAC prompt. Turn it on onc
 an administrator PowerShell:
 
 ```powershell
-punktfunk-host hooks elevated on
+rubyfunk-host hooks elevated on
 ```
 
 Until then the console can't save an elevated hook, and the host skips one written by hand: the
@@ -107,7 +107,7 @@ On Linux, give the script its own sudoers rule and run it with `sudo -n`, which 
 instead of waiting for a password. Keep the script owned by root: whoever can edit it runs as root.
 
 ```sh
-# sudo visudo -f /etc/sudoers.d/punktfunk
+# sudo visudo -f /etc/sudoers.d/rubyfunk
 me ALL=(root) NOPASSWD: /usr/local/bin/tv-hdr.sh
 ```
 
@@ -115,7 +115,7 @@ The hook's `run` is then `sudo -n /usr/local/bin/tv-hdr.sh`.
 
 ### Webhooks
 
-The host POSTs the event JSON with verified TLS, follows no redirects and sends no Punktfunk
+The host POSTs the event JSON with verified TLS, follows no redirects and sends no RubyFunk
 credentials. A webhook can't point at `localhost`, a loopback or a link-local address; use `run`
 for a receiver on the host itself. LAN addresses and hostnames are fine.
 
@@ -125,7 +125,7 @@ With `hmac_secret_file` set, the host signs every POST, and skips it if it can't
 ```python
 import hmac, hashlib
 expected = "sha256=" + hmac.new(secret, body, hashlib.sha256).hexdigest()
-ok = hmac.compare_digest(request.headers["X-Punktfunk-Signature"], expected)
+ok = hmac.compare_digest(request.headers["X-RubyFunk-Signature"], expected)
 ```
 
 ### Hold the launch
@@ -138,7 +138,7 @@ own. A launch at the desk is held the same way.
 
 ```json
 { "on": "game.launching", "filter": { "preset": "Docked" }, "hold": true, "timeout_s": 20,
-  "run": "/home/me/.config/punktfunk/scripts/tv-profile.sh" }
+  "run": "/home/me/.config/rubyfunk/scripts/tv-profile.sh" }
 ```
 
 Plugins hold the same stage: see [Plugin recipes](/docs/developers/writing-plugins/recipes#hold-a-launch).
@@ -155,7 +155,7 @@ This hook ends the stream and releases a screen
 
 ```json
 { "on": "host.sleeping", "hold": true,
-  "run": "punktfunk-host ctl stop-session && punktfunk-host ctl display release" }
+  "run": "rubyfunk-host ctl stop-session && rubyfunk-host ctl display release" }
 ```
 
 The operating system limits the wait. Past it the machine sleeps anyway, and the hook finishes
@@ -171,7 +171,7 @@ after the wake.
 
 One invalid entry disables every hook: the log says `hooks.json invalid — hooks disabled until
 fixed` and names the entry. Read it on the console's **Troubleshooting** page or with
-`journalctl --user -u punktfunk-host`. Log lines name a hook by its program or the webhook's
+`journalctl --user -u rubyfunk-host`. Log lines name a hook by its program or the webhook's
 `scheme://host`, never its arguments or URL path. A `client` filter that never matches is logged
 with the name the event carried.
 
@@ -185,7 +185,7 @@ console's Library form keeps prep steps but can't edit them. A game started at t
 prep steps belong to a stream.
 
 Every step gets the session's mode: `PF_STREAM_WIDTH`, `PF_STREAM_HEIGHT`, `PF_STREAM_REFRESH`,
-`PF_STREAM_HDR` (`1` / `0`), plus `PF_APP_ID` (a Punktfunk client's launch) or `PF_APP_TITLE`
+`PF_STREAM_HDR` (`1` / `0`), plus `PF_APP_ID` (a RubyFunk client's launch) or `PF_APP_TITLE`
 (Moonlight), and `PF_PRESET_ID` / `PF_PRESET_NAME` when the device streamed with a preset. `undo` sees the same values as its `do`, so one entry serves every device.
 A device names its own presets, so `PF_PRESET_ID` and `PF_PRESET_NAME` hold its text: quote them,
 and never build a command line from them.
@@ -197,8 +197,8 @@ An `apps.json` entry; the `prep` array is the same in `library.json`:
 ```json
 { "id": 2, "title": "Cyberpunk 2077", "cmd": "steam -applaunch 1091500",
   "prep": [
-    { "do":   "/home/me/.config/punktfunk/scripts/mode.sh do",
-      "undo": "/home/me/.config/punktfunk/scripts/mode.sh undo" }
+    { "do":   "/home/me/.config/rubyfunk/scripts/mode.sh do",
+      "undo": "/home/me/.config/rubyfunk/scripts/mode.sh undo" }
   ] }
 ```
 

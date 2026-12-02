@@ -21,7 +21,7 @@ the PIN. Any other device is refused, or asked for the PIN when the profile has 
 placed or played, the door and a seat host alike. A wake, the picker (`enumerate`), a
 device's library read as a profile (`as=`, answered as an unknown id), the door's forwarding
 of a device's own play, and a GameStream launch or resume (as the owner) ask it too.
-A session, Punktfunk or GameStream, whose device stops being admitted ends within a second.
+A session, RubyFunk or GameStream, whose device stops being admitted ends within a second.
 On a door a Moonlight device is paired with the owner's host: adding one to a list asks that
 host's `GET /clients`.
 
@@ -39,7 +39,7 @@ ten wrong PINs double that window, up to a day (`pin_misses` in the file counts 
 PIN or a new PIN puts it back. A device's waits live in memory; a profile's count is its
 `wrong_pins`, unix seconds, in the file, so a restart clears none. A try counts there before its hash runs and is taken back when right. A right PIN
 makes the device present, or `stay` when the message asks. Each try writes one line under
-`punktfunk::audit`, never the PIN.
+`rubyfunk::audit`, never the PIN.
 
 ## The key
 
@@ -62,7 +62,7 @@ and stays until signed out; signing it out drops them too.
 ## A seat host
 
 A seat host reads the box's file, read only, and never takes a PIN or a key proof. A Windows seat
-reads it from `PUNKTFUNK_TRUST_DIR`. A Linux seat reads the
+reads it from `RUBYFUNK_TRUST_DIR`. A Linux seat reads the
 [trust copy](/docs/developers/multi-seat-contract/linux#the-trust-copy), which holds its
 profile's lock with no PIN; a locked profile's seat gets only the pairing records its lock
 admits, as a person's row does, and the owner's row follows the owner's lock. A lock file
@@ -81,6 +81,6 @@ no `as` a device isn't let in. A device that isn't the person, an open profile, 
 its PIN and the owner's id answer 403 `profile_change_not_allowed`; an unknown id 404
 `profile_unknown`. Art picks stay off: the host fetches a pick's URL itself. Asked on every
 call. The box's own host decides, the door on a door: it passes the call to the owner's host,
-which writes the library, carrying `X-Punktfunk-Person` beside `X-Punktfunk-Device`. That host
+which writes the library, carrying `X-RubyFunk-Person` beside `X-RubyFunk-Device`. That host
 honours it only with its admin token, on these routes, for the profile `as` names and never
 the owner, and needs no pairing record for the device. Any other seat host decides nothing.

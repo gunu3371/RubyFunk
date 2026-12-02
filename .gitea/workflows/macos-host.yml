@@ -1,10 +1,10 @@
 # The macOS host on the self-hosted `macos-arm64` runner (home-mac-mini-1;
 # scripts/ci/setup-macos-runner.sh), in dependency order:
 #
-#   check    — `punktfunk-host` compiles for Apple silicon, and the installer engine's and the menu
+#   check    — `rubyfunk-host` compiles for Apple silicon, and the installer engine's and the menu
 #              bar UI's tests pass. Pushes and pull requests.
 #   package  — needs: check. The release build, the web console and runner payloads, the menu bar
-#              UI, "Punktfunk Host.app" and its disk image (packaging/macos/README.md). Never on a
+#              UI, "RubyFunk Host.app" and its disk image (packaging/macos/README.md). Never on a
 #              pull request. A stable tag, or a dispatch with `dmg`, signs with Developer ID,
 #              notarizes and publishes the image as apple.yml's `distribute` does the client's;
 #              any other push builds an ad hoc image, checks it and drops it.
@@ -27,10 +27,10 @@ on:
     branches: [main]
     paths:
       - '.cargo/**'
-      - 'crates/client/punktfunk-ffi/**'
+      - 'crates/client/rubyfunk-ffi/**'
       - 'crates/codec/pf-bitstream/**'
       - 'crates/core/pf-update-check/**'
-      - 'crates/core/punktfunk-core/**'
+      - 'crates/core/rubyfunk-core/**'
       - 'l10n/**'
       - 'crates/host/pf-audio/**'
       - 'crates/host/pf-capture/**'
@@ -49,8 +49,8 @@ on:
       - 'crates/host/pf-vdisplay/**'
       - 'crates/host/pf-win-display/**'
       - 'crates/host/pf-zerocopy/**'
-      - 'crates/host/punktfunk-host/**'
-      - 'crates/install/punktfunk-setup/**'
+      - 'crates/host/rubyfunk-host/**'
+      - 'crates/install/rubyfunk-setup/**'
       - 'packaging/macos/**'
       - 'web/**'
       - 'sdk/**'
@@ -74,10 +74,10 @@ on:
   pull_request:
     paths:
       - '.cargo/**'
-      - 'crates/client/punktfunk-ffi/**'
+      - 'crates/client/rubyfunk-ffi/**'
       - 'crates/codec/pf-bitstream/**'
       - 'crates/core/pf-update-check/**'
-      - 'crates/core/punktfunk-core/**'
+      - 'crates/core/rubyfunk-core/**'
       - 'l10n/**'
       - 'crates/host/pf-audio/**'
       - 'crates/host/pf-capture/**'
@@ -96,8 +96,8 @@ on:
       - 'crates/host/pf-vdisplay/**'
       - 'crates/host/pf-win-display/**'
       - 'crates/host/pf-zerocopy/**'
-      - 'crates/host/punktfunk-host/**'
-      - 'crates/install/punktfunk-setup/**'
+      - 'crates/host/rubyfunk-host/**'
+      - 'crates/install/rubyfunk-setup/**'
       - 'packaging/macos/**'
       - 'web/**'
       - 'sdk/**'
@@ -185,14 +185,14 @@ jobs:
       # `check`, not `clippy`, and no `-D warnings`: the graph carries code that is dead on macOS
       # (`pf-encode::vbv_frames_env`, the `hidout` sink in `native/input.rs`). Failing the gate on
       # that would only teach people to ignore it. This asks one question — does it compile.
-      - name: Check (punktfunk-host, default features)
-        run: cargo check -p punktfunk-host --locked
+      - name: Check (rubyfunk-host, default features)
+        run: cargo check -p rubyfunk-host --locked
 
       # Tests, not `check`: the installer engine promises the whole flow is reviewable off-box
       # (design/installer-v2.md D9), and that only stays true while facts/plan take no unix-only
       # type. This runner is what enforces it — the suite is pure and needs no Linux.
-      - name: Test (punktfunk-setup, the installer engine)
-        run: cargo test -p punktfunk-setup --locked
+      - name: Test (rubyfunk-setup, the installer engine)
+        run: cargo test -p rubyfunk-setup --locked
 
       # The menu bar UI's strings, library and tests. xcstringstool ships with Xcode only.
       - name: Select release Xcode
@@ -289,8 +289,8 @@ jobs:
 
       - name: Build the host (release)
         env:
-          PUNKTFUNK_BUILD_VERSION: ${{ env.VERSION }}
-        run: cargo build --release -p punktfunk-host --locked
+          RUBYFUNK_BUILD_VERSION: ${{ env.VERSION }}
+        run: cargo build --release -p rubyfunk-host --locked
 
       - name: bun, the web console and the plugin runner
         run: |
@@ -315,7 +315,7 @@ jobs:
             export PF_IDENTITY=-
           fi
           APP="$(DEVELOPER_DIR="$XCODE_DEV_DIR" sh packaging/macos/bundle.sh \
-            -b "$CARGO_TARGET_DIR/release/punktfunk-host" -v "$VERSION" -o "$RUNNER_TEMP/dist" \
+            -b "$CARGO_TARGET_DIR/release/rubyfunk-host" -v "$VERSION" -o "$RUNNER_TEMP/dist" \
             -u "$BUN" -w "$RUNNER_TEMP/payloads")"
           echo "APP=$APP" >> "$GITHUB_ENV"
           echo "IDENTITY=$PF_IDENTITY" >> "$GITHUB_ENV"
@@ -324,11 +324,11 @@ jobs:
       # entitlements, bun's JIT entitlements hold, and the console boots on the bundled bun.
       - name: Smoke the bundle
         run: |
-          "$APP/Contents/MacOS/punktfunk-host" --version
+          "$APP/Contents/MacOS/rubyfunk-host" --version
           "$APP/Contents/Helpers/bun" --version
           "$APP/Contents/Helpers/bun" -e 'let s = 0; for (let i = 0; i < 1e8; i++) s += i % 7; console.log(s)'
           mkdir -p "$RUNNER_TEMP/web-smoke"
-          PORT=3019 HOST=127.0.0.1 PUNKTFUNK_UI_PASSWORD=ci PUNKTFUNK_CONFIG_DIR="$RUNNER_TEMP/web-smoke" \
+          PORT=3019 HOST=127.0.0.1 RUBYFUNK_UI_PASSWORD=ci RUBYFUNK_CONFIG_DIR="$RUNNER_TEMP/web-smoke" \
             "$APP/Contents/Helpers/bun" "$APP/Contents/Resources/web/.output/server/index.mjs" &
           NP=$!; sleep 4
           code=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:3019/login || echo 000)
@@ -375,7 +375,7 @@ jobs:
         run: |
           . scripts/ci/gitea-release.sh
           RID=$(ensure_release "$GITHUB_REF_NAME" "$GITHUB_REF_NAME" auto)
-          upsert_asset "$RID" "$DMG" "Punktfunk-Host-$VERSION.dmg"
+          upsert_asset "$RID" "$DMG" "RubyFunk-Host-$VERSION.dmg"
 
       # As apple.yml: a tag fills the immutable versioned path and latest/, a dispatch canary/.
       - name: Publish the image to the generic registry
@@ -383,7 +383,7 @@ jobs:
         env:
           REGISTRY_TOKEN: ${{ secrets.REGISTRY_TOKEN }}
         run: |
-          BASE="https://git.unom.io/api/packages/unom/generic/punktfunk-host-macos"
+          BASE="https://git.unom.io/api/packages/unom/generic/rubyfunk-host-macos"
           put() {
             code=$(curl -sS -o /dev/null -w '%{http_code}' --user "enricobuehler:$REGISTRY_TOKEN" --upload-file "$1" "$2")
             case "$code" in
@@ -392,11 +392,11 @@ jobs:
             esac
           }
           case "$GITHUB_REF" in
-            refs/tags/v*) put "$DMG" "$BASE/$VERSION/Punktfunk-Host-$VERSION.dmg"; ALIAS=latest ;;
+            refs/tags/v*) put "$DMG" "$BASE/$VERSION/RubyFunk-Host-$VERSION.dmg"; ALIAS=latest ;;
             *) ALIAS=canary ;;
           esac
-          curl -sS -o /dev/null --user "enricobuehler:$REGISTRY_TOKEN" -X DELETE "$BASE/$ALIAS/Punktfunk-Host.dmg" || true
-          put "$DMG" "$BASE/$ALIAS/Punktfunk-Host.dmg"
+          curl -sS -o /dev/null --user "enricobuehler:$REGISTRY_TOKEN" -X DELETE "$BASE/$ALIAS/RubyFunk-Host.dmg" || true
+          put "$DMG" "$BASE/$ALIAS/RubyFunk-Host.dmg"
 
       - name: Drop the signing inputs
         if: always()

@@ -8,7 +8,7 @@
 //! It runs ON the capture thread. The presentation restart is capture-thread-owned; the encoder
 //! reset belongs to the stream loop, which polls for it and reports back. An `Encoder`
 //! episode is proven by access units, every other class by new source frames. The host's
-//! pipeline rebuild (punktfunk-host's `MAX_CAPTURE_REBUILDS`) is the rung above `Failed`.
+//! pipeline rebuild (rubyfunk-host's `MAX_CAPTURE_REBUILDS`) is the rung above `Failed`.
 
 use std::time::{Duration, Instant};
 

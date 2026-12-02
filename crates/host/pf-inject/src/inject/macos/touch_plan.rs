@@ -13,7 +13,7 @@
 
 use crate::cgevent_plan::{momentum, phase, Desk, Post};
 use crate::plan::Abs;
-use punktfunk_core::input::{InputEvent, InputKind};
+use rubyfunk_core::input::{InputEvent, InputKind};
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 

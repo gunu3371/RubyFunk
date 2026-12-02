@@ -97,7 +97,7 @@ export const writePluginToken = (
 	try {
 		fs.mkdirSync(stateDir, { recursive: true });
 		fs.rmSync(file, { force: true });
-		fs.writeFileSync(file, `PUNKTFUNK_PLUGIN_TOKEN=${token}\n`, { mode: 0o600, flag: "wx" });
+		fs.writeFileSync(file, `RUBYFUNK_PLUGIN_TOKEN=${token}\n`, { mode: 0o600, flag: "wx" });
 		return file;
 	} catch (e) {
 		return new Error(`Couldn't write the credential for ${id} into ${stateDir} — ${e}`);
@@ -201,14 +201,14 @@ export const runSandboxed = (
 		// shared name would let the old close delete the new socket.
 		const socket = path.join(
 			runtime,
-			"punktfunk",
+			"rubyfunk",
 			`plugin-${id}-${randomBytes(4).toString("hex")}.sock`,
 		);
 		const proxy = proxyToHost(socket, options);
 		// Its UI socket goes in a dir of its own, forwarded to the host's loopback.
 		let ui: { dir: string; port: number } | undefined;
 		let forward: UiForward | undefined;
-		const dir = path.join(runtime, "punktfunk", `ui-${id}-${randomBytes(4).toString("hex")}`);
+		const dir = path.join(runtime, "rubyfunk", `ui-${id}-${randomBytes(4).toString("hex")}`);
 		try {
 			fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
 			forward = forwardUi(path.join(dir, "ui.sock"));
@@ -218,7 +218,7 @@ export const runSandboxed = (
 		}
 		// A network plugin's resolver and its pasta's pid, in a dir no sandbox binds.
 		const net = tools
-			? path.join(runtime, "punktfunk", `net-${id}-${randomBytes(4).toString("hex")}`)
+			? path.join(runtime, "rubyfunk", `net-${id}-${randomBytes(4).toString("hex")}`)
 			: undefined;
 		let stopNet: (() => void) | undefined;
 		const release = (): void => {
@@ -521,7 +521,7 @@ export const stopUnitChild = (child: ChildProcess, graceMs = STOP_GRACE_MS): Pro
 
 /** The runner bundle this process is running, which each sandbox re-execs. */
 export const runnerEntry = (): string =>
-	process.env.PUNKTFUNK_RUNNER_ENTRY ?? process.argv[1] ?? "";
+	process.env.RUBYFUNK_RUNNER_ENTRY ?? process.argv[1] ?? "";
 
 /** The argv tail every out-of-process shape runs: this runner, in `--run-unit` mode, on `unit`. */
 export const unitArgv = (unit: Unit): string[] => [

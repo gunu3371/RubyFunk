@@ -6,15 +6,15 @@
 use super::{config_dir, same_pin, save_paired, KnownHost, KnownHosts, Paired, StoreLock};
 use crate::connect::{CardKey, HostTarget};
 use anyhow::{anyhow, Context as _, Result};
-use punktfunk_core::client::NativeClient;
-use punktfunk_core::quic::endpoint;
-use punktfunk_core::PunktfunkError;
+use rubyfunk_core::client::NativeClient;
+use rubyfunk_core::quic::endpoint;
+use rubyfunk_core::RubyFunkError;
 
 /// Persistent mTLS identity, generated once and presented on every connect.
 ///
 /// The private key is owner-only wherever the directory is. Unix uses mode 0600.
 /// Windows drops inherited ACEs and grants the owner, including when
-/// `PUNKTFUNK_CONFIG_DIR` points outside `%APPDATA%`.
+/// `RUBYFUNK_CONFIG_DIR` points outside `%APPDATA%`.
 ///
 /// A missing pair, or one whose cert does not parse or whose key PEM has no END line (a
 /// write cut short by a crash or a full disk), is replaced: it could never have connected.
@@ -136,9 +136,9 @@ fn lock_identity_perms(dir: &std::path::Path, key: &std::path::Path) {
     let _ = std::fs::set_permissions(key, std::fs::Permissions::from_mode(0o600));
 }
 
-/// Label a host files this client under. Re-export of `punktfunk_core::client::device_name`.
+/// Label a host files this client under. Re-export of `rubyfunk_core::client::device_name`.
 pub fn device_name() -> String {
-    punktfunk_core::client::device_name()
+    rubyfunk_core::client::device_name()
 }
 
 /// SPAKE2 PIN ceremony. `device_name` is the label the host stores; 90 s covers a
@@ -149,7 +149,7 @@ fn pair_with_host(
     identity: &(String, String),
     pin: &str,
     device_name: &str,
-) -> std::result::Result<[u8; 32], punktfunk_core::PunktfunkError> {
+) -> std::result::Result<[u8; 32], rubyfunk_core::RubyFunkError> {
     NativeClient::pair(
         addr,
         port,
@@ -169,10 +169,10 @@ pub fn pair_and_save(
     identity: &(String, String),
     pin: &str,
     device_name: &str,
-) -> std::result::Result<Paired, PunktfunkError> {
-    let first = at.first().ok_or(PunktfunkError::InvalidArg("host"))?;
+) -> std::result::Result<Paired, RubyFunkError> {
+    let first = at.first().ok_or(RubyFunkError::InvalidArg("host"))?;
     let fp = pair_with_host(&first.addr, first.port, identity, pin, device_name)?;
-    let host = answered_as(at, &punktfunk_core::fp::hex(&fp)).unwrap_or(first);
+    let host = answered_as(at, &rubyfunk_core::fp::hex(&fp)).unwrap_or(first);
     Ok(save_target(host, fp))
 }
 
@@ -210,7 +210,7 @@ pub const REQUEST_ACCESS_TIMEOUT: std::time::Duration = std::time::Duration::fro
 /// does not parse.
 pub fn device_code(identity: &(String, String)) -> Option<String> {
     let fp = endpoint::fingerprint_of_pem(&identity.0).ok()?;
-    Some(punktfunk_core::fp::device_code(&fp))
+    Some(rubyfunk_core::fp::device_code(&fp))
 }
 
 /// Request access without a PIN: blocks until the host's operator approves this device or
@@ -224,7 +224,7 @@ fn request_access_to_host(
     pin: [u8; 32],
     device_name: &str,
     cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
-) -> std::result::Result<[u8; 32], punktfunk_core::PunktfunkError> {
+) -> std::result::Result<[u8; 32], rubyfunk_core::RubyFunkError> {
     NativeClient::request_access(
         addr,
         port,
@@ -244,13 +244,13 @@ pub fn request_access_and_save(
     identity: &(String, String),
     device_name: &str,
     cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
-) -> std::result::Result<Paired, PunktfunkError> {
-    let pin = (host.pin().and_then(punktfunk_core::fp::parse_hex32))
-        .ok_or(PunktfunkError::InvalidArg("fingerprint"))?;
+) -> std::result::Result<Paired, RubyFunkError> {
+    let pin = (host.pin().and_then(rubyfunk_core::fp::parse_hex32))
+        .ok_or(RubyFunkError::InvalidArg("fingerprint"))?;
     let asked = cancel.clone();
     let fp = request_access_to_host(&host.addr, host.port, identity, pin, device_name, asked)?;
     if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::SeqCst)) {
-        return Err(PunktfunkError::Timeout);
+        return Err(RubyFunkError::Timeout);
     }
     Ok(save_target(host, fp))
 }

@@ -10,8 +10,8 @@
 //! Gyro, touchpad contacts, raw reports, other HID output and pad audio stay with the lead.
 //! A buddy that leaves withdraws its posts, so the lead's next write lets go of them.
 
-use punktfunk_core::input::{GamepadFrame, MAX_PADS};
-use punktfunk_core::quic::{HidOutput, TRIGGER_EFFECT_MAX};
+use rubyfunk_core::input::{GamepadFrame, MAX_PADS};
+use rubyfunk_core::quic::{HidOutput, TRIGGER_EFFECT_MAX};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::Mutex;
 
@@ -295,7 +295,7 @@ impl Drop for BuddyMember {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use punktfunk_core::input::gamepad::{BTN_A, BTN_B, BTN_PADDLE1};
+    use rubyfunk_core::input::gamepad::{BTN_A, BTN_B, BTN_PADDLE1};
 
     fn frame() -> GamepadFrame {
         GamepadFrame {

@@ -1,8 +1,8 @@
-# CI builder for the punktfunk RPM on openSUSE Tumbleweed (registry group "opensuse-tumbleweed").
+# CI builder for the rubyfunk RPM on openSUSE Tumbleweed (registry group "opensuse-tumbleweed").
 # The zypper twin of ci/fedora-rpm.Dockerfile. Used by .gitea/workflows/rpm.yml; built+pushed by
 # .gitea/workflows/docker.yml.
 #
-#   docker build -f ci/opensuse-rpm.Dockerfile -t punktfunk-opensuse-rpm ci
+#   docker build -f ci/opensuse-rpm.Dockerfile -t rubyfunk-opensuse-rpm ci
 #
 # ROLLING-RELEASE TRADEOFF, the one ci/arch-ci.Dockerfile takes: the RPM builds against the
 # Tumbleweed snapshot from the last image rebuild, not a fresh `zypper dup` per run. Any ci/ edit
@@ -27,11 +27,11 @@ RUN zypper --non-interactive dist-upgrade \
       # capture/audio/display link deps
       pipewire-devel wayland-devel libxkbcommon-devel libopus-devel \
       Mesa-libGL-devel libgbm-devel \
-      # punktfunk-client link deps (GTK4 shell + SDL3 gamepads)
+      # rubyfunk-client link deps (GTK4 shell + SDL3 gamepads)
       gtk4-devel libadwaita-devel SDL3-devel \
   && zypper clean --all
 
-# bun — both the BUILD tool and the RUNTIME for the punktfunk-web console, which the RPM vendors.
+# bun — both the BUILD tool and the RUNTIME for the rubyfunk-web console, which the RPM vendors.
 # The pin lives in ci/bun.env.
 COPY bun.env install-bun.sh /tmp/
 RUN sh /tmp/install-bun.sh && rm /tmp/bun.env /tmp/install-bun.sh

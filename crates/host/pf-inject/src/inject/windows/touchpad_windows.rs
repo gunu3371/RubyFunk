@@ -26,7 +26,7 @@ use pf_driver_proto::touchpad::{
     DOORBELL_USAGE_PAGE, PAD_MAX_X, PAD_MAX_Y, TOUCHPAD_MAGIC, TOUCHPAD_MAX_CONTACTS,
     TOUCHPAD_REPORT_LEN, TOUCHPAD_RING_LEN,
 };
-use punktfunk_core::quic::{PadState, TOUCHPAD_PAD_MAX_X, TOUCHPAD_PAD_MAX_Y};
+use rubyfunk_core::quic::{PadState, TOUCHPAD_PAD_MAX_X, TOUCHPAD_PAD_MAX_Y};
 use std::os::windows::io::{AsRawHandle, OwnedHandle};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
@@ -58,11 +58,11 @@ const OFF_RING_HEAD: usize = core::mem::offset_of!(TouchpadShm, ring_head);
 const OFF_RING_TAIL: usize = core::mem::offset_of!(TouchpadShm, ring_tail);
 const OFF_INPUT_MODE: usize = core::mem::offset_of!(TouchpadShm, input_mode);
 
-/// `PUNKTFUNK_TOUCHPAD=0` keeps the feature off.
-const TOUCHPAD_ENV: &str = "PUNKTFUNK_TOUCHPAD";
+/// `RUBYFUNK_TOUCHPAD=0` keeps the feature off.
+const TOUCHPAD_ENV: &str = "RUBYFUNK_TOUCHPAD";
 /// Set on a seat host, whose HID input would land in the console session. Same reading as
 /// `mouse_windows::mouse_index_for_slot`: only a reserved connector is a seat.
-const SEAT_SLOT_ENV: &str = "PUNKTFUNK_SEAT_DISPLAY_SLOT";
+const SEAT_SLOT_ENV: &str = "RUBYFUNK_SEAT_DISPLAY_SLOT";
 /// The session user's touchpad settings, under `HKEY_USERS\<sid>`.
 const SETTINGS_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\PrecisionTouchPad";
 /// Touchpads at once in this process, one per session.
@@ -490,8 +490,8 @@ impl Device {
             usb_vid_pid: Some("VID_5046&PID_5450"),
             usb_mi: None,
             bluetooth: false,
-            description: "Punktfunk Virtual Touchpad",
-            enumerator: "punktfunk",
+            description: "RubyFunk Virtual Touchpad",
+            enumerator: "rubyfunk",
             property: None,
         })
         .context("create the pf_touchpad devnode")?;
@@ -611,7 +611,7 @@ impl Device {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use punktfunk_core::quic::{TouchpadContact, TouchpadFrame};
+    use rubyfunk_core::quic::{TouchpadContact, TouchpadFrame};
 
     fn pad(button: bool, fingers: &[(u8, bool, bool, u16)]) -> PadState {
         let contacts: Vec<_> = fingers

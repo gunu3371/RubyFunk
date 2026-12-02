@@ -79,7 +79,7 @@ pub enum TouchScrollPhase {
 
 /// Wire intent. `Capture` in `input.rs` sends each one and folds `CycleStats` back
 /// to the run loop; the `InputKind` translation lives there so this module takes no
-/// `punktfunk_core` dependency.
+/// `rubyfunk_core` dependency.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Act {
     MoveRel {

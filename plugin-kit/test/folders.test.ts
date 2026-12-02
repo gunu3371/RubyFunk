@@ -4,7 +4,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
-import type { Punktfunk } from "@punktfunk/host";
+import type { RubyFunk } from "@rubyfunk/host";
 import { Effect, Layer } from "effect";
 import {
 	FolderConflict,
@@ -249,7 +249,7 @@ const fakeHost = (chunkBytes: number) => {
 				invalidate: () => {},
 			},
 		},
-	} as unknown as Pick<Punktfunk, "config">;
+	} as unknown as Pick<RubyFunk, "config">;
 	return {
 		files,
 		dirs,
@@ -408,7 +408,7 @@ describe("folderFor", () => {
 			get config(): never {
 				throw new Error("the host was called");
 			},
-		} as unknown as Punktfunk,
+		} as unknown as RubyFunk,
 	});
 	const pick = (outcome?: { network?: boolean }) =>
 		run(folderFor(outcome).pipe(Effect.provide(strictHost)));
@@ -425,7 +425,7 @@ describe("folderFor", () => {
 	test("a network outcome goes through the host", async () => {
 		const host = Layer.succeed(HostClient)({
 			request: () => Effect.die("unused"),
-			facade: { config: {} } as unknown as Punktfunk,
+			facade: { config: {} } as unknown as RubyFunk,
 		});
 		const folder = await run(
 			folderFor({ network: true }).pipe(Effect.provide(host)),

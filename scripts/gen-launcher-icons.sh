@@ -12,7 +12,7 @@
 #   GTK shell      symbolic SVG, black fill  -> clients/linux/data/icons/scalable/actions/
 #   Windows shell  SVG, mid-grey fill        -> clients/windows/assets/launchers/
 #   Apple clients  vector PDF, black fill    -> clients/apple/.../LauncherIcons.xcassets/
-#   Host           600x800 PNG tile          -> crates/host/punktfunk-host/assets/gamestream/
+#   Host           600x800 PNG tile          -> crates/host/rubyfunk-host/assets/gamestream/
 #
 # The host tile is the console's coverless poster baked for Moonlight, which decodes raster only.
 #
@@ -28,14 +28,14 @@ cd "$(dirname "$0")/.."
 MASTERS=assets/launcher-icons
 GTK=clients/linux/data/icons/scalable/actions
 WIN=clients/windows/assets/launchers
-APPLE=clients/apple/Sources/PunktfunkKit/Resources/LauncherIcons.xcassets
+APPLE=clients/apple/Sources/RubyFunkKit/Resources/LauncherIcons.xcassets
 
 # Mid-grey: the Windows shell shows these in an `Image`, which takes no theme tint, so one colour
 # has to stay legible on both the light and dark WinUI theme. The OS marks bake white instead
 # (see gen-os-icons.sh).
 WIN_GREY='#8A8F98'
 
-HOST=crates/host/punktfunk-host/assets/gamestream
+HOST=crates/host/rubyfunk-host/assets/gamestream
 # pf-console-ui `card_face` on the default dark palette: accent #8678F5 at 0.38 (launcher) and
 # 0.20 (desktop) over black. 3:4, and not a size Moonlight treats as its placeholder.
 HOST_LAUNCHER_FACE='#332E5D'
@@ -130,7 +130,7 @@ echo
 log "Remember: a NEW token also has to be added to each client's shipped-token list —"
 log "  clients/linux/src/library/poster.rs, clients/linux/data/resources.gresource.xml,"
 log "  clients/windows/src/app/launcher_icons.rs,"
-log "  clients/apple/.../PunktfunkKit/LauncherIcon.swift,"
-log "  crates/host/punktfunk-host/src/gamestream/apps.rs (tile_png)"
+log "  clients/apple/.../RubyFunkKit/LauncherIcon.swift,"
+log "  crates/host/rubyfunk-host/src/gamestream/apps.rs (tile_png)"
 log "  (the three inline registries above pick it up automatically)"
 log "  — and to the plugin that emits the tile."

@@ -8,8 +8,8 @@
 //! A wave start that is not asks for a keyframe.
 
 use pf_bitstream::av1::conceal::{Av1Concealer, Concealment};
-use punktfunk_core::packet::USER_FLAG_RECOVERY_POINT;
-use punktfunk_core::reanchor::{self, AuAdmission, DecoderClass, Resume};
+use rubyfunk_core::packet::USER_FLAG_RECOVERY_POINT;
+use rubyfunk_core::reanchor::{self, AuAdmission, DecoderClass, Resume};
 
 /// What the pump does with one AV1 access unit.
 #[derive(Debug, PartialEq, Eq)]
@@ -77,7 +77,7 @@ impl Av1Intake {
 mod tests {
     use super::{Av1Intake, Intake};
     use pf_bitstream::testing::{split_ivf, AV1_ONE_SLOT_ER14};
-    use punktfunk_core::packet::{FLAG_SOF, USER_FLAG_RECOVERY_ANCHOR, USER_FLAG_RECOVERY_POINT};
+    use rubyfunk_core::packet::{FLAG_SOF, USER_FLAG_RECOVERY_ANCHOR, USER_FLAG_RECOVERY_POINT};
 
     const SOF: u32 = FLAG_SOF as u32;
 

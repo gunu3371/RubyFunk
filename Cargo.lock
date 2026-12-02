@@ -1208,7 +1208,7 @@ dependencies = [
  "pf-frame",
  "pf-inject",
  "pf-vdisplay",
- "punktfunk-core",
+ "rubyfunk-core",
  "tracing",
  "tracing-subscriber",
 ]
@@ -1801,7 +1801,7 @@ name = "gen-headers"
 version = "0.48.0"
 dependencies = [
  "cbindgen",
- "punktfunk-core",
+ "rubyfunk-core",
 ]
 
 [[package]]
@@ -2757,7 +2757,7 @@ checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 name = "loss-harness"
 version = "0.48.0"
 dependencies = [
- "punktfunk-core",
+ "rubyfunk-core",
 ]
 
 [[package]]
@@ -3656,7 +3656,7 @@ dependencies = [
  "pf-paths-win",
  "pf-win-display",
  "pipewire",
- "punktfunk-core",
+ "rubyfunk-core",
  "sha2 0.11.3",
  "tracing",
  "tracing-subscriber",
@@ -3732,8 +3732,8 @@ dependencies = [
  "pf-l10n",
  "pf-update-check",
  "pipewire",
- "punktfunk-core",
  "rand",
+ "rubyfunk-core",
  "rustls",
  "sdl3",
  "serde",
@@ -3771,9 +3771,9 @@ dependencies = [
  "pf-v4l2dec",
  "pf-vaapi",
  "pf-vkdecode",
- "punktfunk-core",
  "pyrowave-sys",
  "rav1d",
+ "rubyfunk-core",
  "sha2 0.11.3",
  "tracing",
  "windows 0.100.0",
@@ -3793,8 +3793,8 @@ dependencies = [
  "objc2-foundation",
  "pf-host-config",
  "pf-portal",
- "punktfunk-core",
  "quinn",
+ "rubyfunk-core",
  "tokio",
  "tracing",
  "wayland-client",
@@ -3813,7 +3813,7 @@ dependencies = [
  "pf-client-core",
  "pf-l10n",
  "pf-presenter",
- "punktfunk-core",
+ "rubyfunk-core",
  "sdl3",
  "serde",
  "serde_json",
@@ -3872,8 +3872,8 @@ dependencies = [
  "pf-libva",
  "pf-vaapi",
  "pf-zerocopy",
- "punktfunk-core",
  "pyrowave-sys",
+ "rubyfunk-core",
  "rustix",
  "serde",
  "serde_json",
@@ -3998,8 +3998,8 @@ dependencies = [
  "pf-paths-win",
  "pf-portal",
  "pf-win-display",
- "punktfunk-core",
  "reis",
+ "rubyfunk-core",
  "rustix",
  "serde_json",
  "tokio",
@@ -4078,7 +4078,7 @@ dependencies = [
  "pf-dmabuf",
  "pf-l10n",
  "pf-vkdecode",
- "punktfunk-core",
+ "rubyfunk-core",
  "rustix",
  "sdl3",
  "tracing",
@@ -4201,7 +4201,7 @@ dependencies = [
  "pf-paths-win",
  "pf-portal",
  "pf-win-display",
- "punktfunk-core",
+ "rubyfunk-core",
  "serde",
  "serde_json",
  "sha2 0.11.3",
@@ -4235,7 +4235,7 @@ version = "0.48.0"
 dependencies = [
  "anyhow",
  "pf-paths",
- "punktfunk-core",
+ "rubyfunk-core",
  "serde_json",
  "tracing",
  "windows 0.62.2",
@@ -4478,360 +4478,6 @@ dependencies = [
  "rusty-fork",
  "tempfile",
  "unarray",
-]
-
-[[package]]
-name = "punktfunk-capture-worker"
-version = "0.48.0"
-dependencies = [
- "anyhow",
- "bytemuck",
- "pf-driver-proto",
- "pf-encode-session",
- "pf-encode-win",
- "pf-frame",
- "tracing",
- "tracing-subscriber",
- "windows 0.62.2",
-]
-
-[[package]]
-name = "punktfunk-cli"
-version = "0.48.0"
-dependencies = [
- "base64 0.23.1",
- "pf-client-core",
- "punktfunk-core",
- "serde_json",
- "tracing-subscriber",
- "winresource",
-]
-
-[[package]]
-name = "punktfunk-client-android"
-version = "0.48.0"
-dependencies = [
- "android_logger",
- "anyhow",
- "ash",
- "async-channel",
- "jni",
- "libc",
- "log",
- "ndk",
- "ndk-sys",
- "pf-bitstream",
- "pf-client-core",
- "pf-client-video",
- "pf-console-ui",
- "pf-l10n",
- "punktfunk-core",
- "serde",
- "serde_json",
- "skia-safe",
- "tracing",
- "uac-host",
- "usbfs-iso",
-]
-
-[[package]]
-name = "punktfunk-client-apple"
-version = "0.48.0"
-dependencies = [
- "pf-client-core",
- "pf-console-ui",
- "pf-l10n",
- "punktfunk-core",
- "punktfunk-ffi",
- "serde",
- "serde_json",
- "skia-safe",
- "tracing",
-]
-
-[[package]]
-name = "punktfunk-client-linux"
-version = "0.48.0"
-dependencies = [
- "anyhow",
- "async-channel",
- "glib-build-tools",
- "gtk4",
- "libadwaita",
- "libc",
- "pf-client-core",
- "pf-l10n",
- "punktfunk-core",
- "relm4",
- "serde",
- "serde_json",
- "tracing",
-]
-
-[[package]]
-name = "punktfunk-client-session"
-version = "0.48.0"
-dependencies = [
- "pf-client-core",
- "pf-console-ui",
- "pf-l10n",
- "pf-presenter",
- "punktfunk-core",
- "serde_json",
- "tracing",
- "winresource",
-]
-
-[[package]]
-name = "punktfunk-client-windows"
-version = "0.48.0"
-dependencies = [
- "pf-client-core",
- "pf-fluent",
- "pf-l10n",
- "punktfunk-core",
- "serde_json",
- "tracing",
- "windows 0.100.0",
- "windows-reactor",
- "winresource",
-]
-
-[[package]]
-name = "punktfunk-core"
-version = "0.48.0"
-dependencies = [
- "aes-gcm",
- "aws-lc-rs",
- "chacha20poly1305",
- "crc32fast",
- "criterion",
- "fec-rs",
- "hmac 0.13.0",
- "if-addrs",
- "libc",
- "opus",
- "pf-l10n",
- "pf-packed444",
- "proptest",
- "quinn",
- "quinn-udp",
- "rcgen",
- "reed-solomon-simd",
- "rustc-hash",
- "rustls",
- "rustls-webpki",
- "serde",
- "serde_json",
- "sha2 0.11.3",
- "socket2",
- "spake2",
- "thiserror 2.0.21",
- "tokio",
- "tracing",
- "ureq",
- "windows-sys 0.61.2",
- "zeroize",
-]
-
-[[package]]
-name = "punktfunk-encode-worker"
-version = "0.48.0"
-dependencies = [
- "pf-encode",
- "pf-frame",
- "pf-zerocopy",
- "tracing",
- "tracing-subscriber",
-]
-
-[[package]]
-name = "punktfunk-ffi"
-version = "0.48.0"
-dependencies = [
- "log",
- "opus",
- "pf-bitstream",
- "pf-l10n",
- "punktfunk-core",
- "quinn",
- "rand",
- "rcgen",
- "tokio",
- "tracing",
-]
-
-[[package]]
-name = "punktfunk-host"
-version = "0.48.0"
-dependencies = [
- "aes",
- "aes-gcm",
- "anyhow",
- "ashpd",
- "aws-lc-rs",
- "axum",
- "base64 0.23.1",
- "cbc",
- "futures-util",
- "h2",
- "hermir",
- "hex",
- "hmac 0.13.0",
- "http-body-util",
- "hyper",
- "hyper-util",
- "if-addrs",
- "jiff",
- "libc",
- "libloading 0.9.1",
- "log",
- "mac_address",
- "mdns-sd",
- "objc2",
- "objc2-app-kit",
- "objc2-core-foundation",
- "objc2-core-graphics",
- "objc2-foundation",
- "objc2-io-kit",
- "omur",
- "opus",
- "pf-audio",
- "pf-capture",
- "pf-clipboard",
- "pf-driver-proto",
- "pf-encode",
- "pf-frame",
- "pf-gpu",
- "pf-host-config",
- "pf-inject",
- "pf-paths",
- "pf-paths-win",
- "pf-portal",
- "pf-seats",
- "pf-update-check",
- "pf-vdisplay",
- "pf-win-display",
- "pf-zerocopy",
- "punktfunk-core",
- "punktfunk-ffi",
- "quinn",
- "rand",
- "rcgen",
- "rsa",
- "rustix",
- "rustls",
- "rusty_enet",
- "semver",
- "serde",
- "serde_json",
- "sha2 0.11.3",
- "socket2",
- "tempfile",
- "tokio",
- "tokio-rustls",
- "tower",
- "tracing",
- "tracing-log",
- "tracing-subscriber",
- "ureq",
- "url",
- "utoipa",
- "utoipa-axum",
- "utoipa-scalar",
- "wasapi",
- "windows 0.62.2",
- "windows-service",
- "winreg 0.56.0",
- "winresource",
- "wtransport",
- "x509-parser",
- "zbus",
-]
-
-[[package]]
-name = "punktfunk-probe"
-version = "0.48.0"
-dependencies = [
- "anyhow",
- "mdns-sd",
- "opus",
- "pf-client-core",
- "punktfunk-core",
- "quinn",
- "tokio",
- "tracing",
- "tracing-subscriber",
-]
-
-[[package]]
-name = "punktfunk-seats"
-version = "0.48.0"
-dependencies = [
- "anyhow",
- "hermir",
- "pf-inject",
- "pf-paths",
- "pf-seats",
- "rustix",
- "serde_json",
- "tracing",
-]
-
-[[package]]
-name = "punktfunk-setup"
-version = "0.48.0"
-dependencies = [
- "console",
- "getrandom 0.4.3",
- "pf-host-config",
- "pf-l10n",
- "pf-paths",
- "portable-pty",
- "serde",
- "serde_json",
- "tempfile",
- "windows 0.62.2",
-]
-
-[[package]]
-name = "punktfunk-setup-win"
-version = "0.48.0"
-dependencies = [
- "liblzma",
- "pf-fluent",
- "pf-l10n",
- "pf-paths",
- "pf-paths-win",
- "punktfunk-setup",
- "serde",
- "serde_json",
- "sha2 0.11.3",
- "tar",
- "tempfile",
- "windows 0.100.0",
- "windows-reactor",
- "windows-reactor-setup",
- "winresource",
-]
-
-[[package]]
-name = "punktfunk-tray"
-version = "0.48.0"
-dependencies = [
- "anyhow",
- "ksni",
- "pf-l10n",
- "pf-paths",
- "punktfunk-core",
- "rustls",
- "serde",
- "serde_json",
- "ureq",
- "windows 0.62.2",
- "windows-service",
- "winreg 0.56.0",
- "winresource",
 ]
 
 [[package]]
@@ -5226,6 +4872,360 @@ dependencies = [
 ]
 
 [[package]]
+name = "rubyfunk-capture-worker"
+version = "0.48.0"
+dependencies = [
+ "anyhow",
+ "bytemuck",
+ "pf-driver-proto",
+ "pf-encode-session",
+ "pf-encode-win",
+ "pf-frame",
+ "tracing",
+ "tracing-subscriber",
+ "windows 0.62.2",
+]
+
+[[package]]
+name = "rubyfunk-cli"
+version = "0.48.0"
+dependencies = [
+ "base64 0.23.1",
+ "pf-client-core",
+ "rubyfunk-core",
+ "serde_json",
+ "tracing-subscriber",
+ "winresource",
+]
+
+[[package]]
+name = "rubyfunk-client-android"
+version = "0.48.0"
+dependencies = [
+ "android_logger",
+ "anyhow",
+ "ash",
+ "async-channel",
+ "jni",
+ "libc",
+ "log",
+ "ndk",
+ "ndk-sys",
+ "pf-bitstream",
+ "pf-client-core",
+ "pf-client-video",
+ "pf-console-ui",
+ "pf-l10n",
+ "rubyfunk-core",
+ "serde",
+ "serde_json",
+ "skia-safe",
+ "tracing",
+ "uac-host",
+ "usbfs-iso",
+]
+
+[[package]]
+name = "rubyfunk-client-apple"
+version = "0.48.0"
+dependencies = [
+ "pf-client-core",
+ "pf-console-ui",
+ "pf-l10n",
+ "rubyfunk-core",
+ "rubyfunk-ffi",
+ "serde",
+ "serde_json",
+ "skia-safe",
+ "tracing",
+]
+
+[[package]]
+name = "rubyfunk-client-linux"
+version = "0.48.0"
+dependencies = [
+ "anyhow",
+ "async-channel",
+ "glib-build-tools",
+ "gtk4",
+ "libadwaita",
+ "libc",
+ "pf-client-core",
+ "pf-l10n",
+ "relm4",
+ "rubyfunk-core",
+ "serde",
+ "serde_json",
+ "tracing",
+]
+
+[[package]]
+name = "rubyfunk-client-session"
+version = "0.48.0"
+dependencies = [
+ "pf-client-core",
+ "pf-console-ui",
+ "pf-l10n",
+ "pf-presenter",
+ "rubyfunk-core",
+ "serde_json",
+ "tracing",
+ "winresource",
+]
+
+[[package]]
+name = "rubyfunk-client-windows"
+version = "0.48.0"
+dependencies = [
+ "pf-client-core",
+ "pf-fluent",
+ "pf-l10n",
+ "rubyfunk-core",
+ "serde_json",
+ "tracing",
+ "windows 0.100.0",
+ "windows-reactor",
+ "winresource",
+]
+
+[[package]]
+name = "rubyfunk-core"
+version = "0.48.0"
+dependencies = [
+ "aes-gcm",
+ "aws-lc-rs",
+ "chacha20poly1305",
+ "crc32fast",
+ "criterion",
+ "fec-rs",
+ "hmac 0.13.0",
+ "if-addrs",
+ "libc",
+ "opus",
+ "pf-l10n",
+ "pf-packed444",
+ "proptest",
+ "quinn",
+ "quinn-udp",
+ "rcgen",
+ "reed-solomon-simd",
+ "rustc-hash",
+ "rustls",
+ "rustls-webpki",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "socket2",
+ "spake2",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "ureq",
+ "windows-sys 0.61.2",
+ "zeroize",
+]
+
+[[package]]
+name = "rubyfunk-encode-worker"
+version = "0.48.0"
+dependencies = [
+ "pf-encode",
+ "pf-frame",
+ "pf-zerocopy",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
+name = "rubyfunk-ffi"
+version = "0.48.0"
+dependencies = [
+ "log",
+ "opus",
+ "pf-bitstream",
+ "pf-l10n",
+ "quinn",
+ "rand",
+ "rcgen",
+ "rubyfunk-core",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "rubyfunk-host"
+version = "0.48.0"
+dependencies = [
+ "aes",
+ "aes-gcm",
+ "anyhow",
+ "ashpd",
+ "aws-lc-rs",
+ "axum",
+ "base64 0.23.1",
+ "cbc",
+ "futures-util",
+ "h2",
+ "hermir",
+ "hex",
+ "hmac 0.13.0",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "if-addrs",
+ "jiff",
+ "libc",
+ "libloading 0.9.1",
+ "log",
+ "mac_address",
+ "mdns-sd",
+ "objc2",
+ "objc2-app-kit",
+ "objc2-core-foundation",
+ "objc2-core-graphics",
+ "objc2-foundation",
+ "objc2-io-kit",
+ "omur",
+ "opus",
+ "pf-audio",
+ "pf-capture",
+ "pf-clipboard",
+ "pf-driver-proto",
+ "pf-encode",
+ "pf-frame",
+ "pf-gpu",
+ "pf-host-config",
+ "pf-inject",
+ "pf-paths",
+ "pf-paths-win",
+ "pf-portal",
+ "pf-seats",
+ "pf-update-check",
+ "pf-vdisplay",
+ "pf-win-display",
+ "pf-zerocopy",
+ "quinn",
+ "rand",
+ "rcgen",
+ "rsa",
+ "rubyfunk-core",
+ "rubyfunk-ffi",
+ "rustix",
+ "rustls",
+ "rusty_enet",
+ "semver",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "socket2",
+ "tempfile",
+ "tokio",
+ "tokio-rustls",
+ "tower",
+ "tracing",
+ "tracing-log",
+ "tracing-subscriber",
+ "ureq",
+ "url",
+ "utoipa",
+ "utoipa-axum",
+ "utoipa-scalar",
+ "wasapi",
+ "windows 0.62.2",
+ "windows-service",
+ "winreg 0.56.0",
+ "winresource",
+ "wtransport",
+ "x509-parser",
+ "zbus",
+]
+
+[[package]]
+name = "rubyfunk-probe"
+version = "0.48.0"
+dependencies = [
+ "anyhow",
+ "mdns-sd",
+ "opus",
+ "pf-client-core",
+ "quinn",
+ "rubyfunk-core",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
+name = "rubyfunk-seats"
+version = "0.48.0"
+dependencies = [
+ "anyhow",
+ "hermir",
+ "pf-inject",
+ "pf-paths",
+ "pf-seats",
+ "rustix",
+ "serde_json",
+ "tracing",
+]
+
+[[package]]
+name = "rubyfunk-setup"
+version = "0.48.0"
+dependencies = [
+ "console",
+ "getrandom 0.4.3",
+ "pf-host-config",
+ "pf-l10n",
+ "pf-paths",
+ "portable-pty",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "windows 0.62.2",
+]
+
+[[package]]
+name = "rubyfunk-setup-win"
+version = "0.48.0"
+dependencies = [
+ "liblzma",
+ "pf-fluent",
+ "pf-l10n",
+ "pf-paths",
+ "pf-paths-win",
+ "rubyfunk-setup",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "tar",
+ "tempfile",
+ "windows 0.100.0",
+ "windows-reactor",
+ "windows-reactor-setup",
+ "winresource",
+]
+
+[[package]]
+name = "rubyfunk-tray"
+version = "0.48.0"
+dependencies = [
+ "anyhow",
+ "ksni",
+ "pf-l10n",
+ "pf-paths",
+ "rubyfunk-core",
+ "rustls",
+ "serde",
+ "serde_json",
+ "ureq",
+ "windows 0.62.2",
+ "windows-service",
+ "winreg 0.56.0",
+ "winresource",
+]
+
+[[package]]
 name = "rustc-hash"
 version = "2.1.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5442,7 +5442,7 @@ version = "0.48.0"
 dependencies = [
  "anyhow",
  "pf-inject",
- "punktfunk-core",
+ "rubyfunk-core",
  "rustix",
  "tracing-subscriber",
  "wayland-client",

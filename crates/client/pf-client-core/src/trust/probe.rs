@@ -7,9 +7,9 @@ use super::{hex, rekey_addr, same_pin, KnownHost};
 use crate::connect::CardKey;
 #[cfg(any(desktop, test))]
 use crate::host_list::{same_host, Adverts};
-use punktfunk_core::client::NativeClient;
+use rubyfunk_core::client::NativeClient;
 #[cfg(any(desktop, test))]
-use punktfunk_core::discovery::DiscoveredHost;
+use rubyfunk_core::discovery::DiscoveredHost;
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
@@ -163,7 +163,7 @@ pub(super) fn answered_as_self(want: &str, answered: Option<[u8; 32]>) -> bool {
 /// wins when it answers. A host saved by address alone, or one that keeps its address
 /// (`keep_addr`), is asked there only. Result index matches `hosts`: `true` = online.
 pub fn probe_known(hosts: &[KnownHost], timeout: std::time::Duration) -> Vec<bool> {
-    let on_frame = punktfunk_core::discovery::hosts_frame_adapter();
+    let on_frame = rubyfunk_core::discovery::hosts_frame_adapter();
     let found: Vec<Option<String>> = std::thread::scope(|s| {
         let handles: Vec<_> = (hosts.iter())
             .map(|h| {
@@ -235,7 +235,7 @@ fn where_answers(
 /// The address a pinned host has on this Frame's adapter network, kept from its adverts, while
 /// its saved address is elsewhere. `None` off a Frame.
 fn frame_link_addr(h: &KnownHost, on_frame: bool) -> Option<&str> {
-    use punktfunk_core::discovery::on_frame_adapter_net;
+    use rubyfunk_core::discovery::on_frame_adapter_net;
     let adapter = |a: &str| a.parse().is_ok_and(on_frame_adapter_net);
     if !on_frame || h.fp_hex.is_empty() || adapter(&h.addr) {
         return None;

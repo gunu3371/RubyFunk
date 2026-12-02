@@ -23,7 +23,7 @@ use std::time::{Duration, Instant};
 use zeroize::Zeroizing;
 
 /// Where the supervisor hands the password out: root's alone, `0600`.
-pub const SOCKET_PATH: &str = "/run/punktfunk/seats-login.sock";
+pub const SOCKET_PATH: &str = "/run/rubyfunk/seats-login.sock";
 /// The longest the supervisor keeps a password for its helper.
 pub(super) const LIFETIME: Duration = Duration::from_secs(30);
 /// A peer sends its request at once and reads the answer at once.
@@ -568,15 +568,15 @@ mod tests {
     /// Only the unified hierarchy's line, ending in this account's unit, counts.
     #[test]
     fn a_process_is_in_the_unit_its_cgroup_names() {
-        let unit = "0::/system.slice/system-punktfunk\\x2dseat.slice/punktfunk-seat@jdoe.service\n";
+        let unit = "0::/system.slice/system-rubyfunk\\x2dseat.slice/rubyfunk-seat@jdoe.service\n";
         assert!(in_unit(unit, "jdoe"));
         assert!(!in_unit(unit, "jdo"));
         assert!(!in_unit(unit, "alice"));
         let session = "0::/user.slice/user-1500.slice/session-7.scope\n";
         assert!(!in_unit(session, "jdoe"));
-        let v1 = "1:name=systemd:/system.slice/punktfunk-seat@jdoe.service\n";
+        let v1 = "1:name=systemd:/system.slice/rubyfunk-seat@jdoe.service\n";
         assert!(!in_unit(v1, "jdoe"));
-        let nested = "0::/system.slice/punktfunk-seat@jdoe.service/extra\n";
+        let nested = "0::/system.slice/rubyfunk-seat@jdoe.service/extra\n";
         assert!(!in_unit(nested, "jdoe"));
     }
 }

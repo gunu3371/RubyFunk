@@ -83,7 +83,7 @@ export function selfSigned(name: string): { cert: string; key: string } {
 	};
 }
 
-const { cert, key } = selfSigned("punktfunk test seat");
+const { cert, key } = selfSigned("rubyfunk test seat");
 export const PIN = createHash("sha256")
 	.update(new X509Certificate(cert).raw)
 	.digest("hex");
@@ -163,7 +163,7 @@ export const seat = Bun.serve({
 			return Response.json(
 				{
 					code: "person_session_ended",
-					error: "Your Punktfunk session ended.",
+					error: "Your RubyFunk session ended.",
 				},
 				{ status: 401 },
 			);
@@ -307,12 +307,12 @@ const STATE = mkdtempSync(join(tmpdir(), "pf-person-"));
 
 /** The env a door's console runs with, pointed at the fakes. Its password is `pw`. */
 export function asDoor(): void {
-	process.env.PUNKTFUNK_MGMT_URL = `http://127.0.0.1:${box.port}`;
-	process.env.PUNKTFUNK_MGMT_TOKEN = ADMIN;
-	process.env.PUNKTFUNK_UI_EPOCH_FILE = join(STATE, "epoch");
-	process.env.PUNKTFUNK_UI_PASSWORD_HASH = PW_HASH;
-	process.env.PUNKTFUNK_UI_SECRET = "s".repeat(40);
-	delete process.env.PUNKTFUNK_UI_PASSWORD;
+	process.env.RUBYFUNK_MGMT_URL = `http://127.0.0.1:${box.port}`;
+	process.env.RUBYFUNK_MGMT_TOKEN = ADMIN;
+	process.env.RUBYFUNK_UI_EPOCH_FILE = join(STATE, "epoch");
+	process.env.RUBYFUNK_UI_PASSWORD_HASH = PW_HASH;
+	process.env.RUBYFUNK_UI_SECRET = "s".repeat(40);
+	delete process.env.RUBYFUNK_UI_PASSWORD;
 }
 
 /** A fresh ticket for `profile` in the seat host's shape. */

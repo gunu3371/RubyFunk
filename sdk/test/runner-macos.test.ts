@@ -21,13 +21,13 @@ import {
 } from "../src/sandbox.js";
 
 const paths: SeatbeltPaths = {
-	stateDir: "/Users/u/.config/punktfunk/plugin-state/demo",
+	stateDir: "/Users/u/.config/rubyfunk/plugin-state/demo",
 	view: "/pf-view/p-ab12cd34",
-	pluginsDir: "/Users/u/.config/punktfunk/plugins",
-	bun: "/Applications/Punktfunk Host.app/Contents/Helpers/bun",
-	runner: "/Applications/Punktfunk Host.app/Contents/Resources/scripting/runner-cli.js",
+	pluginsDir: "/Users/u/.config/rubyfunk/plugins",
+	bun: "/Applications/RubyFunk Host.app/Contents/Helpers/bun",
+	runner: "/Applications/RubyFunk Host.app/Contents/Resources/scripting/runner-cli.js",
 	home: "/Users/u",
-	configDir: "/Users/u/.config/punktfunk",
+	configDir: "/Users/u/.config/rubyfunk",
 	ui: false,
 };
 
@@ -81,7 +81,7 @@ describe("seatbeltProfile", () => {
 	test("never shares keys, keychains, browser profiles, privacy grants or the config dir", () => {
 		const reads = [
 			"~/.ssh",
-			"~/.config/punktfunk/plugin-run",
+			"~/.config/rubyfunk/plugin-run",
 			"~/Library",
 			"~/Library/Application Support",
 			"~/Library/Keychains",
@@ -264,12 +264,12 @@ describe("seatbeltProfile", () => {
 
 	test("the environment points the SDK at the view", () => {
 		const env = seatbeltEnv("/Users/u", paths.view, 41234);
-		expect(env.PUNKTFUNK_CONFIG_DIR).toBe(paths.view);
-		expect(env.PUNKTFUNK_MGMT_UNIX).toBe(`${paths.view}/host.sock`);
+		expect(env.RUBYFUNK_CONFIG_DIR).toBe(paths.view);
+		expect(env.RUBYFUNK_MGMT_UNIX).toBe(`${paths.view}/host.sock`);
 		expect(env.TMPDIR).toBe(`${paths.view}/tmp`);
-		expect(env.PUNKTFUNK_UI_SOCKET).toBe(`${paths.view}/ui.sock`);
-		expect(env.PUNKTFUNK_MGMT_TOKEN).toBeUndefined();
-		expect(seatbeltEnv("/Users/u", paths.view).PUNKTFUNK_UI_PORT).toBeUndefined();
+		expect(env.RUBYFUNK_UI_SOCKET).toBe(`${paths.view}/ui.sock`);
+		expect(env.RUBYFUNK_MGMT_TOKEN).toBeUndefined();
+		expect(seatbeltEnv("/Users/u", paths.view).RUBYFUNK_UI_PORT).toBeUndefined();
 	});
 });
 
@@ -284,7 +284,7 @@ describe("sandboxProbe on macOS", () => {
 		).toEqual({ ok: true });
 		expect(asked).toEqual([SANDBOX_EXEC, ["-p", SEATBELT_BASE, "/usr/bin/true"]]);
 		const missing = sandboxProbe(() => ({ status: null }), "darwin");
-		expect(!missing.ok && missing.reason).toContain("PUNKTFUNK_PLUGIN_SANDBOX=off");
+		expect(!missing.ok && missing.reason).toContain("RUBYFUNK_PLUGIN_SANDBOX=off");
 		const refused = sandboxProbe(() => ({ status: 65, stderr: "sandbox-exec: syntax error\n" }), "darwin");
 		expect(!refused.ok && refused.reason).toBe("sandbox-exec: syntax error");
 	});
@@ -329,10 +329,10 @@ const nc = (host, port, udp) => {
 	const r = spawnSync("/usr/bin/nc", ["-vz", "-w", "1", ...(udp ? ["-u"] : ["-G", "1"]), host, String(port)], { encoding: "utf8" });
 	return r.status === 0 ? "open" : /not permitted/.test(r.stderr) ? "EPERM" : "closed";
 };
-const token = fs.readFileSync(process.env.PUNKTFUNK_CONFIG_DIR + "/plugin-token", "utf8").trim().split("=")[1];
-await t("host", async () => (await fetch("http://punktfunk.host/api/v1/host", { unix: process.env.PUNKTFUNK_MGMT_UNIX, headers: { authorization: "Bearer " + token } })).text());
+const token = fs.readFileSync(process.env.RUBYFUNK_CONFIG_DIR + "/plugin-token", "utf8").trim().split("=")[1];
+await t("host", async () => (await fetch("http://rubyfunk.host/api/v1/host", { unix: process.env.RUBYFUNK_MGMT_UNIX, headers: { authorization: "Bearer " + token } })).text());
 await t("other_socket", async () => (await fetch("http://x/", { unix: P.otherSocket })).text());
-const page = process.env.PUNKTFUNK_UI_SOCKET;
+const page = process.env.RUBYFUNK_UI_SOCKET;
 await t("page_link", () => { fs.symlinkSync(P.otherSocket, page); return "linked"; });
 await t("page_move", () => { fs.renameSync(P.grantedRw + "/foreign.sock", page); return "moved"; });
 await t("page_hardlink", () => { fs.linkSync(P.grantedRw + "/foreign.sock", page); return "linked"; });
@@ -351,7 +351,7 @@ await t("granted", () => fs.readFileSync(P.granted + "/marker", "utf8").trim());
 await t("granted_write", () => { fs.writeFileSync(P.granted + "/w", "x"); return "written"; });
 await t("granted_rw", () => { fs.writeFileSync(P.grantedRw + "/w", "x"); return "written"; });
 await t("outside_write", () => { fs.writeFileSync(P.root + "/escaped", "x"); return "written"; });
-await t("state", () => { fs.writeFileSync(process.env.PUNKTFUNK_CONFIG_DIR + "/plugin-state/" + P.id + "/w", "x"); return "written"; });
+await t("state", () => { fs.writeFileSync(process.env.RUBYFUNK_CONFIG_DIR + "/plugin-state/" + P.id + "/w", "x"); return "written"; });
 await t("tmpdir", () => { fs.writeFileSync(process.env.TMPDIR + "/t", "x"); return "written"; });
 await t("tcp_granted", () => tcp(P.granted_port));
 await t("tcp_other", () => tcp(P.other_port));
@@ -371,7 +371,7 @@ for (const [k, detached] of [["stayed", false], ["left", true]]) {
 	c.unref();
 	o[k] = String(c.pid);
 }
-fs.writeFileSync(process.env.PUNKTFUNK_CONFIG_DIR + "/plugin-state/" + P.id + "/probe.json", JSON.stringify(o));
+fs.writeFileSync(process.env.RUBYFUNK_CONFIG_DIR + "/plugin-state/" + P.id + "/probe.json", JSON.stringify(o));
 `;
 
 describe.skipIf(process.platform !== "darwin")("a plugin under sandbox-exec", () => {
@@ -385,7 +385,7 @@ describe.skipIf(process.platform !== "darwin")("a plugin under sandbox-exec", ()
 	let sleeper: ReturnType<typeof Bun.spawn> | undefined;
 	/** Every process a probe started, killed at the end in case the reaper missed one. */
 	const children: number[] = [];
-	const entry = process.env.PUNKTFUNK_RUNNER_ENTRY;
+	const entry = process.env.RUBYFUNK_RUNNER_ENTRY;
 	const ports = { granted: 0, other: 0 };
 
 	/** Whether `pid` is gone within a second. */
@@ -425,7 +425,7 @@ describe.skipIf(process.platform !== "darwin")("a plugin under sandbox-exec", ()
 			outdir: at("scripting"),
 		});
 		if (!built.success) throw new Error(String(built.logs));
-		process.env.PUNKTFUNK_RUNNER_ENTRY = at("scripting/runner-cli.js");
+		process.env.RUBYFUNK_RUNNER_ENTRY = at("scripting/runner-cli.js");
 		ports.granted = await listen();
 		ports.other = await listen();
 		fs.rmSync(at("other.sock"), { force: true });
@@ -446,19 +446,19 @@ describe.skipIf(process.platform !== "darwin")("a plugin under sandbox-exec", ()
 				// Reaped, as it should be.
 			}
 		}
-		if (entry === undefined) delete process.env.PUNKTFUNK_RUNNER_ENTRY;
-		else process.env.PUNKTFUNK_RUNNER_ENTRY = entry;
+		if (entry === undefined) delete process.env.RUBYFUNK_RUNNER_ENTRY;
+		else process.env.RUBYFUNK_RUNNER_ENTRY = entry;
 		fs.rmSync(root, { recursive: true, force: true });
 	});
 
 	/** Install plugin `id` running `script`, run it once through `runSeatbelt`, and return its log. */
 	const run = async (id: string, network: boolean, script: string): Promise<string[]> => {
-		const pkg = path.join(pluginsDir, "node_modules", `punktfunk-plugin-${id}`);
+		const pkg = path.join(pluginsDir, "node_modules", `rubyfunk-plugin-${id}`);
 		fs.mkdirSync(pkg, { recursive: true });
 		const m: PluginManifest = { schema: 1, id, reads: [at("steamlike"), at("linkdir/l")], network };
 		fs.writeFileSync(
 			path.join(pkg, "package.json"),
-			JSON.stringify({ name: `punktfunk-plugin-${id}`, main: "index.js", punktfunk: m }),
+			JSON.stringify({ name: `rubyfunk-plugin-${id}`, main: "index.js", rubyfunk: m }),
 		);
 		fs.writeFileSync(path.join(pkg, "index.js"), script);
 		const tokens = path.join(config, "plugin-run", "plugin-tokens.json");
@@ -488,7 +488,7 @@ describe.skipIf(process.platform !== "darwin")("a plugin under sandbox-exec", ()
 		try {
 			await Effect.runPromise(
 				runSeatbelt(
-					{ name: `punktfunk-plugin-${id}`, file: path.join(pkg, "index.js") },
+					{ name: `rubyfunk-plugin-${id}`, file: path.join(pkg, "index.js") },
 					m,
 					{
 						configDir: config,
@@ -640,7 +640,7 @@ describe.skipIf(process.platform !== "darwin")("a plugin under sandbox-exec", ()
 	test("can't swap its state dir for a link, and starts no more when one is there", async () => {
 		// Empties the folder its state dir leads to, and leaves a link to Documents in its place.
 		const swap = `import fs from "node:fs";
-const s = fs.realpathSync(process.env.PUNKTFUNK_CONFIG_DIR + "/plugin-state/swapper");
+const s = fs.realpathSync(process.env.RUBYFUNK_CONFIG_DIR + "/plugin-state/swapper");
 fs.rmSync(s, { recursive: true });
 fs.symlinkSync(${JSON.stringify(at("Documents"))}, s);
 `;
@@ -655,7 +655,7 @@ fs.symlinkSync(${JSON.stringify(at("Documents"))}, s);
 	});
 
 	test("leaves its state behind and its view gone", async () => {
-		const runtime = path.join(process.env.XDG_RUNTIME_DIR ?? os.tmpdir(), "punktfunk");
+		const runtime = path.join(process.env.XDG_RUNTIME_DIR ?? os.tmpdir(), "rubyfunk");
 		const before = fs.existsSync(runtime) ? fs.readdirSync(runtime) : [];
 		await probe("tidy", false);
 		const after = fs.existsSync(runtime) ? fs.readdirSync(runtime) : [];

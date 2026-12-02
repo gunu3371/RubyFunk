@@ -14,10 +14,10 @@ import { SessionSection } from "./SessionSection";
 import { TroubleshootingSection } from "./TroubleshootingSection";
 import { AboutSection, UpdateSection } from "./UpdateSection";
 
-const PunktfunkSection: FC = () => {
+const RubyFunkSection: FC = () => {
   const [gamePageStream, setGamePageStream] = useState(gamePageStreamEnabled);
   return (
-    <PanelSection title="Punktfunk">
+    <PanelSection title="RubyFunk">
       <PanelSectionRow>
         <ButtonItem layout="below" description={t("decky_open_app_hint")} onClick={() => void launchGamepadUi()}>
           <FaTv style={{ marginRight: "0.5em" }} />
@@ -46,7 +46,7 @@ export const QamPanel: FC = () => {
       <UpdateSection info={info} check={check} />
       <SessionSection />
       <HostsSection />
-      <PunktfunkSection />
+      <RubyFunkSection />
       <LocalSection />
       <TroubleshootingSection />
       <AboutSection info={info} checking={checking} check={check} />

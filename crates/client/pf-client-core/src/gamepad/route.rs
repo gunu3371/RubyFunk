@@ -11,8 +11,8 @@
 
 use crate::overlay_actions::SlotId;
 use crate::shortcuts::{self, Binding, Device, Engine, Event, Out, Phase, TAP_PRESS};
-use punktfunk_core::client::Sc2Gate;
-use punktfunk_core::input::gamepad as wire;
+use rubyfunk_core::client::Sc2Gate;
+use rubyfunk_core::input::gamepad as wire;
 use std::time::{Duration, Instant};
 
 /// The client's asks that decide where pad input goes. Each `Ctl` has its own caller, so the

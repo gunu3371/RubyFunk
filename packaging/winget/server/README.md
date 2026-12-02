@@ -1,16 +1,16 @@
-# Punktfunk winget REST source
+# RubyFunk winget REST source
 
 A self-hosted [winget REST source](https://github.com/microsoft/winget-cli-restsource) serving the
-Punktfunk Windows host and client, so users can install and upgrade with `winget` instead of
+RubyFunk Windows host and client, so users can install and upgrade with `winget` instead of
 downloading a `setup.exe` by hand.
 
 ```powershell
 # one-time, from an ELEVATED prompt (winget requires admin to add a source)
-winget source add -n punktfunk https://winget.punktfunk.unom.io -t Microsoft.Rest
+winget source add -n rubyfunk https://winget.punktfunk.unom.io -t Microsoft.Rest
 
-winget install unom.PunktfunkHost                 # silent, wizard defaults
-winget install unom.PunktfunkHost --interactive   # the full wizard
-winget upgrade unom.PunktfunkHost
+winget install gunu3371.RubyFunkHost                 # silent, wizard defaults
+winget install gunu3371.RubyFunkHost --interactive   # the full wizard
+winget upgrade gunu3371.RubyFunkHost
 ```
 
 ## Why self-hosted rather than the community repo
@@ -58,7 +58,7 @@ Gitea releases (manifests per stable tag)
         ▼
    data/data.json (~8 KB)   ← rsynced to unom-1 on each stable tag
         ▼
-   bun + server.mjs on unom-1:3240  ←  edge Caddy TLS  ←  winget.punktfunk.unom.io
+   bun + server.mjs on unom-1:3240  ←  edge Caddy TLS  ←  winget.rubyfunk.unom.io
 ```
 
 Stock `oven/bun` image with the two `.mjs` files bind-mounted — the same shape as the flatpak server
@@ -106,13 +106,13 @@ trusted certificate, which is what the edge vhost provides in production.
 
 ## First-time setup
 
-1. **DNS** — `winget.punktfunk.unom.io` → the unom-1 hcloud box, in the `unom.io` Cloudflare zone
+1. **DNS** — `winget.rubyfunk.unom.io` → the unom-1 hcloud box, in the `unom.io` Cloudflare zone
    (DNS-only, same as `docs`). ✅ *done*
 2. **Caddy vhost** — in **`unom/infra`, `caddy/Caddyfile`**, next to the existing
-   `docs.punktfunk.unom.io` block. ✅ *done*
+   `docs.rubyfunk.unom.io` block. ✅ *done*
 
    ```caddyfile
-   winget.punktfunk.unom.io {
+   winget.rubyfunk.unom.io {
        import security_headers
        reverse_proxy localhost:3240
    }
@@ -133,8 +133,8 @@ trusted certificate, which is what the edge vhost provides in production.
    it has never heard of, so a redirect there proves nothing:
 
    ```bash
-   openssl s_client -connect winget.punktfunk.unom.io:443 \
-     -servername winget.punktfunk.unom.io </dev/null 2>&1 | grep -E '^subject=|alert'
+   openssl s_client -connect winget.rubyfunk.unom.io:443 \
+     -servername winget.rubyfunk.unom.io </dev/null 2>&1 | grep -E '^subject=|alert'
    ```
 3. Run `deploy-services.yml` to place the compose file and start the container. It serves 503 until
    a catalogue exists — expected, and visible on `/healthz`.

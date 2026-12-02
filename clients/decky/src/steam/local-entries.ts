@@ -1,6 +1,6 @@
 // A title of this device's own library as a Steam entry of its own: visible, named after the
 // title, so it runs in Steam's tree with its own name, art and Steam Input layout. These are not
-// streams: running.ts never takes them, and no Punktfunk layout is written for their names.
+// streams: running.ts never takes them, and no RubyFunk layout is written for their names.
 import type { LocalEntry } from "../backend";
 import { localArtKey, localKey } from "./keys";
 import { localLaunchOptions } from "./launch-options";

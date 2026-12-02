@@ -8,7 +8,7 @@
 //! the host, so no client stores it. `clients/shared/screen-rows-vectors.json` pins the rows
 //! for the Swift and Kotlin copies.
 
-use punktfunk_core::quic::v2::hello::ScreenWish;
+use rubyfunk_core::quic::v2::hello::ScreenWish;
 use serde::{Deserialize, Deserializer, Serialize};
 
 /// The id `GET /display/targets` gives the own-screen row.
@@ -530,11 +530,11 @@ pub fn set_pick(
     use crate::library::{HostApi, LibraryError};
     let pin = crate::trust::parse_hex32(fp_hex);
     let write = || -> Result<(), LibraryError> {
-        let device = punktfunk_core::quic::endpoint::fingerprint_of_pem(&identity.0)
+        let device = rubyfunk_core::quic::endpoint::fingerprint_of_pem(&identity.0)
             .map_err(|e| LibraryError::Unreachable(e.to_string()))?;
         let path = format!(
             "/api/v1/display/clients/{}",
-            punktfunk_core::fp::hex(&device)
+            rubyfunk_core::fp::hex(&device)
         );
         let body = serde_json::json!(pick).to_string();
         let https = crate::library::agent(identity, pin)?;
@@ -562,7 +562,7 @@ pub const TTL: std::time::Duration = std::time::Duration::from_secs(20);
 /// One answer per host fingerprint, so the console, GTK and Windows cards agree.
 #[cfg(desktop)]
 static TARGETS: crate::library::FpCache<Targets> =
-    crate::library::FpCache::new(TTL, "punktfunk-screens");
+    crate::library::FpCache::new(TTL, "rubyfunk-screens");
 
 /// What this host last answered. `None` until [`refresh`] lands, and for a host without the route.
 #[cfg(desktop)]

@@ -11,7 +11,7 @@ Setup and what players see: [Seats on Windows](/docs/windows-seats),
 ## The idea
 
 A seat is a second desktop on the same machine: its own OS account, its own session, and an
-ordinary `punktfunk-host serve` of its own. A supervisor starts and stops those hosts, as many as
+ordinary `rubyfunk-host serve` of its own. A supervisor starts and stops those hosts, as many as
 the box's seat limit allows and eight at most.
 The box's own host stays the one address clients know. It pairs devices, and it sends a player
 whose profile has a seat on to that seat's host.
@@ -53,14 +53,14 @@ the seat through the box it already trusts.
 | The owner's row | Linux: the seat the box's owner plays on. Behind a door the owner is a seat like any other, and that seat also serves the profiles that share the owner's desktop. |
 
 The scopes behind these words are in
-[`CONTEXT.md`](https://git.unom.io/unom/punktfunk/src/branch/main/CONTEXT.md).
+[`CONTEXT.md`](https://github.com/gunu3371/RubyFunk/blob/main/CONTEXT.md).
 
 ## The two platforms
 
 | | Windows | Linux |
 |---|---|---|
 | The box's host | The console host. It streams the desk and redirects profiles that have a seat. | The door, `serve --door`. It pairs and redirects, and never streams. |
-| The supervisor | Inside the `PunktfunkHost` service | The root daemon `punktfunk-seats` |
+| The supervisor | Inside the `RubyFunkHost` service | The root daemon `rubyfunk-seats` |
 | A seat is | A seat account's loopback Remote Desktop session | A system user with a logind session and a headless compositor |
 | The owner plays | At the desk, on the console host | On the owner's row |
 | Seats are on | Once an operator turns them on | While the daemon runs, behind a door |

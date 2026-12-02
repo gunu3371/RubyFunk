@@ -62,7 +62,7 @@ impl TextPipe {
         let context = ei::Context::new(stream).context("open the EIS context")?;
         let hello = reis::handshake::ei_handshake_blocking(
             &context,
-            "punktfunk-host-text",
+            "rubyfunk-host-text",
             ei::handshake::ContextType::Sender,
         )
         .map_err(|e| anyhow!("EIS handshake: {e}"))?;

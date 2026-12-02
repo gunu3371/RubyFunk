@@ -1,20 +1,20 @@
 {
-	"name": "@punktfunk/plugin-kit",
+	"name": "@rubyfunk/plugin-kit",
 	"version": "0.16.1",
-	"description": "Effect-based framework for punktfunk plugins: lifecycle runtime, config/state, sync engine, UI serving, CLI scaffold, and browser helpers.",
+	"description": "Effect-based framework for rubyfunk plugins: lifecycle runtime, config/state, sync engine, UI serving, CLI scaffold, and browser helpers.",
 	"type": "module",
 	"license": "MIT OR Apache-2.0",
-	"homepage": "https://git.unom.io/unom/punktfunk/src/branch/main/plugin-kit",
+	"homepage": "https://github.com/gunu3371/RubyFunk/blob/main/plugin-kit",
 	"repository": {
 		"type": "git",
-		"url": "https://git.unom.io/unom/punktfunk.git",
+		"url": "https://github.com/gunu3371/RubyFunk.git",
 		"directory": "plugin-kit"
 	},
 	"bugs": {
 		"url": "https://punktfunk.unom.io/community#bugs"
 	},
 	"keywords": [
-		"punktfunk",
+		"rubyfunk",
 		"plugin",
 		"framework",
 		"effect"
@@ -60,7 +60,7 @@
 	},
 	"peerDependencies": {
 		"effect": "^4.0.1",
-		"@punktfunk/host": "^0.4.0 || ^0.5.0 || ^0.6.0",
+		"@rubyfunk/host": "^0.4.0 || ^0.5.0 || ^0.6.0",
 		"react": "^19.2.0"
 	},
 	"peerDependenciesMeta": {
@@ -70,7 +70,7 @@
 	},
 	"devDependencies": {
 		"@biomejs/biome": "^2.6.9",
-		"@punktfunk/host": "file:../sdk",
+		"@rubyfunk/host": "file:../sdk",
 		"@types/bun": "^1.4.5",
 		"@types/react": "^19.3.3",
 		"effect": "4.0.1",

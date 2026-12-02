@@ -120,7 +120,7 @@ pub(crate) fn open(opts: DisplayCaptureOpts) -> Result<Box<dyn Capturer>> {
         DispatchQoS::UserInteractive,
         0,
     );
-    let queue = DispatchQueue::new("punktfunk-sck-capture", Some(&attr));
+    let queue = DispatchQueue::new("rubyfunk-sck-capture", Some(&attr));
     // SAFETY: the filter and configuration are live; `output` outlives the stream (the capturer
     // drops the stream first), and the stream keeps its delegate weakly.
     let stream = unsafe {

@@ -1,5 +1,5 @@
 //! JNI seam for one host's library change watch over the stream port
-//! (`punktfunk_core::client::library_watch`), so a shelf refreshes when the host's library
+//! (`rubyfunk_core::client::library_watch`), so a shelf refreshes when the host's library
 //! changes. Like [`crate::mgmt`] it takes no session handle.
 
 use crate::session::{jni_guard, lock_recover, HandleTable};
@@ -7,7 +7,7 @@ use jni::errors::LogErrorAndDefault;
 use jni::objects::{JObject, JString};
 use jni::sys::{jint, jlong};
 use jni::EnvUnowned;
-use punktfunk_core::client::library_watch::{LibraryWatch, Next};
+use rubyfunk_core::client::library_watch::{LibraryWatch, Next};
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -17,7 +17,9 @@ static WATCHES: HandleTable<Mutex<LibraryWatch>> = HandleTable::new(0x4000_0000_
 /// watch on the host at `host:port`, the stream port, as this device, refusing any host but
 /// `pinHex`, from `since`: the `event_seq` of the catalog on screen. `0` when none opened.
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_io_unom_punktfunk_kit_NativeBridge_nativeLibraryWatchOpen<'local>(
+pub extern "system" fn Java_io_github_gunu3371_rubyfunk_kit_NativeBridge_nativeLibraryWatchOpen<
+    'local,
+>(
     mut env: EnvUnowned<'local>,
     _this: JObject<'local>,
     host: JString<'local>,
@@ -32,7 +34,7 @@ pub extern "system" fn Java_io_unom_punktfunk_kit_NativeBridge_nativeLibraryWatc
         let cert: String = cert_pem.try_to_string(env)?;
         let key: String = key_pem.try_to_string(env)?;
         let pin_hex: String = pin_hex.try_to_string(env)?;
-        let Some(pin) = punktfunk_core::fp::parse_hex32(&pin_hex) else {
+        let Some(pin) = rubyfunk_core::fp::parse_hex32(&pin_hex) else {
             return Ok(0);
         };
         let port = port.clamp(0, u16::MAX as jint) as u16;
@@ -52,7 +54,7 @@ pub extern "system" fn Java_io_unom_punktfunk_kit_NativeBridge_nativeLibraryWatc
 /// `-1`: the host refused the watch or the handle is gone, so stop asking. Blocking; one thread
 /// calls it.
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_io_unom_punktfunk_kit_NativeBridge_nativeLibraryWatchNext(
+pub extern "system" fn Java_io_github_gunu3371_rubyfunk_kit_NativeBridge_nativeLibraryWatchNext(
     _env: EnvUnowned,
     _this: JObject,
     handle: jlong,
@@ -74,7 +76,7 @@ pub extern "system" fn Java_io_unom_punktfunk_kit_NativeBridge_nativeLibraryWatc
 /// `nativeLibraryWatchCursor(handle): Long` — the seq a watch opened later on the same host
 /// resumes from; `0` for a gone handle.
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_io_unom_punktfunk_kit_NativeBridge_nativeLibraryWatchCursor(
+pub extern "system" fn Java_io_github_gunu3371_rubyfunk_kit_NativeBridge_nativeLibraryWatchCursor(
     _env: EnvUnowned,
     _this: JObject,
     handle: jlong,
@@ -89,7 +91,7 @@ pub extern "system" fn Java_io_unom_punktfunk_kit_NativeBridge_nativeLibraryWatc
 /// `nativeLibraryWatchClose(handle)` — ends the watch. A `next` in flight keeps it until that call
 /// returns. Zero, stale and repeated closes are no-ops.
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_io_unom_punktfunk_kit_NativeBridge_nativeLibraryWatchClose(
+pub extern "system" fn Java_io_github_gunu3371_rubyfunk_kit_NativeBridge_nativeLibraryWatchClose(
     _env: EnvUnowned,
     _this: JObject,
     handle: jlong,

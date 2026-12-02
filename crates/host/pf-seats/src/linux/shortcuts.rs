@@ -7,7 +7,7 @@
 //! - The start folder belongs to the owner, is deeper than directly in the owner's home, and
 //!   passes the limits of a granted root ([`libraries::shareable`]).
 //!
-//! The seat sees the folder at `/run/media/punktfunk/shortcuts/<key>` as an [`Overlay`]. A game
+//! The seat sees the folder at `/run/media/rubyfunk/shortcuts/<key>` as an [`Overlay`]. A game
 //! that saves beside itself then keeps each person's saves apart, and the owner's folder never
 //! changes. A custom Proton tool that such a shortcut maps arrives the same way and is linked
 //! into the seat's `compatibilitytools.d`. If a shortcut's launch options still name the owner's
@@ -221,7 +221,7 @@ fn pick(state: &Path, seat: &Passwd, owner: &Passwd, root: &Path, libraries: &[L
 }
 
 /// The owner's custom Proton tools that a row of `picked` maps, each as an overlay at
-/// `/run/media/punktfunk/tools/<key>`. A Valve Proton is a Steam app in a shared library, and a
+/// `/run/media/rubyfunk/tools/<key>`. A Valve Proton is a Steam app in a shared library, and a
 /// system tool every account has.
 fn tools(
     state: &Path,
@@ -587,7 +587,7 @@ mod tests {
         ));
         assert!(names_home(&with("--cfg /home/o/.config/x"), homes));
         assert!(!names_home(
-            &with("--data /run/media/punktfunk/shortcuts/00aa/x"),
+            &with("--data /run/media/rubyfunk/shortcuts/00aa/x"),
             homes
         ));
         assert!(!names_home(&with("/home/other/x /home/o2/x"), homes));

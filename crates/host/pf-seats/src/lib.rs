@@ -1,7 +1,7 @@
 //! The seat supervisor: it creates, starts and stops the seats of one machine, as many as the
 //! box's seat limit allows.
 //!
-//! A seat is one player's own desktop: an OS account, a session and a `punktfunk-host serve` of
+//! A seat is one player's own desktop: an OS account, a session and a `rubyfunk-host serve` of
 //! its own. `README.md` beside this crate's `Cargo.toml` maps who runs as whom. `CONTEXT.md` at
 //! the repo root defines the words.
 //!
@@ -11,9 +11,9 @@
 //! run on a fake.
 //!
 //! - Linux (`linux`): one user, one logind session and one systemd unit per seat, run by the
-//!   root daemon `punktfunk-seats` behind a Unix socket.
+//!   root daemon `rubyfunk-seats` behind a Unix socket.
 //! - Windows (`windows`): one local account and one loopback Remote Desktop session per seat,
-//!   run inside the punktfunk service behind a named pipe.
+//!   run inside the rubyfunk service behind a named pipe.
 
 // Off Windows, `unsafe` is allowed in four places only: `linux::pam` (libpam), `linux::login`
 // (signals and the privilege drop), the `SO_PEERPIDFD` read in `linux::login_password` and

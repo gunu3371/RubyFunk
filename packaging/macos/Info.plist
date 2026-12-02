@@ -3,15 +3,15 @@
 <plist version="1.0">
 <dict>
 	<key>CFBundleIdentifier</key>
-	<string>io.unom.punktfunk.host</string>
+	<string>io.github.gunu3371.rubyfunk.host</string>
 	<key>CFBundleExecutable</key>
-	<string>punktfunk-host</string>
+	<string>rubyfunk-host</string>
 	<key>CFBundleName</key>
-	<string>Punktfunk Host</string>
+	<string>RubyFunk Host</string>
 	<key>CFBundleDevelopmentRegion</key>
 	<string>en</string>
 	<key>CFBundleDisplayName</key>
-	<string>Punktfunk Host</string>
+	<string>RubyFunk Host</string>
 	<key>CFBundleIconFile</key>
 	<string>AppIcon</string>
 	<key>CFBundleIconName</key>
@@ -36,7 +36,7 @@
 	<string>Copyright © 2026 unom - Enrico Bühler</string>
 	<key>NSBonjourServices</key>
 	<array>
-		<string>_punktfunk._udp</string>
+		<string>_rubyfunk._udp</string>
 		<string>_nvstream._tcp</string>
 	</array>
 </dict>

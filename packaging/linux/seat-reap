@@ -1,5 +1,5 @@
 #!/bin/sh
-# punktfunk-seat@.service ExecStopPost=+ (root): kills the logind session the runner recorded,
+# rubyfunk-seat@.service ExecStopPost=+ (root): kills the logind session the runner recorded,
 # so nothing a seat started outlives its unit. pam_systemd moves the runner's processes into
 # session-N.scope, where stopping the unit can't reach them.
 #
@@ -7,7 +7,7 @@
 # session id, and that session must belong to the seat user being stopped. It is opened without
 # following a link or waiting on a FIFO, which would hang the stop and skip the unmounts after it.
 user=$1
-file=/run/punktfunk-seat-$user/session
+file=/run/rubyfunk-seat-$user/session
 id=$(dd if="$file" bs=32 count=1 iflag=nofollow,nonblock 2>/dev/null | tr -d '\n')
 case $id in
 '' | *[!0-9a-z]*) exit 0 ;;

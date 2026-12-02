@@ -6,7 +6,7 @@ import { QrButton } from "./ConnectQr";
 
 /**
  * One labelled, monospaced value with a copy button: the host address, or the
- * `punktfunk://connect/` link (`connectLink`). With `qr`, a second button shows that link as a
+ * `rubyfunk://connect/` link (`connectLink`). With `qr`, a second button shows that link as a
  * QR code.
  */
 export const CopyRow: FC<{ label: string; value: string; qr?: string }> = ({

@@ -43,12 +43,12 @@ const post = (p, body) =>
 
 // ── /manifestSearch ─────────────────────────────────────────────────────────────────────────────
 {
-  const res = await post("manifestSearch", { Query: { KeyWord: "punktfunk", MatchType: "Substring" } });
+  const res = await post("manifestSearch", { Query: { KeyWord: "rubyfunk", MatchType: "Substring" } });
   const body = await res.json();
-  check("search substring 'punktfunk': 200", res.status === 200, `got ${res.status}`);
+  check("search substring 'rubyfunk': 200", res.status === 200, `got ${res.status}`);
   check("search: Data is a non-empty array", Array.isArray(body.Data) && body.Data.length > 0);
   const hit = body.Data?.[0];
-  check("search: PackageIdentifier present", hit?.PackageIdentifier === "unom.PunktfunkHost");
+  check("search: PackageIdentifier present", hit?.PackageIdentifier === "gunu3371.RubyFunkHost");
   check("search: PackageName + Publisher present (schema-required)", !!hit?.PackageName && !!hit?.Publisher);
   check("search: Versions non-empty (minItems 1)", Array.isArray(hit?.Versions) && hit.Versions.length > 0);
   check("search: version carries ProductCodes for ARP correlation", Array.isArray(hit?.Versions?.[0]?.ProductCodes) && hit.Versions[0].ProductCodes.length > 0);
@@ -64,7 +64,7 @@ const post = (p, body) =>
 }
 {
   const res = await post("manifestSearch", {
-    Inclusions: [{ PackageMatchField: "PackageIdentifier", RequestMatch: { KeyWord: "unom.PunktfunkHost", MatchType: "CaseInsensitive" } }],
+    Inclusions: [{ PackageMatchField: "PackageIdentifier", RequestMatch: { KeyWord: "gunu3371.RubyFunkHost", MatchType: "CaseInsensitive" } }],
   });
   check("Inclusions on PackageIdentifier match", res.status === 200);
 }
@@ -78,7 +78,7 @@ const post = (p, body) =>
 {
   // An unsupported field must never accidentally match — we told the client we don't serve it.
   const res = await post("manifestSearch", {
-    Filters: [{ PackageMatchField: "NormalizedPackageNameAndPublisher", RequestMatch: { KeyWord: "punktfunkhostunom", MatchType: "Exact" } }],
+    Filters: [{ PackageMatchField: "NormalizedPackageNameAndPublisher", RequestMatch: { KeyWord: "rubyfunkhostunom", MatchType: "Exact" } }],
   });
   check("unsupported match field yields no match", res.status === 204, `got ${res.status}`);
 }
@@ -89,7 +89,7 @@ const post = (p, body) =>
 
 // ── /packageManifests/{id} ──────────────────────────────────────────────────────────────────────
 {
-  const res = await get("packageManifests/unom.PunktfunkHost");
+  const res = await get("packageManifests/gunu3371.RubyFunkHost");
   const body = await res.json();
   check("manifest: 200", res.status === 200, `got ${res.status}`);
   const v = body.Data?.Versions?.[0];
@@ -118,7 +118,7 @@ const post = (p, body) =>
   );
 }
 {
-  const res = await get("packageManifests/UNOM.PUNKTFUNKHOST");
+  const res = await get("packageManifests/UNOM.RUBYFUNKHOST");
   check("manifest: PackageIdentifier is case-insensitive", res.status === 200, `got ${res.status}`);
 }
 {
@@ -127,7 +127,7 @@ const post = (p, body) =>
   check("manifest: unknown id -> 204, no body", res.status === 204 && (await res.text()) === "", `got ${res.status}`);
 }
 {
-  const res = await get("packageManifests/unom.PunktfunkHost?Version=0.0.0-nope");
+  const res = await get("packageManifests/gunu3371.RubyFunkHost?Version=0.0.0-nope");
   check("manifest: unknown ?Version -> 204", res.status === 204, `got ${res.status}`);
 }
 {
@@ -140,15 +140,15 @@ const byCode = async (code) =>
   post("manifestSearch", { Inclusions: [{ PackageMatchField: "ProductCode", RequestMatch: { KeyWord: code, MatchType: "Exact" } }] });
 {
   // ARP correlation: each package answers only to its own ProductCode.
-  const host = await (await byCode("{7C9E6A52-1F4B-4E8D-A3C7-2B5D8F1E0A93}_is1")).json();
-  check("ProductCode finds the host alone", host.Data?.map((p) => p.PackageIdentifier).join() === "unom.PunktfunkHost");
+  const host = await (await byCode("{83A06109-E816-5458-906C-CA987C55D3A4}_is1")).json();
+  check("ProductCode finds the host alone", host.Data?.map((p) => p.PackageIdentifier).join() === "gunu3371.RubyFunkHost");
 }
 // A catalogue built from releases has no client until one carries its manifests, and the host's
 // release job must not fail for that.
-if (!DATA.packages.some((p) => p.PackageIdentifier === "unom.PunktfunkClient")) {
+if (!DATA.packages.some((p) => p.PackageIdentifier === "gunu3371.RubyFunkClient")) {
   console.log("skip client checks: no release carries its manifests yet");
 } else {
-  const res = await get("packageManifests/unom.PunktfunkClient");
+  const res = await get("packageManifests/gunu3371.RubyFunkClient");
   const body = await res.json();
   check("client manifest: 200", res.status === 200, `got ${res.status}`);
   const v = body.Data?.Versions?.[0];
@@ -165,8 +165,8 @@ if (!DATA.packages.some((p) => p.PackageIdentifier === "unom.PunktfunkClient")) 
   );
   check("client: silent switches folded into the entry", !!byArch.arm64?.InstallerSwitches?.Silent);
   check("client: other locales present", (v?.Locales ?? []).length >= 5, `got ${v?.Locales?.length}`);
-  const code = await (await byCode("{52464E61-68A1-4621-B6B3-5B8BBB823D1A}_is1")).json();
-  check("ProductCode finds the client alone", code.Data?.map((p) => p.PackageIdentifier).join() === "unom.PunktfunkClient");
+  const code = await (await byCode("{4A50073A-5798-51F0-8918-F3260AE0F3F5}_is1")).json();
+  check("ProductCode finds the client alone", code.Data?.map((p) => p.PackageIdentifier).join() === "gunu3371.RubyFunkClient");
 }
 
 console.log(failed === 0 ? "\nall checks passed" : `\n${failed} CHECK(S) FAILED`);

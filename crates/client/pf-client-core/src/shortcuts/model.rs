@@ -1,7 +1,7 @@
 //! A shortcut is a trigger bound to an action; [`Shortcuts`] is the `shortcuts` blob.
 
 use crate::overlay_actions::SlotId;
-use punktfunk_core::input::{gamepad as wire, key_vk};
+use rubyfunk_core::input::{gamepad as wire, key_vk};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 

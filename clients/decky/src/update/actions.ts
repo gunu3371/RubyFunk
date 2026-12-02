@@ -112,7 +112,7 @@ function clientUpdateResultBody(r: Awaited<ReturnType<typeof updateClient>>): st
  * Apply whichever updates are pending.
  *
  * The CLIENT goes first and is awaited, by whichever route its install supports — a `flatpak
- * update` in the scope it is installed in, or the packaged root helper via `punktfunk-client
+ * update` in the scope it is installed in, or the packaged root helper via `rubyfunk-client
  * --apply-update`. An install neither can serve is not attempted at all: the user gets the
  * command in a toast, because a button that can only fail teaches nothing.
  *
@@ -165,7 +165,7 @@ export async function applyUpdate(
           // The name Decky uninstalls before extracting the new zip — it locates the folder by
           // matching plugin.json "name", so this must equal THIS build's plugin.json name (the
           // brand-cased one), not the lowercase on-disk dir.
-          "Punktfunk",
+          "RubyFunk",
           plugin.latest,
           plugin.hash,
           INSTALL_TYPE_UPDATE,

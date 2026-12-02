@@ -1,8 +1,8 @@
 //! The Linux platform: one user, one logind session and one systemd unit per seat.
 //!
-//! The root daemon `punktfunk-seats` runs [`LinuxBackend`] behind [`socket`]. A seat is the unit
-//! `punktfunk-seat@<user>.service`: it logs the user in through PAM and runs `seat-session`, a
-//! headless compositor and an ordinary `punktfunk-host serve`. Everything the seat runs is a
+//! The root daemon `rubyfunk-seats` runs [`LinuxBackend`] behind [`socket`]. A seat is the unit
+//! `rubyfunk-seat@<user>.service`: it logs the user in through PAM and runs `seat-session`, a
+//! headless compositor and an ordinary `rubyfunk-host serve`. Everything the seat runs is a
 //! child of the unit, so the unit's bind mounts reach it.
 //!
 //! What the daemon may do to a seat's account depends on whose account it is ([`SeatAccount`]).
@@ -86,9 +86,9 @@ use std::time::{Duration, Instant};
 use sync::sync_loop;
 
 /// The supervisor's own state: the ledger, every seat's home and trust copy, the shared games
-/// folder. Only root can change it. The door has its own directory, `/var/lib/punktfunk`, and
+/// folder. Only root can change it. The door has its own directory, `/var/lib/rubyfunk`, and
 /// only reads files here.
-pub const STATE_DIR: &str = "/var/lib/punktfunk-seats";
+pub const STATE_DIR: &str = "/var/lib/rubyfunk-seats";
 
 /// A seat's save exchange: `out` holds what its host exported for the owner's plugins, `in`
 /// what the owner's host hands back. The same path inside the seat's unit.
@@ -419,10 +419,10 @@ impl Inner {
         )
     }
 
-    /// Writes `token` as the seat's token file, for the box's client to present: the `punktfunk`
+    /// Writes `token` as the seat's token file, for the box's client to present: the `rubyfunk`
     /// user's when there is one.
     fn write_token(&self, seat: &Seat, token: &str) -> Result<(), BackendError> {
-        let door = accounts::lookup("punktfunk")?;
+        let door = accounts::lookup("rubyfunk")?;
         layout::write_host_token(
             &self.state,
             &seat.id,
@@ -433,7 +433,7 @@ impl Inner {
 }
 
 impl LinuxBackend {
-    /// `box_dir` is the door's directory, `/var/lib/punktfunk`; `state` is [`STATE_DIR`].
+    /// `box_dir` is the door's directory, `/var/lib/rubyfunk`; `state` is [`STATE_DIR`].
     /// Creates the directories seats live in and starts the thread that keeps trust copies and
     /// the games ACL current.
     pub fn open(
@@ -792,7 +792,7 @@ impl PlatformBackend for LinuxBackend {
     }
 
     /// A root-owned copy of the certificate the seat's host serves, for the service to pin: from
-    /// `~/.config/punktfunk`, or for a person's row from the row's own config directory. Either
+    /// `~/.config/rubyfunk`, or for a person's row from the row's own config directory. Either
     /// is a user's, which root doesn't own, so the copy is taken through directory handles and
     /// never waits on what is there ([`trust_copy::copy_pin`]).
     fn host_config_dir(&self, seat: &Seat) -> Option<PathBuf> {
@@ -1080,8 +1080,8 @@ mod tests {
         let error = run("x_failed", "sh", &["-c", "echo boom >&2; exit 3"]).unwrap_err();
         assert_eq!(error.code, "x_failed");
         assert_eq!(error.message, "sh -c: boom");
-        let missing = run("x_failed", "no-such-tool-punktfunk", &[]).unwrap_err();
-        assert!(missing.message.starts_with("run no-such-tool-punktfunk"));
+        let missing = run("x_failed", "no-such-tool-rubyfunk", &[]).unwrap_err();
+        assert!(missing.message.starts_with("run no-such-tool-rubyfunk"));
         assert_eq!(run("x", "echo", &["hi"]).unwrap(), "hi\n");
     }
 }

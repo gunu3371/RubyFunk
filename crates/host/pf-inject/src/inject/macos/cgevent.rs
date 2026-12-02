@@ -4,7 +4,7 @@
 //! needs (the cursor, the stream display's bounds) and builds and posts what the plan lists.
 //! Posting needs the Accessibility grant ([`post_event_access`]); without it
 //! [`CgEventInjector::open`] fails and the injector service retries on its backoff. With
-//! `PUNKTFUNK_HID_INPUT=1` the virtual HID device ([`crate::hid_input`]) takes what it can
+//! `RUBYFUNK_HID_INPUT=1` the virtual HID device ([`crate::hid_input`]) takes what it can
 //! say first.
 
 use crate::cgevent_plan::{
@@ -25,8 +25,8 @@ use objc2_core_graphics::{
     CGEventTapLocation, CGEventType, CGMainDisplayID, CGMouseButton, CGPreflightPostEventAccess,
     CGRequestPostEventAccess, CGScrollEventUnit,
 };
-use punktfunk_core::input::{InputEvent, InputKind};
-use punktfunk_core::quic::PenTransition;
+use rubyfunk_core::input::{InputEvent, InputKind};
+use rubyfunk_core::quic::PenTransition;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, Once};

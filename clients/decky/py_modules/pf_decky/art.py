@@ -1,7 +1,7 @@
 """Artwork for the Steam shortcuts: the plugin's own, and a game's own for its stream shortcut.
 
 A stream started from a game's page runs under a hidden shortcut named after the game, so the
-overlay, the "now playing" surfaces and friends see the game, not "Punktfunk", and the art has to
+overlay, the "now playing" surfaces and friends see the game, not "RubyFunk", and the art has to
 match. Steam keeps every library image it has shown in ``appcache/librarycache``; what is not
 there is on the store CDN under the same file name. Art is cosmetic: a missing piece is omitted,
 never a failure, and no launch waits on it.
@@ -25,7 +25,7 @@ _MAX_ART_BYTES = 8 * 1024 * 1024
 def _fetch_bytes(url: str, timeout: float = 10.0) -> bytes:
     """Blocking HTTPS GET of a small binary (run in an executor). Raises on any failure, an
     over-long body included — a truncated image is worse than falling through to the next CDN."""
-    req = urllib.request.Request(url, headers={"User-Agent": "punktfunk-decky"})
+    req = urllib.request.Request(url, headers={"User-Agent": "rubyfunk-decky"})
     with urllib.request.urlopen(req, timeout=timeout, context=update._ssl_context()) as resp:
         data = resp.read(_MAX_ART_BYTES + 1)
     if len(data) > _MAX_ART_BYTES:
@@ -151,7 +151,7 @@ async def game_art(appid: int, icon_hash: str) -> dict:
         else:
             decky.logger.info("no icon for %s (hash %s)", appid, icon_hash[:8])
     if "icon" not in art:
-        # Never a gray box: the Punktfunk icon stands in when the game's own is nowhere.
+        # Never a gray box: the RubyFunk icon stands in when the game's own is nowhere.
         fallback = Path(decky.DECKY_PLUGIN_DIR) / "assets" / "icon.png"
         try:
             art["icon"] = base64.b64encode(fallback.read_bytes()).decode()

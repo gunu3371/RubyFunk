@@ -86,8 +86,8 @@ that source. Plugins from it are never **Verified**.
 <Tab value="Linux">
 
 ```sh
-punktfunk-host plugins add rom-manager
-punktfunk-host plugins enable           # only if the runner is off
+rubyfunk-host plugins add rom-manager
+rubyfunk-host plugins enable           # only if the runner is off
 ```
 
 </Tab>
@@ -96,20 +96,20 @@ punktfunk-host plugins enable           # only if the runner is off
 Run from an elevated PowerShell; the plugins directory is admin-owned.
 
 ```powershell
-punktfunk-host plugins add playnite
-punktfunk-host plugins enable           # only if the runner is off
+rubyfunk-host plugins add playnite
+rubyfunk-host plugins enable           # only if the runner is off
 ```
 
-If `punktfunk-host` isn't found, open a new terminal, or use
-`& "$env:ProgramFiles\punktfunk\punktfunk-host.exe"`.
+If `rubyfunk-host` isn't found, open a new terminal, or use
+`& "$env:ProgramFiles\rubyfunk\rubyfunk-host.exe"`.
 
 </Tab>
 </Tabs>
 
 Every `plugins` command is in [Host CLI](/docs/host-cli#plugins).
 
-A bare name installs the first-party package from Punktfunk's registry: `playnite` is
-`@punktfunk/plugin-playnite`. Any other name comes from the public npm registry and needs
+A bare name installs the first-party package from RubyFunk's registry: `playnite` is
+`@rubyfunk/plugin-playnite`. Any other name comes from the public npm registry and needs
 `--allow-public-registry`.
 
 ## Where plugins run
@@ -126,7 +126,7 @@ not it uses the network. On **Windows** it is an AppContainer under the
 drives. Still, a plugin is code on your host: install only plugins you trust, and on a Mac don't
 count on a service that listens only on `localhost` to keep a plugin out.
 
-Scripts you put in `~/.config/punktfunk/scripts/` are your own code; they run in the runner itself,
+Scripts you put in `~/.config/rubyfunk/scripts/` are your own code; they run in the runner itself,
 not in a plugin sandbox.
 
 ## Give a plugin a folder
@@ -184,22 +184,22 @@ reaches the server at `127.0.0.1:<port>`.
 
 A plugin that doesn't ask yet can be given the port by hand: under **Plugins** → **Installed**,
 type the port into **Allow a port on this computer** on the plugin's row and choose **Allow**, or
-run `punktfunk-host plugins grant <plugin> 127.0.0.1:<port>`. Then point the plugin at
+run `rubyfunk-host plugins grant <plugin> 127.0.0.1:<port>`. Then point the plugin at
 `http://127.0.0.1:<port>`.
 
 **Plugins** → **Installed** lists the ports a plugin was allowed or refused; remove one there, or
-choose **Ask again**. A plugin is never given a port of Punktfunk's own, 47980 to 48010.
+choose **Ask again**. A plugin is never given a port of RubyFunk's own, 47980 to 48010.
 
 ## Update and remove
 
 - **Update:** **Update to &lt;version&gt;** or **Update all** on **Installed** installs the
-  catalog's version and restarts the runner. `punktfunk-host plugins add <name>` installs the
+  catalog's version and restarts the runner. `rubyfunk-host plugins add <name>` installs the
   newest version in the registry instead. An update the host refuses, because the package isn't
   the one the catalog checked, leaves the version you had installed and running.
-- **Remove:** **Uninstall**, or `punktfunk-host plugins remove <name>`. Both drop the plugin's
+- **Remove:** **Uninstall**, or `rubyfunk-host plugins remove <name>`. Both drop the plugin's
   titles from the library and restart the runner. Its settings stay in
   `plugin-state/<plugin>/` in the config directory, so a reinstall picks them up.
-- **Stop every plugin:** **Disable runner** on **Installed**, or `punktfunk-host plugins disable`.
+- **Stop every plugin:** **Disable runner** on **Installed**, or `rubyfunk-host plugins disable`.
   The host keeps streaming; you lose plugin game sources and automation.
 
 ## Troubleshooting
@@ -210,20 +210,20 @@ The runner is its own package. Install it, then press **Enable runner**:
 
 | Host | Install |
 |---|---|
-| Ubuntu | `sudo apt install punktfunk-scripting` |
-| Fedora | `sudo dnf install punktfunk-scripting` |
-| Arch | `sudo pacman -Syu punktfunk-scripting` |
+| Ubuntu | `sudo apt install rubyfunk-scripting` |
+| Fedora | `sudo dnf install rubyfunk-scripting` |
+| Arch | `sudo pacman -Syu rubyfunk-scripting` |
 | Steam Deck on-device build | Re-run `scripts/steamdeck/install.sh` |
-| NixOS | `services.punktfunk.scripting.enable` (on whenever the host is) |
+| NixOS | `services.rubyfunk.scripting.enable` (on whenever the host is) |
 | Windows | Re-run the host setup |
 
-Installed but still reported missing? The host service can't find the `punktfunk-scripting`
-executable on its `PATH`. Point `PUNKTFUNK_SCRIPTING` at it ([Configuration](/docs/configuration)).
+Installed but still reported missing? The host service can't find the `rubyfunk-scripting`
+executable on its `PATH`. Point `RUBYFUNK_SCRIPTING` at it ([Configuration](/docs/configuration)).
 
 ### The plugin runner keeps failing to start
 
-Read its log: `journalctl --user -u punktfunk-scripting -f` on Linux,
-`%ProgramData%\punktfunk\plugin-state\runner.log` on Windows. The console's **Troubleshooting**
+Read its log: `journalctl --user -u rubyfunk-scripting -f` on Linux,
+`%ProgramData%\rubyfunk\plugin-state\runner.log` on Windows. The console's **Troubleshooting**
 page shows plugin output too, under the `plugin:<name>` sources (`plugin:runner` for the runner).
 A log that ends with `plugins can't be sandboxed here` is the [next entry](#plugins-cant-be-sandboxed-here).
 
@@ -238,11 +238,11 @@ Repair the sandbox, then start the runner. It stays stopped until you do.
 
 | Host | Repair | Start the runner |
 |---|---|---|
-| Linux | Install `bubblewrap` 0.8 or newer, or allow unprivileged user namespaces. | `systemctl --user restart punktfunk-scripting` |
-| Windows | Re-run the host setup. | `Start-ScheduledTask -TaskName PunktfunkScripting`, from an elevated PowerShell |
+| Linux | Install `bubblewrap` 0.8 or newer, or allow unprivileged user namespaces. | `systemctl --user restart rubyfunk-scripting` |
+| Windows | Re-run the host setup. | `Start-ScheduledTask -TaskName RubyFunkScripting`, from an elevated PowerShell |
 
-As a last resort on Linux, `Environment=PUNKTFUNK_PLUGIN_SANDBOX=off` in
-`systemctl --user edit punktfunk-scripting` runs plugins with your whole account's access; the
+As a last resort on Linux, `Environment=RUBYFUNK_PLUGIN_SANDBOX=off` in
+`systemctl --user edit rubyfunk-scripting` runs plugins with your whole account's access; the
 console warns while it is set.
 
 ### A plugin can't read one of its folders
@@ -254,7 +254,7 @@ drive: it can be asked for once someone is signed in on the host.
 
 ### Plugin interfaces are unavailable
 
-The console couldn't open its plugin port (TCP 47993 by default). Set `PUNKTFUNK_UI_PLUGIN_PORT` to
+The console couldn't open its plugin port (TCP 47993 by default). Set `RUBYFUNK_UI_PLUGIN_PORT` to
 a free port ([Configuration](/docs/configuration)) and restart the console.
 
 ### Trust this plugin's port once
@@ -264,9 +264,9 @@ Your browser hasn't accepted the host's certificate for the plugin port, or the 
 
 ### No plugin output yet
 
-The runner isn't running. Check with `punktfunk-host plugins status`.
+The runner isn't running. Check with `rubyfunk-host plugins status`.
 
 ## Writing a plugin
 
-Plugins are TypeScript packages built on `@punktfunk/plugin-kit`. See
+Plugins are TypeScript packages built on `@rubyfunk/plugin-kit`. See
 [Writing plugins](/docs/developers/writing-plugins).

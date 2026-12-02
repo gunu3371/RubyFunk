@@ -113,7 +113,7 @@ test("each stream the box serves reaches a seat's page while it stays open", asy
 	const rust = readFileSync(
 		join(
 			import.meta.dir,
-			"../../../crates/host/punktfunk-host/src/mgmt/owner.rs",
+			"../../../crates/host/rubyfunk-host/src/mgmt/owner.rs",
 		),
 		"utf8",
 	);
@@ -123,8 +123,8 @@ test("each stream the box serves reaches a seat's page while it stays open", asy
 		[...(tails ?? "").matchAll(/"([^"]+)"/g)].map((m) => m[1]).sort(),
 	);
 
-	process.env.PUNKTFUNK_MGMT_URL = `http://127.0.0.1:${seatHost.port}`;
-	process.env.PUNKTFUNK_MGMT_TOKEN = "t0k";
+	process.env.RUBYFUNK_MGMT_URL = `http://127.0.0.1:${seatHost.port}`;
+	process.env.RUBYFUNK_MGMT_TOKEN = "t0k";
 	const handle = toWebHandler(createApp().use(seatRoute));
 	try {
 		for (const stream of streams) {
@@ -139,7 +139,7 @@ test("each stream the box serves reaches a seat's page while it stays open", asy
 			expect(asked.pop()).toBe(`${base}/${rest}`);
 		}
 	} finally {
-		delete process.env.PUNKTFUNK_MGMT_URL;
-		delete process.env.PUNKTFUNK_MGMT_TOKEN;
+		delete process.env.RUBYFUNK_MGMT_URL;
+		delete process.env.RUBYFUNK_MGMT_TOKEN;
 	}
 });

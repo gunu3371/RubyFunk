@@ -149,7 +149,7 @@ pub enum GroupBy {
 /// known language. Kanji, hanzi and Hangul compare by code point. ー keeps its code point, so
 /// スーパー follows the other ス titles.
 pub fn sort_title(title: &str) -> String {
-    let relaxed: String = punktfunk_core::search::fold(title)
+    let relaxed: String = rubyfunk_core::search::fold(title)
         .chars()
         .map(|c| match c {
             'á' | 'à' | 'â' | 'ä' | 'ã' | 'å' => 'a',

@@ -458,7 +458,7 @@ mod tests {
         }
         // The rules seats add to block the port are not a way in.
         let block = "v2.33|Action=Block|Active=TRUE|Dir=In|Protocol=6|LPort=3390|\
-                     RA4=0.0.0.0-126.255.255.255|Name=punktfunk seat listener (TCP)|";
+                     RA4=0.0.0.0-126.255.255.255|Name=rubyfunk seat listener (TCP)|";
         assert!(!reaches_rdp_from_network(block, Some(3390)));
     }
 
@@ -466,8 +466,8 @@ mod tests {
     #[test]
     fn the_seat_listener_is_blocked_only_by_both_rules() {
         const NAMES: [&str; 2] = [
-            "punktfunk seat listener (TCP)",
-            "punktfunk seat listener (UDP)",
+            "rubyfunk seat listener (TCP)",
+            "rubyfunk seat listener (UDP)",
         ];
         let rule = |name: &str| {
             format!(

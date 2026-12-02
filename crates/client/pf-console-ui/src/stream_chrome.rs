@@ -3,7 +3,7 @@
 //! (`OverlayFrame::rects`). Platform-free so the Mac tests prove that reach on a raster.
 
 use crate::theme::{fill, Fonts, W};
-use punktfunk_core::hud::{HudCorner, HudLine, Role};
+use rubyfunk_core::hud::{HudCorner, HudLine, Role};
 use skia_safe::{Canvas, Color4f, IRect, Point, RRect, Rect, RoundOut};
 
 /// Chrome metrics in px at 100 % (96 dpi). Multiply by the display scale: the overlay
@@ -69,7 +69,7 @@ pub(crate) fn draw_hud(
     };
     let mut row = 0;
     if let Some(muted) = hud.mic_notice {
-        pill(punktfunk_core::audio::mic_mute_label(muted), muted, row);
+        pill(rubyfunk_core::audio::mic_mute_label(muted), muted, row);
         row += 1;
     }
     if !hud.audio_mute.is_empty() {
@@ -280,7 +280,7 @@ pub(crate) fn draw_hint_pill(
 mod tests {
     use super::*;
     use crate::theme::{test_fonts, TEST_FALLBACK};
-    use punktfunk_core::hud::{format, Extra, Hdr, StatsSnapshot, StatsVerbosity, Summary};
+    use rubyfunk_core::hud::{format, Extra, Hdr, StatsSnapshot, StatsVerbosity, Summary};
     use skia_safe::{AlphaType, ColorType, ImageInfo};
 
     /// A wide window, and a narrow one where the panel and the hint fit by shrinking.

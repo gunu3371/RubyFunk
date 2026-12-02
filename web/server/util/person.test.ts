@@ -205,7 +205,7 @@ describe("the ticket page", () => {
 		const squatter = Bun.serve({
 			port: 0,
 			hostname: "127.0.0.1",
-			tls: selfSigned("punktfunk test seat"),
+			tls: selfSigned("rubyfunk test seat"),
 			fetch: async (req) => {
 				heard.push(await req.text());
 				return Response.json({});
@@ -241,8 +241,8 @@ describe("a person's calls", () => {
 		const toBox = boxCalls.at(-1);
 		expect(toBox?.authorization).toBeNull();
 		expect(toBox?.cookie).toBeNull();
-		expect(toBox?.headers["x-punktfunk-person-session"]).toBe(seatSays.token);
-		expect(toBox?.headers["x-punktfunk-person-profile"]).toBe(PROFILE);
+		expect(toBox?.headers["x-rubyfunk-person-session"]).toBe(seatSays.token);
+		expect(toBox?.headers["x-rubyfunk-person-profile"]).toBe(PROFILE);
 		expect(new URLSearchParams(toBox?.search).getAll("as")).toEqual([PROFILE]);
 		expect(new URLSearchParams(toBox?.search).get("limit")).toBe("5");
 

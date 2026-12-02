@@ -20,8 +20,8 @@ use serde::{Deserialize, Serialize};
 
 /// IddCx `ConnectorIndex` is `< MaxMonitorsSupported` (16). Shared map: `1..=15`.
 const MAX_ID: u32 = 15;
-const SEAT_SLOT_ENV: &str = "PUNKTFUNK_SEAT_DISPLAY_SLOT";
-const SEATS_REGISTRY_KEY: &str = r"HKLM\SOFTWARE\Punktfunk\Seats";
+const SEAT_SLOT_ENV: &str = "RUBYFUNK_SEAT_DISPLAY_SLOT";
+const SEATS_REGISTRY_KEY: &str = r"HKLM\SOFTWARE\RubyFunk\Seats";
 
 /// The highest connector the console host keeps beside seats on a box whose seat limit is
 /// `seat_limit`: the one below the lowest slot that limit gives a seat
@@ -772,7 +772,7 @@ mod tests {
         }
         assert_eq!(
             WindowsSlotError::OverrideOutOfRange(7).to_string(),
-            "PUNKTFUNK_SEAT_DISPLAY_SLOT=7 is outside the reserved connector slots 8..=15"
+            "RUBYFUNK_SEAT_DISPLAY_SLOT=7 is outside the reserved connector slots 8..=15"
         );
     }
 

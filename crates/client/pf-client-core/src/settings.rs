@@ -12,7 +12,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 /// Overlay tier and corner. Live in the core so every client formats with the same enums.
-pub use punktfunk_core::hud::{HudCorner, StatsVerbosity};
+pub use rubyfunk_core::hud::{HudCorner, StatsVerbosity};
 
 /// An option's label in a `(stored value, label)` table, read when the menu is drawn.
 pub type Label = fn() -> &'static str;
@@ -152,7 +152,7 @@ pub struct Settings {
     /// Requested encoder bitrate (kbps); 0 = host default.
     pub bitrate_kbps: u32,
     /// PyroWave quality, bits per pixel in `[BPP_FLOOR, BPP_MAX]`
-    /// ([`punktfunk_core::pyrowave`]). The most a PyroWave session sends; Automatic adapts
+    /// ([`rubyfunk_core::pyrowave`]). The most a PyroWave session sends; Automatic adapts
     /// under it.
     #[serde(default = "default_pyrowave_bpp")]
     pub pyrowave_bpp: f64,
@@ -160,7 +160,7 @@ pub struct Settings {
     /// supersamples; `< 1` under-renders; `1.0` = native. Clamped even, codec max.
     pub render_scale: f64,
     /// How a frame whose aspect differs from the window fills it: `"fit"` (default, bars),
-    /// `"crop"` or `"stretch"`. Parsed with `punktfunk_core::video_fit::VideoFit::from_name`;
+    /// `"crop"` or `"stretch"`. Parsed with `rubyfunk_core::video_fit::VideoFit::from_name`;
     /// unknown reads as fit.
     #[serde(default = "default_video_fit")]
     pub video_fit: String,
@@ -214,7 +214,7 @@ pub struct Settings {
     pub mic_enabled: bool,
     /// Platform echo cancellation (PipeWire echo-cancelled source; WASAPI Communications
     /// category). Default on — without it a laptop speaker looping host audio is heard
-    /// by the mic. `PUNKTFUNK_NO_AEC=1` overrides off. Only while `mic_enabled`.
+    /// by the mic. `RUBYFUNK_NO_AEC=1` overrides off. Only while `mic_enabled`.
     #[serde(default = "default_true")]
     pub echo_cancel: bool,
     /// Requested channels: 2 (stereo), 6 (5.1), 8 (7.1). Host clamps; decoder follows.
@@ -242,9 +242,9 @@ pub struct Settings {
     ///
     /// A stored value is not validated. Pre-native spellings `"vulkan"`/`"vaapi"`/`"d3d11va"`
     /// map in `video::migrate_decoder_pref` at warn; the store is not rewritten, so a
-    /// downgrade still works. `PUNKTFUNK_DECODER` overrides (see `video::Decoder::new`).
+    /// downgrade still works. `RUBYFUNK_DECODER` overrides (see `video::Decoder::new`).
     pub decoder: String,
-    /// Decode/present GPU marketing name; empty = automatic. Maps to `PUNKTFUNK_VK_ADAPTER`.
+    /// Decode/present GPU marketing name; empty = automatic. Maps to `RUBYFUNK_VK_ADAPTER`.
     #[serde(default)]
     pub adapter: String,
     /// Ask for 4:4:4 (`quic::VIDEO_CAP_444`). Default off: bandwidth and encode
@@ -302,14 +302,14 @@ pub struct Settings {
     #[serde(default)]
     pub hud_placement: String,
     /// Stats overlay size in percent, on top of the display scale; resolve with
-    /// [`punktfunk_core::hud::stats_scale`]. The stats panel only. Device-wide.
+    /// [`rubyfunk_core::hud::stats_scale`]. The stats panel only. Device-wide.
     #[serde(default = "default_stats_scale_pct")]
     pub stats_scale_pct: u16,
     /// Show how to leave for a few seconds when a stream starts. Device-wide.
     #[serde(default = "default_true")]
     pub exit_hint: bool,
     /// On, a stream holds this device's screen awake for as long as it runs. Off, only while
-    /// the player's input is recent ([`punktfunk_core::client::holds_screen_awake`]), so the
+    /// the player's input is recent ([`rubyfunk_core::client::holds_screen_awake`]), so the
     /// screen's own saver runs over a game left alone. Device-wide.
     #[serde(default = "default_true")]
     pub keep_awake: bool,
@@ -372,10 +372,10 @@ pub struct Settings {
     #[serde(default)]
     pub shortcuts: String,
     /// Playback endpoint (PipeWire `node.name` / WASAPI `IMMDevice` id); empty = OS default.
-    /// Maps to `PUNKTFUNK_AUDIO_SINK`. A gone pick falls back to default.
+    /// Maps to `RUBYFUNK_AUDIO_SINK`. A gone pick falls back to default.
     #[serde(default)]
     pub speaker_device: String,
-    /// Capture endpoint; same semantics as `speaker_device` (`PUNKTFUNK_AUDIO_SOURCE`).
+    /// Capture endpoint; same semantics as `speaker_device` (`RUBYFUNK_AUDIO_SOURCE`).
     #[serde(default)]
     pub mic_device: String,
     /// Off, the client plays no rumble on any pad, whatever the host sends, and the console
@@ -447,7 +447,7 @@ pub const MIC_MUTED_KEY: &str = "mic_muted";
 
 /// The rate Fixed stores under PyroWave, kbps. The host pins the session at the quality, so
 /// only "not zero" counts. If the host picks another codec the session is Automatic
-/// ([`punktfunk_core::quic::session_bitrate_kbps`]).
+/// ([`rubyfunk_core::quic::session_bitrate_kbps`]).
 pub const PYROWAVE_FIXED_KBPS: u32 = 20_000;
 
 /// When the controller-optimized UI (the console) takes over the desktop layout.
@@ -507,22 +507,22 @@ fn default_stats_scale_pct() -> u16 {
 }
 
 fn default_pyrowave_bpp() -> f64 {
-    punktfunk_core::pyrowave::BPP_DEFAULT
+    rubyfunk_core::pyrowave::BPP_DEFAULT
 }
 
 impl Settings {
     /// The mode a connect asks for: a `0` size or refresh takes `native`'s (a refresh under 30
     /// reads 30), then render scale. A `0` refresh takes the display's exact rate, 59.94 Hz
     /// say; a picked one is whole hertz.
-    pub fn stream_mode(&self, native: punktfunk_core::Mode) -> punktfunk_core::Mode {
+    pub fn stream_mode(&self, native: rubyfunk_core::Mode) -> rubyfunk_core::Mode {
         let (w, h) = self.stream_base(native);
-        let (width, height) = punktfunk_core::render_scale::apply(
+        let (width, height) = rubyfunk_core::render_scale::apply(
             w,
             h,
             self.render_scale,
-            punktfunk_core::render_scale::max_dimension(&self.codec),
+            rubyfunk_core::render_scale::max_dimension(&self.codec),
         );
-        let whole = punktfunk_core::Mode {
+        let whole = rubyfunk_core::Mode {
             width,
             height,
             refresh_hz: pick(self.refresh_hz, native.refresh_hz.max(30)),
@@ -536,19 +536,19 @@ impl Settings {
     }
 
     /// The size [`Self::stream_mode`] shows the picture at, when render scale makes the mode
-    /// larger ([`punktfunk_core::render_scale::view`]).
-    pub fn stream_view(&self, native: punktfunk_core::Mode) -> Option<(u32, u32)> {
+    /// larger ([`rubyfunk_core::render_scale::view`]).
+    pub fn stream_view(&self, native: rubyfunk_core::Mode) -> Option<(u32, u32)> {
         let (w, h) = self.stream_base(native);
-        punktfunk_core::render_scale::view(
+        rubyfunk_core::render_scale::view(
             w,
             h,
             self.render_scale,
-            punktfunk_core::render_scale::max_dimension(&self.codec),
+            rubyfunk_core::render_scale::max_dimension(&self.codec),
         )
     }
 
     /// The chosen size before render scale; a `0` axis takes `native`'s.
-    fn stream_base(&self, native: punktfunk_core::Mode) -> (u32, u32) {
+    fn stream_base(&self, native: rubyfunk_core::Mode) -> (u32, u32) {
         (
             pick(self.width, native.width),
             pick(self.height, native.height),
@@ -558,7 +558,7 @@ impl Settings {
     /// [`Self::pyrowave_bpp`] in the hundredths the dial carries, held inside
     /// `[BPP_FLOOR, BPP_MAX]`.
     pub fn pyrowave_bpp_x100(&self) -> u16 {
-        use punktfunk_core::pyrowave::{BPP_FLOOR, BPP_MAX};
+        use rubyfunk_core::pyrowave::{BPP_FLOOR, BPP_MAX};
         (self.pyrowave_bpp.clamp(BPP_FLOOR, BPP_MAX) * 100.0).round() as u16
     }
 
@@ -568,20 +568,20 @@ impl Settings {
     /// and 10 bits follow the switches that ask for them.
     pub fn pyrowave_quality_lines(
         &self,
-        native: punktfunk_core::Mode,
-        link: punktfunk_core::transport::LinkFacts,
+        native: rubyfunk_core::Mode,
+        link: rubyfunk_core::transport::LinkFacts,
     ) -> (String, Option<String>) {
         let mode = self.stream_mode(native);
         let (width, height) = self
             .stream_view(native)
             .unwrap_or((mode.width, mode.height));
-        let picture = punktfunk_core::Mode {
+        let picture = rubyfunk_core::Mode {
             width,
             height,
             ..mode
         };
         let ten_bit = self.hdr_enabled || self.ten_bit_sdr;
-        let kbps = punktfunk_core::pyrowave::kbps_for(
+        let kbps = rubyfunk_core::pyrowave::kbps_for(
             &picture,
             self.enable_444,
             if ten_bit { 10 } else { 8 },
@@ -614,13 +614,13 @@ pub const CODECS: &[(&str, Label)] = &[
 
 /// The Native option of Refresh rate, named with the rate it asks for on `native`'s display:
 /// `Native (59.94 Hz)`. The bare name where the display states no rate.
-pub fn native_refresh_label(native: punktfunk_core::Mode) -> String {
+pub fn native_refresh_label(native: rubyfunk_core::Mode) -> String {
     use pf_l10n::client as m;
     if native.refresh_hz == 0 {
         return m::player_refresh_hz_native().into();
     }
     let asked = Settings::default().stream_mode(native).millihz();
-    m::player_refresh_hz_native_rate(punktfunk_core::config::hz_label(asked))
+    m::player_refresh_hz_native_rate(rubyfunk_core::config::hz_label(asked))
 }
 
 /// `set`, or `native` where it is `0`.
@@ -634,34 +634,32 @@ fn pick(set: u32, native: u32) -> u32 {
 
 /// `kbps` as a player reads it: `940 Mbit/s`, `1.3 Gbit/s`.
 fn rate_label(kbps: u32) -> String {
-    use punktfunk_core::pyrowave::Rate;
-    match punktfunk_core::pyrowave::rate(kbps) {
+    use rubyfunk_core::pyrowave::Rate;
+    match rubyfunk_core::pyrowave::rate(kbps) {
         Rate::Mbit(n) => pf_l10n::common::common_mbits(n),
         Rate::Gbit(n) => pf_l10n::common::common_gbits(n),
     }
 }
 
 /// What to tell a player whose PyroWave quality needs `kbps` over `link`; `None` when it fits.
-fn link_warning(kbps: u32, link: punktfunk_core::transport::LinkFacts) -> Option<String> {
+fn link_warning(kbps: u32, link: rubyfunk_core::transport::LinkFacts) -> Option<String> {
     use pf_l10n::client as m;
-    use punktfunk_core::pyrowave::LinkShortfall;
-    Some(
-        match punktfunk_core::pyrowave::link_shortfall(kbps, link)? {
-            LinkShortfall::Wifi => m::player_pyrowave_bpp_wifi_warning().into(),
-            LinkShortfall::Port(mbps) => m::player_pyrowave_bpp_port_warning(
-                rate_label(kbps),
-                rate_label(mbps.saturating_mul(1000)),
-            ),
-            LinkShortfall::Gbe => m::player_pyrowave_bpp_gbe_warning(rate_label(kbps)),
-        },
-    )
+    use rubyfunk_core::pyrowave::LinkShortfall;
+    Some(match rubyfunk_core::pyrowave::link_shortfall(kbps, link)? {
+        LinkShortfall::Wifi => m::player_pyrowave_bpp_wifi_warning().into(),
+        LinkShortfall::Port(mbps) => m::player_pyrowave_bpp_port_warning(
+            rate_label(kbps),
+            rate_label(mbps.saturating_mul(1000)),
+        ),
+        LinkShortfall::Gbe => m::player_pyrowave_bpp_gbe_warning(rate_label(kbps)),
+    })
 }
 
 impl Settings {
     /// The host's HDR and pad for the launched game replace this device's, before the HDR
     /// gate and the pad probe read them. `lines` and `hz` wait for the panel
-    /// ([`punktfunk_core::game_overrides::fit`]).
-    pub fn apply_game_overrides(&mut self, o: &punktfunk_core::game_overrides::GameOverrides) {
+    /// ([`rubyfunk_core::game_overrides::fit`]).
+    pub fn apply_game_overrides(&mut self, o: &rubyfunk_core::game_overrides::GameOverrides) {
         self.hdr_enabled = o.hdr.unwrap_or(self.hdr_enabled);
         if let Some(pad) = &o.gamepad {
             self.gamepad.clone_from(pad);
@@ -814,12 +812,12 @@ impl Settings {
     #[cfg(not(target_family = "wasm"))]
     pub fn preferred_codec(&self) -> u8 {
         match self.codec.as_str() {
-            "h264" | "avc" => punktfunk_core::quic::CODEC_H264,
-            "hevc" | "h265" => punktfunk_core::quic::CODEC_HEVC,
-            "av1" => punktfunk_core::quic::CODEC_AV1,
+            "h264" | "avc" => rubyfunk_core::quic::CODEC_H264,
+            "hevc" | "h265" => rubyfunk_core::quic::CODEC_HEVC,
+            "av1" => rubyfunk_core::quic::CODEC_AV1,
             // Wired-LAN wavelet: preference-only (`resolve_codec` never auto-picks it).
             // Harmless if the bit is not advertised — the ladder falls back to HEVC.
-            "pyrowave" => punktfunk_core::quic::CODEC_PYROWAVE,
+            "pyrowave" => rubyfunk_core::quic::CODEC_PYROWAVE,
             _ => 0,
         }
     }
@@ -1241,10 +1239,10 @@ mod tests {
         assert_eq!(s.audio_channels, 6);
         assert!(s.mic_enabled);
         assert_eq!(s.decoder, "hardware");
-        assert_eq!(s.preferred_codec(), punktfunk_core::quic::CODEC_AV1);
+        assert_eq!(s.preferred_codec(), rubyfunk_core::quic::CODEC_AV1);
         let mut pw = s.clone();
         pw.codec = "pyrowave".into();
-        assert_eq!(pw.preferred_codec(), punktfunk_core::quic::CODEC_PYROWAVE);
+        assert_eq!(pw.preferred_codec(), rubyfunk_core::quic::CODEC_PYROWAVE);
         assert_eq!(s.adapter, "NVIDIA GeForce RTX 4080");
         assert!(s.hdr_enabled);
         assert!(!s.show_stats);
@@ -1258,7 +1256,7 @@ mod tests {
     /// Native asks for the display's exact rate; a picked rate is whole hertz as picked.
     #[test]
     fn native_refresh_is_the_displays_exact_rate() {
-        let native = punktfunk_core::Mode::exact(1920, 1080, 59_940);
+        let native = rubyfunk_core::Mode::exact(1920, 1080, 59_940);
         let auto = Settings::default();
         assert_eq!(auto.stream_mode(native).millihz(), 59_940);
         let picked = Settings {
@@ -1267,14 +1265,14 @@ mod tests {
         };
         assert_eq!(picked.stream_mode(native).millihz(), 60_000);
         // A display under 30 Hz reads 30, and its fraction goes with it.
-        let film = punktfunk_core::Mode::exact(1920, 1080, 23_976);
+        let film = rubyfunk_core::Mode::exact(1920, 1080, 23_976);
         assert_eq!(auto.stream_mode(film).millihz(), 30_000);
 
         assert_eq!(native_refresh_label(native), "Native (59.94 Hz)");
-        let whole = punktfunk_core::Mode::exact(2560, 1440, 144_000);
+        let whole = rubyfunk_core::Mode::exact(2560, 1440, 144_000);
         assert_eq!(native_refresh_label(whole), "Native (144 Hz)");
         assert_eq!(native_refresh_label(film), "Native (30 Hz)");
-        let unknown = punktfunk_core::Mode::default();
+        let unknown = rubyfunk_core::Mode::default();
         assert_eq!(native_refresh_label(unknown), "Native");
     }
 
@@ -1513,7 +1511,7 @@ mod tests {
     /// the bounds, and the caption prices the picture a connect would have the host encode.
     #[test]
     fn pyrowave_quality_reads_as_the_rate_it_needs() {
-        use punktfunk_core::transport::{LinkFacts, IFACE_KIND_ETHERNET};
+        use rubyfunk_core::transport::{LinkFacts, IFACE_KIND_ETHERNET};
         let old: Settings = serde_json::from_str(r#"{"width":1920,"height":1080}"#).unwrap();
         assert_eq!(old.pyrowave_bpp, 1.6);
         assert_eq!(old.pyrowave_bpp_x100(), 160);
@@ -1522,7 +1520,7 @@ mod tests {
             ..Settings::default()
         };
         assert_eq!(past.pyrowave_bpp_x100(), 200);
-        let native = punktfunk_core::Mode {
+        let native = rubyfunk_core::Mode {
             width: 3840,
             height: 2160,
             refresh_hz: 120,
@@ -1734,7 +1732,7 @@ mod tests {
     /// A field the host set replaces the device's; one it left unset keeps it.
     #[test]
     fn game_overrides_replace_hdr_and_the_pad_only_where_set() {
-        use punktfunk_core::game_overrides::GameOverrides;
+        use rubyfunk_core::game_overrides::GameOverrides;
         let mut s = Settings {
             hdr_enabled: true,
             gamepad: "xboxone".into(),

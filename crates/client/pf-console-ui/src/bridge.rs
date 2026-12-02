@@ -12,7 +12,7 @@ use crate::{
 use pf_client_core::console::{OverlayAction, PointerButton, PointerInput, SessionPhase};
 use pf_client_core::menu_nav::{MenuDir, MenuEvent, MenuPulse, PadBattery, PadInfo};
 use pf_client_core::trust::{KnownHosts, Settings};
-use punktfunk_core::config::GamepadPref;
+use rubyfunk_core::config::GamepadPref;
 use std::sync::Arc;
 
 /// What the host hands the console at create.
@@ -71,7 +71,7 @@ pub struct CreateOptions {
     /// The preset catalog as `[{id, name, overrides}, …]`.
     #[serde(default)]
     pub presets: Vec<PresetJson>,
-    /// The known-hosts records, for building `punktfunk://` links.
+    /// The known-hosts records, for building `rubyfunk://` links.
     #[serde(default)]
     pub known_hosts: KnownHosts,
     /// Where to start: `{}` is Home, `{"library": <HostRow>}` a shelf.
@@ -84,7 +84,7 @@ pub struct CreateOptions {
     #[serde(default)]
     pub safe_area: Option<(u32, u32)>,
     /// The OS's preferred languages as BCP-47 tags, most preferred first: `["de-AT", "en"]`.
-    /// The console's text follows the first one Punktfunk ships. Absent or empty leaves the
+    /// The console's text follows the first one RubyFunk ships. Absent or empty leaves the
     /// language as it is, English unless something set it.
     #[serde(default)]
     pub languages: Vec<String>,

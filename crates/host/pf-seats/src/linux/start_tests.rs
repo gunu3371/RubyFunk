@@ -130,8 +130,8 @@ fn run_files(account: &str, uid: u32, state: &Path) -> Vec<(String, u32, String)
                 .replace(&state, "<state>");
             let text = text
                 .lines()
-                .map(|line| match line.strip_prefix("PUNKTFUNK_MGMT_TOKEN=") {
-                    Some(token) if token.len() == 64 => "PUNKTFUNK_MGMT_TOKEN=<token>",
+                .map(|line| match line.strip_prefix("RUBYFUNK_MGMT_TOKEN=") {
+                    Some(token) if token.len() == 64 => "RUBYFUNK_MGMT_TOKEN=<token>",
                     _ => line,
                 })
                 .map(|line| format!("{line}\n"))
@@ -169,7 +169,7 @@ fn rig() -> Rig {
         std::fs::create_dir_all(dir).unwrap();
     }
     layout::ensure_layout(&state).unwrap();
-    std::fs::write(box_dir.join("punktfunk1-paired.json"), "{\"clients\":[]}").unwrap();
+    std::fs::write(box_dir.join("rubyfunk1-paired.json"), "{\"clients\":[]}").unwrap();
     let backend = LinuxBackend::detached(&box_dir, &state);
     Rig {
         _temp: temp,
@@ -190,7 +190,7 @@ const OWNER_UID: u32 = 1700;
 const PERSON_ID: &str = "0123456789abcdef0123456789abcd09";
 const PERSON_UID: u32 = 1800;
 
-const SHOW: &str = "systemctl show punktfunk-seat@ACCOUNT.service -p ActiveState -p SubState \
+const SHOW: &str = "systemctl show rubyfunk-seat@ACCOUNT.service -p ActiveState -p SubState \
      -p Result -p ExecMainCode -p ExecMainStatus";
 
 /// `lines`, each with `ACCOUNT` and `UID` filled in.
@@ -283,8 +283,8 @@ fn a_made_seat_s_stop_runs_exactly_these() {
     rig.backend.stop(&seat).unwrap();
     let stop = [
         SHOW,
-        "systemctl stop punktfunk-seat@ACCOUNT.service",
-        "systemctl reset-failed punktfunk-seat@ACCOUNT.service",
+        "systemctl stop rubyfunk-seat@ACCOUNT.service",
+        "systemctl reset-failed rubyfunk-seat@ACCOUNT.service",
         "getent passwd ACCOUNT",
         "getent passwd ACCOUNT",
         "loginctl disable-linger ACCOUNT",
@@ -299,8 +299,8 @@ fn an_owner_s_or_person_s_stop_runs_exactly_these() {
     let rig = rig();
     let stop = [
         SHOW,
-        "systemctl stop punktfunk-seat@ACCOUNT.service",
-        "systemctl reset-failed punktfunk-seat@ACCOUNT.service",
+        "systemctl stop rubyfunk-seat@ACCOUNT.service",
+        "systemctl reset-failed rubyfunk-seat@ACCOUNT.service",
     ];
     for (seat, uid) in [
         (row("pfowner", OWNER_ID, true, None), OWNER_UID),
@@ -394,8 +394,8 @@ fn a_person_s_warm_start_runs_exactly_these() {
         SHOW,
         SHOW,
         SHOW,
-        "systemctl stop punktfunk-seat@ACCOUNT.service",
-        "systemctl reset-failed punktfunk-seat@ACCOUNT.service",
+        "systemctl stop rubyfunk-seat@ACCOUNT.service",
+        "systemctl reset-failed rubyfunk-seat@ACCOUNT.service",
         SESSIONS,
     ];
     assert_eq!(calls_from(0), expect(&warm, "pfperson", uid));
@@ -452,7 +452,7 @@ fn a_person_who_sits_down_during_their_start_is_refused_at_the_desk() {
     let _fake = fake::install(sitting_down(passwd, up, seated));
     let ended = rig.backend.start(&seat).unwrap_err();
     let yielded = desk.join().unwrap();
-    let stop = "systemctl stop punktfunk-seat@pfperson.service".to_owned();
+    let stop = "systemctl stop rubyfunk-seat@pfperson.service".to_owned();
     assert!(yielded.contains(&stop), "{yielded:?}");
     assert_eq!(ended.code, "account_at_desk", "{ended}");
     assert_eq!(rig.backend.running_account(uid), None);
@@ -481,18 +481,18 @@ fn a_made_seat_s_cold_and_warm_start_run_exactly_these() {
     let prepare = [
         "getent passwd ACCOUNT",
         "getent group UID",
-        "getent group punktfunk-games",
+        "getent group rubyfunk-games",
         "getent group render",
-        "getent group punktfunk-games",
-        "getent group punktfunk-games",
-        "setfacl -m g:punktfunk-games:rwX,d:g:punktfunk-games:rwX /proc/PID/fd/N /proc/PID/fd/N \
+        "getent group rubyfunk-games",
+        "getent group rubyfunk-games",
+        "setfacl -m g:rubyfunk-games:rwX,d:g:rubyfunk-games:rwX /proc/PID/fd/N /proc/PID/fd/N \
          /proc/PID/fd/N /proc/PID/fd/N /proc/PID/fd/N /proc/PID/fd/N",
     ];
     let ended = [
         SHOW,
         SHOW,
-        "systemctl stop punktfunk-seat@ACCOUNT.service",
-        "systemctl reset-failed punktfunk-seat@ACCOUNT.service",
+        "systemctl stop rubyfunk-seat@ACCOUNT.service",
+        "systemctl reset-failed rubyfunk-seat@ACCOUNT.service",
         "getent passwd ACCOUNT",
         "getent passwd ACCOUNT",
         "loginctl disable-linger ACCOUNT",
@@ -500,13 +500,13 @@ fn a_made_seat_s_cold_and_warm_start_run_exactly_these() {
     ];
     let up = [
         SHOW,
-        "getent passwd punktfunk",
+        "getent passwd rubyfunk",
         "getent passwd",
-        "getent group punktfunk-door",
+        "getent group rubyfunk-door",
         "systemctl daemon-reload",
         "systemctl stop user@UID.service",
-        "systemctl reset-failed punktfunk-seat@ACCOUNT.service",
-        "systemctl start punktfunk-seat@ACCOUNT.service",
+        "systemctl reset-failed rubyfunk-seat@ACCOUNT.service",
+        "systemctl start rubyfunk-seat@ACCOUNT.service",
     ];
     let expected_cold: Vec<&str> = [&prepare[..], &up, &ended].concat();
     assert_eq!(cold, expect(&expected_cold, "pf-seat-7", MADE_UID));
@@ -518,42 +518,42 @@ fn a_made_seat_s_cold_and_warm_start_run_exactly_these() {
     let binds = format!(
         "[Service]\n\
          TemporaryFileSystem=/run/media:ro\n\
-         BindPaths=<state>/games:/run/media/punktfunk/games\n\
+         BindPaths=<state>/games:/run/media/rubyfunk/games\n\
          BindPaths={seat_dir}/compatdata:<state>/games/steamapps/compatdata\n\
          BindPaths={seat_dir}/shadercache:<state>/games/steamapps/shadercache\n\
          BindPaths={seat_dir}/downloading:<state>/games/steamapps/downloading\n\
-         BindPaths={seat_dir}/compatdata:/run/media/punktfunk/games/steamapps/compatdata\n\
-         BindPaths={seat_dir}/shadercache:/run/media/punktfunk/games/steamapps/shadercache\n\
-         BindPaths={seat_dir}/downloading:/run/media/punktfunk/games/steamapps/downloading\n\
-         BindPaths=-/dev/punktfunk/uinput-pf-seat-7:/dev/uinput\n"
+         BindPaths={seat_dir}/compatdata:/run/media/rubyfunk/games/steamapps/compatdata\n\
+         BindPaths={seat_dir}/shadercache:/run/media/rubyfunk/games/steamapps/shadercache\n\
+         BindPaths={seat_dir}/downloading:/run/media/rubyfunk/games/steamapps/downloading\n\
+         BindPaths=-/dev/rubyfunk/uinput-pf-seat-7:/dev/uinput\n"
     );
     let manager = binds.replacen("[Service]\n", "", 1);
     let env = format!(
-        "PUNKTFUNK_SEAT_SESSION=\"1\"\n\
-         PUNKTFUNK_SEAT_ID=\"{id}\"\n\
-         PUNKTFUNK_CONFIG_DIR=\"{seat_dir}/home/.config/punktfunk\"\n\
-         PUNKTFUNK_TRUST_DIR=\"<state>/trust/{id}\"\n\
-         PUNKTFUNK_PAIRING=\"refused\"\n\
-         PUNKTFUNK_LIBRARY_DIR=\"<state>/trust/{id}\"\n\
-         PUNKTFUNK_NATIVE_PORT=\"9779\"\n\
-         PUNKTFUNK_MGMT_BIND=\"127.0.0.1:48123\"\n\
-         PUNKTFUNK_HOST_NAME=\"Desk\"\n\
-         PUNKTFUNK_GAMESTREAM=\"0\"\n\
-         PUNKTFUNK_MDNS=\"0\"\n\
-         PUNKTFUNK_WEBTRANSPORT=\"0\"\n\
-         PUNKTFUNK_MGMT_TOKEN=<token>\n"
+        "RUBYFUNK_SEAT_SESSION=\"1\"\n\
+         RUBYFUNK_SEAT_ID=\"{id}\"\n\
+         RUBYFUNK_CONFIG_DIR=\"{seat_dir}/home/.config/rubyfunk\"\n\
+         RUBYFUNK_TRUST_DIR=\"<state>/trust/{id}\"\n\
+         RUBYFUNK_PAIRING=\"refused\"\n\
+         RUBYFUNK_LIBRARY_DIR=\"<state>/trust/{id}\"\n\
+         RUBYFUNK_NATIVE_PORT=\"9779\"\n\
+         RUBYFUNK_MGMT_BIND=\"127.0.0.1:48123\"\n\
+         RUBYFUNK_HOST_NAME=\"Desk\"\n\
+         RUBYFUNK_GAMESTREAM=\"0\"\n\
+         RUBYFUNK_MDNS=\"0\"\n\
+         RUBYFUNK_WEBTRANSPORT=\"0\"\n\
+         RUBYFUNK_MGMT_TOKEN=<token>\n"
     );
     assert_eq!(
         files,
         [
-            ("/run/punktfunk/seats/pf-seat-7.env".into(), 0o600, env),
+            ("/run/rubyfunk/seats/pf-seat-7.env".into(), 0o600, env),
             (
-                "/run/systemd/system/punktfunk-seat@pf-seat-7.service.d/binds.conf".into(),
+                "/run/systemd/system/rubyfunk-seat@pf-seat-7.service.d/binds.conf".into(),
                 0o644,
                 binds
             ),
             (
-                format!("/run/systemd/system/user@{MADE_UID}.service.d/punktfunk-seat.conf"),
+                format!("/run/systemd/system/user@{MADE_UID}.service.d/rubyfunk-seat.conf"),
                 0o644,
                 format!("[Service]\n{manager}")
             ),
@@ -589,22 +589,22 @@ fn the_owner_s_cold_and_warm_start_run_exactly_these() {
 
     let prepare = [
         "getent passwd ACCOUNT",
-        "getent group punktfunk-door",
+        "getent group rubyfunk-door",
         "loginctl list-sessions --no-legend",
     ];
-    let first_files = ["getent passwd punktfunk", "systemctl daemon-reload"];
+    let first_files = ["getent passwd rubyfunk", "systemctl daemon-reload"];
     let ended = [
         SHOW,
         SHOW,
-        "systemctl stop punktfunk-seat@ACCOUNT.service",
-        "systemctl reset-failed punktfunk-seat@ACCOUNT.service",
+        "systemctl stop rubyfunk-seat@ACCOUNT.service",
+        "systemctl reset-failed rubyfunk-seat@ACCOUNT.service",
         SESSIONS,
     ];
     let up = [
         SHOW,
-        "getent passwd punktfunk",
-        "systemctl reset-failed punktfunk-seat@ACCOUNT.service",
-        "systemctl start punktfunk-seat@ACCOUNT.service",
+        "getent passwd rubyfunk",
+        "systemctl reset-failed rubyfunk-seat@ACCOUNT.service",
+        "systemctl start rubyfunk-seat@ACCOUNT.service",
     ];
     let expected_cold: Vec<&str> =
         [&prepare[..2], &first_files, &prepare[2..], &up, &ended].concat();
@@ -614,23 +614,23 @@ fn the_owner_s_cold_and_warm_start_run_exactly_these() {
 
     let id = OWNER_ID;
     let env = format!(
-        "PUNKTFUNK_SEAT_SESSION=\"1\"\n\
-         PUNKTFUNK_SEAT_ID=\"{id}\"\n\
-         PUNKTFUNK_SEAT_OWNER=\"1\"\n\
-         PUNKTFUNK_TRUST_DIR=\"<state>/trust/{id}\"\n\
-         PUNKTFUNK_PAIRING=\"refused\"\n\
-         PUNKTFUNK_NATIVE_PORT=\"9779\"\n\
-         PUNKTFUNK_MGMT_BIND=\"127.0.0.1:48123\"\n\
-         PUNKTFUNK_MDNS=\"0\"\n\
-         PUNKTFUNK_WEBTRANSPORT=\"0\"\n\
-         PUNKTFUNK_MGMT_TOKEN=<token>\n"
+        "RUBYFUNK_SEAT_SESSION=\"1\"\n\
+         RUBYFUNK_SEAT_ID=\"{id}\"\n\
+         RUBYFUNK_SEAT_OWNER=\"1\"\n\
+         RUBYFUNK_TRUST_DIR=\"<state>/trust/{id}\"\n\
+         RUBYFUNK_PAIRING=\"refused\"\n\
+         RUBYFUNK_NATIVE_PORT=\"9779\"\n\
+         RUBYFUNK_MGMT_BIND=\"127.0.0.1:48123\"\n\
+         RUBYFUNK_MDNS=\"0\"\n\
+         RUBYFUNK_WEBTRANSPORT=\"0\"\n\
+         RUBYFUNK_MGMT_TOKEN=<token>\n"
     );
     assert_eq!(
         files,
         [
-            ("/run/punktfunk/seats/pfowner.env".into(), 0o640, env),
+            ("/run/rubyfunk/seats/pfowner.env".into(), 0o640, env),
             (
-                "/run/systemd/system/punktfunk-seat@pfowner.service.d/class.conf".into(),
+                "/run/systemd/system/rubyfunk-seat@pfowner.service.d/class.conf".into(),
                 0o644,
                 "[Service]\nEnvironment=XDG_SESSION_CLASS=background\n".into()
             ),
@@ -676,37 +676,37 @@ fn a_person_s_cold_start_runs_exactly_these() {
         "getent passwd ACCOUNT",
         "loginctl list-sessions --no-legend",
         SHOW,
-        "getent passwd punktfunk",
-        "systemctl reset-failed punktfunk-seat@ACCOUNT.service",
-        "systemctl start punktfunk-seat@ACCOUNT.service",
+        "getent passwd rubyfunk",
+        "systemctl reset-failed rubyfunk-seat@ACCOUNT.service",
+        "systemctl start rubyfunk-seat@ACCOUNT.service",
         SHOW,
         SHOW,
-        "systemctl stop punktfunk-seat@ACCOUNT.service",
-        "systemctl reset-failed punktfunk-seat@ACCOUNT.service",
+        "systemctl stop rubyfunk-seat@ACCOUNT.service",
+        "systemctl reset-failed rubyfunk-seat@ACCOUNT.service",
         SESSIONS,
     ];
     assert_eq!(cold, expect(&expected, "pfperson", PERSON_UID));
     assert_eq!(*logins.lock().unwrap(), [false]);
     let id = PERSON_ID;
     let env = format!(
-        "PUNKTFUNK_SEAT_SESSION=\"1\"\n\
-         PUNKTFUNK_SEAT_ID=\"{id}\"\n\
-         PUNKTFUNK_SEAT_OWN_ACCOUNT=\"1\"\n\
-         PUNKTFUNK_CONFIG_DIR=\"<state>/seats/{id}/config\"\n\
-         PUNKTFUNK_TRUST_DIR=\"<state>/trust/{id}\"\n\
-         PUNKTFUNK_PAIRING=\"refused\"\n\
-         PUNKTFUNK_LIBRARY_DIR=\"<state>/trust/{id}\"\n\
-         PUNKTFUNK_NATIVE_PORT=\"9779\"\n\
-         PUNKTFUNK_MGMT_BIND=\"127.0.0.1:48123\"\n\
-         PUNKTFUNK_HOST_NAME=\"Desk\"\n\
-         PUNKTFUNK_GAMESTREAM=\"0\"\n\
-         PUNKTFUNK_MDNS=\"0\"\n\
-         PUNKTFUNK_WEBTRANSPORT=\"0\"\n\
-         PUNKTFUNK_MGMT_TOKEN=<token>\n"
+        "RUBYFUNK_SEAT_SESSION=\"1\"\n\
+         RUBYFUNK_SEAT_ID=\"{id}\"\n\
+         RUBYFUNK_SEAT_OWN_ACCOUNT=\"1\"\n\
+         RUBYFUNK_CONFIG_DIR=\"<state>/seats/{id}/config\"\n\
+         RUBYFUNK_TRUST_DIR=\"<state>/trust/{id}\"\n\
+         RUBYFUNK_PAIRING=\"refused\"\n\
+         RUBYFUNK_LIBRARY_DIR=\"<state>/trust/{id}\"\n\
+         RUBYFUNK_NATIVE_PORT=\"9779\"\n\
+         RUBYFUNK_MGMT_BIND=\"127.0.0.1:48123\"\n\
+         RUBYFUNK_HOST_NAME=\"Desk\"\n\
+         RUBYFUNK_GAMESTREAM=\"0\"\n\
+         RUBYFUNK_MDNS=\"0\"\n\
+         RUBYFUNK_WEBTRANSPORT=\"0\"\n\
+         RUBYFUNK_MGMT_TOKEN=<token>\n"
     );
     assert_eq!(
         files,
-        [("/run/punktfunk/seats/pfperson.env".into(), 0o600, env)]
+        [("/run/rubyfunk/seats/pfperson.env".into(), 0o600, env)]
     );
 }
 
@@ -745,22 +745,22 @@ fn a_person_s_password_start_runs_exactly_these() {
         "getent passwd ACCOUNT",
         "loginctl list-sessions --no-legend",
         SHOW,
-        "getent passwd punktfunk",
+        "getent passwd rubyfunk",
         "systemctl daemon-reload",
-        "systemctl reset-failed punktfunk-seat@ACCOUNT.service",
-        "systemctl start punktfunk-seat@ACCOUNT.service",
+        "systemctl reset-failed rubyfunk-seat@ACCOUNT.service",
+        "systemctl start rubyfunk-seat@ACCOUNT.service",
         SHOW,
         SHOW,
         SHOW,
-        "systemctl stop punktfunk-seat@ACCOUNT.service",
-        "systemctl reset-failed punktfunk-seat@ACCOUNT.service",
+        "systemctl stop rubyfunk-seat@ACCOUNT.service",
+        "systemctl reset-failed rubyfunk-seat@ACCOUNT.service",
         "systemctl daemon-reload",
-        "systemctl reset-failed punktfunk-seat@ACCOUNT.service",
-        "systemctl start punktfunk-seat@ACCOUNT.service",
+        "systemctl reset-failed rubyfunk-seat@ACCOUNT.service",
+        "systemctl start rubyfunk-seat@ACCOUNT.service",
         SHOW,
         SHOW,
-        "systemctl stop punktfunk-seat@ACCOUNT.service",
-        "systemctl reset-failed punktfunk-seat@ACCOUNT.service",
+        "systemctl stop rubyfunk-seat@ACCOUNT.service",
+        "systemctl reset-failed rubyfunk-seat@ACCOUNT.service",
         SESSIONS,
     ];
     assert_eq!(calls_from(0), expect(&expected, "pfperson", PERSON_UID));
@@ -831,16 +831,16 @@ fn a_made_seat_s_provision_runs_exactly_these() {
     let again = calls_under(&rig.state)[first.len()..].to_vec();
 
     let games = [
-        "getent group punktfunk-games",
-        "setfacl -m g:punktfunk-games:rwX,d:g:punktfunk-games:rwX /proc/PID/fd/N /proc/PID/fd/N \
+        "getent group rubyfunk-games",
+        "setfacl -m g:rubyfunk-games:rwX,d:g:rubyfunk-games:rwX /proc/PID/fd/N /proc/PID/fd/N \
          /proc/PID/fd/N /proc/PID/fd/N /proc/PID/fd/N /proc/PID/fd/N",
     ];
     let lookup = ["getent passwd ACCOUNT"];
     let create = [
         "getent group render",
-        "getent group punktfunk-games",
+        "getent group rubyfunk-games",
         "getent group ACCOUNT",
-        "useradd -r -m -d <state>/seats/SEATID/home -c punktfunk-seat=SEATID -G punktfunk-games \
+        "useradd -r -m -d <state>/seats/SEATID/home -c rubyfunk-seat=SEATID -G rubyfunk-games \
          -U ACCOUNT",
         "getent passwd ACCOUNT",
     ];
@@ -960,8 +960,8 @@ fn delete_a_made_seat(
 const DELETE: [&str; 17] = [
     "getent passwd ACCOUNT",
     SHOW,
-    "systemctl stop punktfunk-seat@ACCOUNT.service",
-    "systemctl reset-failed punktfunk-seat@ACCOUNT.service",
+    "systemctl stop rubyfunk-seat@ACCOUNT.service",
+    "systemctl reset-failed rubyfunk-seat@ACCOUNT.service",
     "getent passwd ACCOUNT",
     "getent passwd ACCOUNT",
     "loginctl disable-linger ACCOUNT",
@@ -1058,7 +1058,7 @@ fn a_made_seat_s_delete_forgets_its_folders_on_the_owner_s_library_drives() {
         .collect();
 
     let owner = format!("setpriv --reuid {OWNER_UID} --regid {OWNER_UID} --clear-groups");
-    let seats = "<home>/.local/share/Steam/.punktfunk-seats";
+    let seats = "<home>/.local/share/Steam/.rubyfunk-seats";
     let forget = [
         format!("{owner} rm -rf -- {seats}/{DELETED_ID}"),
         format!("{owner} rmdir -- {seats}"),
@@ -1081,8 +1081,8 @@ fn owner_passwd(account: &str, home: &Path) -> String {
     )
 }
 
-const STOP: &str = "systemctl stop punktfunk-seat@ACCOUNT.service";
-const RESET: &str = "systemctl reset-failed punktfunk-seat@ACCOUNT.service";
+const STOP: &str = "systemctl stop rubyfunk-seat@ACCOUNT.service";
+const RESET: &str = "systemctl reset-failed rubyfunk-seat@ACCOUNT.service";
 /// `loginctl`'s two questions, with one session listed.
 const SESSIONS: &str = "loginctl list-sessions --no-legend";
 const SHOW_SESSION: &str =
@@ -1090,13 +1090,13 @@ const SHOW_SESSION: &str =
 /// The owner's own host, reached through their user manager: `setpriv` becomes them without a PAM
 /// session.
 const RESTART_HOST: &str = "setpriv --reuid UID --regid UID --init-groups env \
-     XDG_RUNTIME_DIR=/run/user/UID systemctl --user try-restart punktfunk-host.service";
+     XDG_RUNTIME_DIR=/run/user/UID systemctl --user try-restart rubyfunk-host.service";
 const KDE_ENABLED: &str = "setpriv --reuid UID --regid UID --init-groups env \
      XDG_RUNTIME_DIR=/run/user/UID systemctl --user is-enabled --quiet \
-     punktfunk-kde-session.service";
+     rubyfunk-kde-session.service";
 const START_HOST: &str = "setpriv --reuid UID --regid UID --init-groups env \
-     XDG_RUNTIME_DIR=/run/user/UID systemctl --user start punktfunk-host.service \
-     punktfunk-kde-session.service";
+     XDG_RUNTIME_DIR=/run/user/UID systemctl --user start rubyfunk-host.service \
+     rubyfunk-kde-session.service";
 
 /// Seats outlive the supervisor. So when the supervisor starts, it may find the owner's row with
 /// the row's unit already up. It writes the row's files again and tracks the row for as long as
@@ -1137,8 +1137,8 @@ fn the_owner_row_is_tracked_after_a_supervisor_restart() {
     let after_stop = rig.backend.running_account(OWNER_UID);
     clear_run("pfowner", OWNER_UID);
 
-    let prepare = ["getent passwd ACCOUNT", "getent group punktfunk-door"];
-    let first_files = ["getent passwd punktfunk", "systemctl daemon-reload"];
+    let prepare = ["getent passwd ACCOUNT", "getent group rubyfunk-door"];
+    let first_files = ["getent passwd rubyfunk", "systemctl daemon-reload"];
     let restart = ["getent passwd ACCOUNT", RESTART_HOST];
     let expected_cold = [&prepare[..], &first_files, &restart].concat();
     assert_eq!(cold, expect(&expected_cold, "pfowner", OWNER_UID));
@@ -1200,8 +1200,8 @@ fn the_owner_s_start_at_the_desk_starts_its_own_host() {
     assert_eq!(ended.code, "seat_stopped");
     let expected = [
         "getent passwd ACCOUNT",
-        "getent group punktfunk-door",
-        "getent passwd punktfunk",
+        "getent group rubyfunk-door",
+        "getent passwd rubyfunk",
         "systemctl daemon-reload",
         SESSIONS,
         SHOW_SESSION,

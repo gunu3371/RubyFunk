@@ -16,21 +16,21 @@ the same for sessions a seat's games left behind.
 
 ### The keeper
 
-`punktfunk-seat-keeper.exe`, beside `punktfunk-host.exe`, holds one seat's
+`rubyfunk-seat-keeper.exe`, beside `rubyfunk-host.exe`, holds one seat's
 loopback RDP session open. The supervisor hands it the seat's credentials on stdin, never on the
-command line. Run `punktfunk-seat-keeper trust` from an elevated prompt once, before the first
+command line. Run `rubyfunk-seat-keeper trust` from an elevated prompt once, before the first
 seat: it records the RDP certificate the keeper will accept. Turning seats on does this too,
 and replaces an earlier record. Either records a certificate only when the machine holds it:
 any certificate in `LocalMachine\Remote Desktop`, or the one whose SHA-1 thumbprint the
-`SSLCertificateSHA1Hash` of `RDP-Tcp` or `punktfunk-tcp` names, in `LocalMachine\My`. Each seat
+`SSLCertificateSHA1Hash` of `RDP-Tcp` or `rubyfunk-tcp` names, in `LocalMachine\My`. Each seat
 start compares the certificate TermService presents now with the record. A new certificate the
 machine holds becomes the record; any other fails the seat with `rdp_pin_changed`. The keeper's
 stderr goes to the seat's `host.log`.
 
 ### The seats group
 
-Every seat account is in the local group `punktfunk-seats`, rejoined at
-each start. The host denies that group on `%ProgramData%\punktfunk\ingest`, so a seat can't
+Every seat account is in the local group `rubyfunk-seats`, rejoined at
+each start. The host denies that group on `%ProgramData%\rubyfunk\ingest`, so a seat can't
 replace the owner's Playnite library. The doctor's `account` row reports the membership.
 
 ### Seats on and off
@@ -79,14 +79,14 @@ as a made account's is.
 
 Adopt refuses an administrator, an account denied Remote Desktop sign-in, an account with a
 session on this PC, and a password that doesn't sign in. Then it seals the password, adds the
-account to Remote Desktop Users where it is missing and to `punktfunk-seats`, and grants it
+account to Remote Desktop Users where it is missing and to `rubyfunk-seats`, and grants it
 `SeDenyInteractiveLogonRight`. It sets no account flag and writes no comment. A step that fails
 undoes the ones before it.
 
 ### Release
 
 Release is `delete` on an adopted row, by the row's SID. It removes the deny right, the
-`punktfunk-seats` membership, Remote Desktop Users only when `rdp_granted`, the sealed
+`rubyfunk-seats` membership, Remote Desktop Users only when `rdp_granted`, the sealed
 password, and the Steam launchers seats wrote into the account's hive: `SeatSteam`, our
 `steam://` handler, and a `Run\Steam` line naming a seat's IPC name. It never deletes the
 account or its profile.
@@ -100,7 +100,7 @@ profile binds it, and its name isn't `pf_seat*`.
 ## The reservation marker
 
 ```
-HKLM\SOFTWARE\Punktfunk\Seats
+HKLM\SOFTWARE\RubyFunk\Seats
 ```
 
 The key's existence is the signal; its values are ignored. It splits the virtual-display
@@ -109,9 +109,9 @@ connectors:
 | Host | Without the key | With the key |
 |---|---|---|
 | Console host | 0–15 | 0 up to the connector below the seats' (0 serves clients without an identity) |
-| Seat host | refuses every virtual-display session | exactly one of 8–15, from `PUNKTFUNK_SEAT_DISPLAY_SLOT` |
+| Seat host | refuses every virtual-display session | exactly one of 8–15, from `RUBYFUNK_SEAT_DISPLAY_SLOT` |
 
-The box's seat limit (`PUNKTFUNK_SEAT_LIMIT`) says which connectors are the seats'. The supervisor
+The box's seat limit (`RUBYFUNK_SEAT_LIMIT`) says which connectors are the seats'. The supervisor
 hands them out in the order 12, 13, 14, 15, 11, 10, 9, 8, and the first four are seats' under
 every limit:
 
@@ -150,7 +150,7 @@ A failed check changes nothing: the answer is 200 with `enabled: false` and the 
 
 1. Writes the reservation marker with an `Enabling` value, which step 5 removes. A key that
    still holds it, after a crash, reads as seats off; turning on again finishes it.
-2. Installs `pf_vdisplay_seats.inf` from `staging\pfvdisplay\` beside `punktfunk-host.exe`.
+2. Installs `pf_vdisplay_seats.inf` from `staging\pfvdisplay\` beside `rubyfunk-host.exe`.
 3. Turns the Remote Desktop listener on if it was off, and limits the **Remote Desktop**
    firewall rules to `127.0.0.0/8` unless `allow_rdp_from_network` is `true`, with the two
    port 3389 rules the Session Host role adds. Each rule's scope is noted first, and turning
@@ -158,13 +158,13 @@ A failed check changes nothing: the answer is 200 with `enabled: false` and the 
    enabled if they were off; Shadow stays as it is. The service limits them again each time
    it starts.
 4. Blocks port 3390 from every address but loopback with two firewall rules, then adds the seat
-   listener `punktfunk-tcp`: a copy of `RDP-Tcp` on port 3390 whose sessions load
+   listener `rubyfunk-tcp`: a copy of `RDP-Tcp` on port 3390 whose sessions load
    `pf_seat_audio.dll`. The rules go first because TermService opens the port as soon as the
    listener is written. When the rules can't be added the listener isn't written, a listener
    already in place is disabled, and seats use port 3389. The x64 build goes to
-   `System32\punktfunk` and the x86 build to `SysWOW64\punktfunk`. Every seat start brings them
+   `System32\rubyfunk` and the x86 build to `SysWOW64\rubyfunk`. Every seat start brings them
    up to date. Not on ARM64.
-5. Records the Remote Desktop certificate, as `punktfunk-seat-keeper trust --replace` does.
+5. Records the Remote Desktop certificate, as `rubyfunk-seat-keeper trust --replace` does.
 
 The keeper connects to 3390 when it listens, else to 3389. TermService opens and closes a listener
 as its key appears and goes; nothing restarts.
@@ -172,7 +172,7 @@ as its key appears and goes; nothing restarts.
 Turning off puts the listener and the firewall scope back, removes the seat listener and its
 files, points the box's Steam shortcuts back at Steam, and removes the marker. A file the audio
 services still hold goes at the next restart. The seat display driver stays in the driver store.
-`punktfunk-host seats off` does the same without the service; the uninstaller runs it. Off
+`rubyfunk-host seats off` does the same without the service; the uninstaller runs it. Off
 Windows and off a door, `GET` answers `enabled: false` with `platform: other`, and `PUT` answers
 409.
 
@@ -186,8 +186,8 @@ keeps its driver until its next session.
 ### One connector, one lock
 
 A seat host creates its virtual display on its own connector only
-and holds the mutex `Global\punktfunk-vdisplay-manager-seat-<slot>`; the console host holds
-`Global\punktfunk-vdisplay-manager`. Hosts on different connectors start independently. A second
+and holds the mutex `Global\rubyfunk-vdisplay-manager-seat-<slot>`; the console host holds
+`Global\rubyfunk-vdisplay-manager`. Hosts on different connectors start independently. A second
 host on the same connector can't open the display driver.
 
 ### Driver calls are per process
@@ -203,8 +203,8 @@ user of the host's own Windows session, not the console's.
 
 ### Its audio devices are its own
 
-It mints `Punktfunk Speakers [seat <id>]` and
-`Punktfunk Microphone [seat <id>]`, matches them by a marker derived from the seat id, and never
+It mints `RubyFunk Speakers [seat <id>]` and
+`RubyFunk Microphone [seat <id>]`, matches them by a marker derived from the seat id, and never
 adopts a neighbour's. It captures its own speakers and never changes the box's default playback
 or recording device.
 
@@ -257,18 +257,18 @@ A Remote Desktop session lists only what its listener's audio
 endpoint enumerator returns. Through the seat listener, that is Remote Audio plus one
 "Wireless Controller" render endpoint per DualSense the seat host serves, in that pad's container
 and in that session alone. The seat host claims a pad's index by creating
-`Global\punktfunk-seat-pad-<session>-<index>` and its ring `…-pcm`, before the pad appears; the
+`Global\rubyfunk-seat-pad-<session>-<index>` and its ring `…-pcm`, before the pad appears; the
 endpoint inside audiodg writes what games render there into the ring, and the seat host streams
 it as pad audio. A seat on `RDP-Tcp` has no pad audio.
 
 ### Steam starts as the seat's copy
 
 Once the copy exists, each seat start writes the seat
-account's `Software\Punktfunk\SeatSteam` (`Exe`, `Ipc` = `pfseat<seat id>`), a `steam://`
-handler in its classes hive (marker value `PunktfunkSeat`) and Steam's `Run` entry, all naming
+account's `Software\RubyFunk\SeatSteam` (`Exe`, `Ipc` = `pfseat<seat id>`), a `steam://`
+handler in its classes hive (marker value `RubyFunkSeat`) and Steam's `Run` entry, all naming
 the copy under its IPC name. SYSTEM owns both keys; the seat may only read them. The box's
 public Desktop `Steam.lnk` and the shared Start menu's `Steam\Steam.lnk` start
-`punktfunk-tray.exe --steam "<their steam.exe>" <their arguments>`, which starts the copy for
+`rubyfunk-tray.exe --steam "<their steam.exe>" <their arguments>`, which starts the copy for
 an account with `SeatSteam` and the box's Steam for any other. Their targets are kept in the
 Seats key's `SteamLinks` and put back when seats go off.
 
@@ -280,7 +280,7 @@ Remote Desktop included, so the build produces two packages from the same `.inx`
 
 | Package | Claims | Installed by |
 |---|---|---|
-| `pf_vdisplay.{inf,cat}` | the console display device, `Root\pf_vdisplay` | every punktfunk install |
+| `pf_vdisplay.{inf,cat}` | the console display device, `Root\pf_vdisplay` | every rubyfunk install |
 | `pf_vdisplay_seats.{inf,cat}` | `RdpIdd_IndirectDisplay` only | turning seats on, and a seat start when the store lacks the staged version |
 
 A machine that never turned seats on never claims the id.
@@ -293,7 +293,7 @@ Check it with at least one seat connected, since seat devnodes exist only while 
 powershell -File check-seat-display.ps1
 ```
 
-[`check-seat-display.ps1`](https://git.unom.io/unom/punktfunk/src/branch/main/packaging/windows/check-seat-display.ps1)
+[`check-seat-display.ps1`](https://github.com/gunu3371/RubyFunk/blob/main/packaging/windows/check-seat-display.ps1)
 reports the driver on each live seat display and exits 1 if any isn't ours or none is live. It
 warns when our driver date isn't newer than `rdpidd.inf`'s, and on a client edition.
 
@@ -310,7 +310,7 @@ streams video with no audio. Pad audio needs neither: it comes from the seat lis
 powershell -File check-seat-audio.ps1
 ```
 
-[`check-seat-audio.ps1`](https://git.unom.io/unom/punktfunk/src/branch/main/packaging/windows/check-seat-audio.ps1)
+[`check-seat-audio.ps1`](https://github.com/gunu3371/RubyFunk/blob/main/packaging/windows/check-seat-audio.ps1)
 exits 1 when neither is present. A virtual cable is no substitute: the host never picks one for
-desktop audio, `PUNKTFUNK_MIC_DEVICE` only pins the microphone, and a cable pinned with
-`PUNKTFUNK_LOOPBACK_DEVICE` is shared by every seat.
+desktop audio, `RUBYFUNK_MIC_DEVICE` only pins the microphone, and a cable pinned with
+`RUBYFUNK_LOOPBACK_DEVICE` is shared by every seat.

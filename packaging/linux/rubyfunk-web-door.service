@@ -1,0 +1,72 @@
+# rubyfunk management web console for the door: the user unit of the same name
+# (scripts/rubyfunk-web.service) as a system service, pointed at the door's files and port.
+#
+# The user's own console stands down while this runs: the runtime directory below is what its
+# ConditionPathExists= looks for. Same port, same certificate, same password.
+[Unit]
+Description=rubyfunk management web console (the door's)
+After=rubyfunk-door.service
+Wants=rubyfunk-door.service
+# Off without the owner record or while an off holds it, as the door is.
+ConditionPathExists=/var/lib/rubyfunk-seats/owner
+ConditionPathExists=!/var/lib/rubyfunk-seats/door-hold
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=rubyfunk
+Group=rubyfunk-door
+RuntimeDirectory=rubyfunk-web-door
+Environment=RUBYFUNK_CONFIG_DIR=/var/lib/rubyfunk
+Environment=PORT=47992
+Environment=RUBYFUNK_UI_TLS_CERT=/var/lib/rubyfunk/cert.pem
+Environment=RUBYFUNK_UI_TLS_KEY=/var/lib/rubyfunk/key.pem
+Environment=RUBYFUNK_UI_SECURE=1
+# The door writes these on its first start; the console can't serve without them, so wait.
+ExecStartPre=/bin/sh -c 'until [ -s /var/lib/rubyfunk/mgmt-token ] && [ -s /var/lib/rubyfunk/native-key.pem ]; do sleep 1; done'
+# The owner's console bind, which door-helper copies with the ports. Without it the console
+# answers on every interface.
+EnvironmentFile=-/var/lib/rubyfunk-seats/host.env
+# The door's own files, which the console reads itself and which win any key they share with the
+# file above. Never EnvironmentFile=: systemd reads that as root and follows a link, and the
+# door's account owns this folder.
+Environment=RUBYFUNK_ENV_FILES=/var/lib/rubyfunk/mgmt-token:/var/lib/rubyfunk/web-password:/var/lib/rubyfunk/mgmt-endpoint
+ExecStart=/usr/bin/rubyfunk-web-server
+Restart=always
+RestartSec=2
+NoNewPrivileges=yes
+PrivateTmp=yes
+# Everything but the door's own folder is read-only. The console writes its session files and
+# its password hash there; its runtime directory systemd keeps writable.
+ProtectSystem=strict
+ReadWritePaths=/var/lib/rubyfunk
+# It reads only the door's files, under /var/lib.
+ProtectHome=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictRealtime=yes
+LockPersonality=yes
+# Its sockets are IP, Unix (name lookups) and netlink (address lookups). No raw or packet
+# socket, no namespace of its own.
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+RestrictNamespaces=yes
+# A call outside the filter fails with EPERM, as on a kernel without it. Bun's JIT maps memory
+# writable and executable, so MemoryDenyWriteExecute stays off.
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+SystemCallArchitectures=native
+# An unprivileged user on ports above 1024: no capability to keep.
+CapabilityBoundingSet=
+AmbientCapabilities=
+# Other users' processes are invisible to it, and it can't set the clock, read the kernel log
+# or create a set-id file.
+ProtectProc=invisible
+ProtectClock=yes
+ProtectKernelLogs=yes
+RestrictSUIDSGID=yes
+RemoveIPC=yes
+
+[Install]
+WantedBy=multi-user.target

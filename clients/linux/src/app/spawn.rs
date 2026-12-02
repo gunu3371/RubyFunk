@@ -1,4 +1,4 @@
-//! The shell↔session handoff: every stream runs in the spawned `punktfunk-session`
+//! The shell↔session handoff: every stream runs in the spawned `rubyfunk-session`
 //! Vulkan binary. This module is the TRANSLATION: a connect's [`DialSpec`] becomes a
 //! `ConnectPlan`, and the session's typed lifecycle events become the [`AppMsg`]s the relm4
 //! app consumes — spinner until `{"ready":true}`, banner from the `{"error"|"ended": …}`

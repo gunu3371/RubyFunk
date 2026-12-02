@@ -30,8 +30,8 @@ mod mac {
         CGWarpMouseCursorPosition,
     };
     use pf_inject::{Backend, InputInjector};
-    use punktfunk_core::input::scroll::{ScrollEvent, ScrollPhase, ScrollSource, SCROLL_SCALE};
-    use punktfunk_core::input::{mouse_counts_flags, InputEvent, InputKind};
+    use rubyfunk_core::input::scroll::{ScrollEvent, ScrollPhase, ScrollSource, SCROLL_SCALE};
+    use rubyfunk_core::input::{mouse_counts_flags, InputEvent, InputKind};
     use std::io::{BufRead, BufReader};
     use std::process::{Command, Stdio};
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -529,7 +529,7 @@ mod mac {
 
     /// The virtual HID device's paths, for `scripts/macos-hid-input-check.sh`: a mouse's counts, a
     /// left click and the A key, with the reader `mac_gc_reader.swift` logging what AppKit and
-    /// GameController see. Needs `PUNKTFUNK_HID_INPUT=1` and the entitlement.
+    /// GameController see. Needs `RUBYFUNK_HID_INPUT=1` and the entitlement.
     fn hid_run(r: &mut Run, view: Rect) {
         println!("probe: {:?}", pf_inject::hid_device_probe());
         r.abs(centre(view));
@@ -552,7 +552,7 @@ mod mac {
     }
 
     fn pen_run(r: &mut Run, view: Rect) {
-        use punktfunk_core::quic::{
+        use rubyfunk_core::quic::{
             PenBatch, PenSample, PenTool, PenTracker, PEN_BARREL1, PEN_IN_RANGE, PEN_TOUCHING,
         };
         let mut pen = pf_inject::pen::VirtualPen::create().expect("create the pen");

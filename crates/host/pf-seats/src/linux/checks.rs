@@ -92,8 +92,8 @@ impl LinuxBackend {
             group(socket::DOOR_GROUP),
             "door_group",
             ["seatcheck_door_group_ok", "seatcheck_door_group_missing"],
-            "The punktfunk-door group exists",
-            "The punktfunk-door group doesn't exist; reinstall the package that creates it.",
+            "The rubyfunk-door group exists",
+            "The rubyfunk-door group doesn't exist; reinstall the package that creates it.",
         );
         check(
             group("render"),
@@ -150,7 +150,7 @@ impl LinuxBackend {
             "systemctl",
             &[
                 "show",
-                "punktfunk-seat@doctor.service",
+                "rubyfunk-seat@doctor.service",
                 "-p",
                 "LoadState",
                 "-p",
@@ -197,13 +197,13 @@ mod tests {
     #[test]
     fn doctor_reads_the_programs_systemd_would_run() {
         let show = "LoadState=loaded\n\
-            ExecStart={ path=/nix/store/abc-seats/libexec/punktfunk/seat-session ; argv[]=/nix/store/abc-seats/libexec/punktfunk/seat-session ; ignore_errors=no }\n\
-            ExecStopPost={ path=/nix/store/abc-seats/libexec/punktfunk/seat-reap ; argv[]=x %i ; ignore_errors=no }\n";
+            ExecStart={ path=/nix/store/abc-seats/libexec/rubyfunk/seat-session ; argv[]=/nix/store/abc-seats/libexec/rubyfunk/seat-session ; ignore_errors=no }\n\
+            ExecStopPost={ path=/nix/store/abc-seats/libexec/rubyfunk/seat-reap ; argv[]=x %i ; ignore_errors=no }\n";
         assert_eq!(
             super::exec_paths(show),
             [
-                std::path::PathBuf::from("/nix/store/abc-seats/libexec/punktfunk/seat-session"),
-                std::path::PathBuf::from("/nix/store/abc-seats/libexec/punktfunk/seat-reap"),
+                std::path::PathBuf::from("/nix/store/abc-seats/libexec/rubyfunk/seat-session"),
+                std::path::PathBuf::from("/nix/store/abc-seats/libexec/rubyfunk/seat-reap"),
             ]
         );
         assert!(super::exec_paths("LoadState=not-found\nExecStart=\n").is_empty());
@@ -229,6 +229,6 @@ mod tests {
     #[test]
     fn a_tool_is_found_on_the_path_and_a_missing_one_is_not() {
         assert!(which("sh").is_some());
-        assert!(which("no-such-tool-punktfunk").is_none());
+        assert!(which("no-such-tool-rubyfunk").is_none());
     }
 }

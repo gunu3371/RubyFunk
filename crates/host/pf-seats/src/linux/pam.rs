@@ -1,12 +1,12 @@
 //! PAM for a person's account: the password check, and the login helper's PAM transaction.
 //!
-//! **The check** uses the PAM stack of the `login` service. `punktfunk-seat@.service` runs its
+//! **The check** uses the PAM stack of the `login` service. `rubyfunk-seat@.service` runs its
 //! unit under the same stack (`PAMName=login`), so an account that this stack would refuse to
 //! log in is refused here too. `pam_authenticate` checks the password. `pam_acct_mgmt` refuses
 //! an account that is locked, expired, or must change its password.
 //!
 //! The daemon never loads libpam. [`check`] runs the daemon's own binary as
-//! `punktfunk-seats pam-check <account>` ([`run_check`]), hands it the password on stdin, reads
+//! `rubyfunk-seats pam-check <account>` ([`run_check`]), hands it the password on stdin, reads
 //! one code back, and kills it after [`CHECK_TIMEOUT`]. The child's environment is empty and
 //! its argv holds only the account. Nothing is kept: each side holds the password in one wiped
 //! buffer for the length of the check.
@@ -27,7 +27,7 @@ use zeroize::Zeroizing;
 
 const SERVICE: &CStr = c"login";
 
-/// The verb of `punktfunk-seats` that runs one check.
+/// The verb of `rubyfunk-seats` that runs one check.
 pub const CHECK_VERB: &str = "pam-check";
 /// A check still running then is killed and answers `pam_unavailable`.
 pub(super) const CHECK_TIMEOUT: Duration = Duration::from_secs(30);
@@ -71,7 +71,7 @@ const PAM_SILENT: c_int = 0x8000;
 /// `PAM_RHOST` while the password is checked: the typist is on a device, not at the machine, so
 /// a module that waits for a finger (`pam_fprintd`) steps aside. Not `localhost`, which it reads
 /// as local; `.invalid` never resolves to an address.
-const REMOTE_HOST: &CStr = c"punktfunk.invalid";
+const REMOTE_HOST: &CStr = c"rubyfunk.invalid";
 
 #[repr(C)]
 struct Message {
@@ -252,7 +252,7 @@ pub(super) fn check(account: &str, password: &Secret) -> Result<(), BackendError
     if let Some(program) = tests::REAL.with(|real| real.borrow().clone()) {
         return check_in(&program, account, password, CHECK_TIMEOUT);
     }
-    let output = super::fake::answer("punktfunk-seats", &[CHECK_VERB, account])
+    let output = super::fake::answer("rubyfunk-seats", &[CHECK_VERB, account])
         .expect("a test that checks a password installs the fake");
     refusal(account, String::from_utf8_lossy(&output.stdout).trim())
 }
@@ -272,7 +272,7 @@ fn check_in(
         return refusal(account, WRONG);
     }
     let mut child = std::process::Command::new(program)
-        .arg0("punktfunk-seats")
+        .arg0("rubyfunk-seats")
         .args([CHECK_VERB, account])
         .env_clear()
         .current_dir("/")
@@ -321,7 +321,7 @@ fn read_code(stdout: std::process::ChildStdout) -> String {
     String::from_utf8_lossy(&code).trim().to_owned()
 }
 
-/// `punktfunk-seats pam-check <account>`: reads the password from stdin, at most
+/// `rubyfunk-seats pam-check <account>`: reads the password from stdin, at most
 /// [`MAX_PASSWORD`] bytes and one more to see a longer one, checks it and prints the code. stdin
 /// is read through its own descriptor, past std's buffer, so the password is in one wiped buffer.
 /// Core dumps are off before it is read.
@@ -705,7 +705,7 @@ pub(super) mod tests {
     /// process starts: the program below doesn't exist.
     #[test]
     fn a_password_that_can_t_cross_is_wrong() {
-        let nowhere = Path::new("/nonexistent/punktfunk-seats");
+        let nowhere = Path::new("/nonexistent/rubyfunk-seats");
         let check = |password: &str| {
             let checked = check_in(
                 nowhere,
@@ -822,7 +822,7 @@ pub(super) mod tests {
             [
                 "start",
                 "putenv XDG_SESSION_TYPE=wayland",
-                "set_item 4 punktfunk.invalid"
+                "set_item 4 rubyfunk.invalid"
             ]
         );
     }
@@ -892,18 +892,18 @@ pub(super) mod tests {
         assert!(started.elapsed() < Duration::from_secs(10));
     }
 
-    /// The `punktfunk-seats` binary beside this test's: `target/<profile>/punktfunk-seats`.
+    /// The `rubyfunk-seats` binary beside this test's: `target/<profile>/rubyfunk-seats`.
     pub(in crate::linux) fn seats_binary() -> std::path::PathBuf {
         let exe = std::env::current_exe().unwrap();
         let binary = exe
             .parent()
             .and_then(Path::parent)
             .unwrap()
-            .join("punktfunk-seats");
+            .join("rubyfunk-seats");
         let shown = binary.display();
         assert!(
             binary.is_file(),
-            "{shown} is missing: cargo build -p punktfunk-seats first"
+            "{shown} is missing: cargo build -p rubyfunk-seats first"
         );
         binary
     }
@@ -914,14 +914,14 @@ pub(super) mod tests {
     }
 
     /// Checks a password against the box's own `login` stack in two ways, which must agree: in this
-    /// process, and through the `pam-check` child of the built `punktfunk-seats`.
+    /// process, and through the `pam-check` child of the built `rubyfunk-seats`.
     ///
     /// The right password passes. A wrong one is refused with the wrong-password code. A locked
     /// account, an expired account and an account that must change its password are each refused.
     ///
     /// It makes and removes the account `pfpamcheck`, so it needs root.
     #[test]
-    #[ignore = "needs root, libpam, the login service and a built punktfunk-seats; makes the account pfpamcheck"]
+    #[ignore = "needs root, libpam, the login service and a built rubyfunk-seats; makes the account pfpamcheck"]
     fn the_login_stack_decides() {
         const ACCOUNT: &str = "pfpamcheck";
         const PASSWORD: &str = "right-password-1";

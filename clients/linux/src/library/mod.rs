@@ -846,7 +846,7 @@ impl LibraryPage {
         let generation = self.generation;
         let (addr, mgmt, port) = (shelf.req.host.addr, shelf.mgmt_port, shelf.req.host.port);
         std::thread::Builder::new()
-            .name("punktfunk-local-launch".into())
+            .name("rubyfunk-local-launch".into())
             .spawn(move || {
                 let answer = library::launch_local(mgmt, port, &identity, pin, &id);
                 tracing::info!(app = %id, ?answer, "local launch");
@@ -1008,7 +1008,7 @@ impl LibraryPage {
         let pin = host.pin().and_then(crate::trust::parse_hex32);
         let profile = shelf.profile;
         std::thread::Builder::new()
-            .name("punktfunk-library".into())
+            .name("rubyfunk-library".into())
             .spawn(move || {
                 let mine = || opening.load(Ordering::Relaxed) == generation;
                 let send = |l| mine() && sender.send(LibraryMsg::Loaded(generation, l)).is_ok();
@@ -1056,7 +1056,7 @@ impl LibraryPage {
         );
         let (host, mgmt) = (shelf.req.host, shelf.mgmt_port);
         std::thread::Builder::new()
-            .name("punktfunk-running".into())
+            .name("rubyfunk-running".into())
             .spawn(move || {
                 let pin = host.pin().and_then(crate::trust::parse_hex32);
                 let running = library::fetch_running(&host.addr, mgmt, host.port, &identity, pin);
@@ -1258,7 +1258,7 @@ impl LibraryPage {
         };
         let (sender, generation) = (self.view.sender.clone(), self.generation);
         std::thread::Builder::new()
-            .name("punktfunk-hide".into())
+            .name("rubyfunk-hide".into())
             .spawn(move || {
                 let outcome = hide::set_hidden(&api, &profile, &id, hidden);
                 let _ = sender.send(LibraryMsg::HiddenSet(generation, id, hidden, outcome));
@@ -1342,7 +1342,7 @@ impl LibraryPage {
         self.widgets.stack.set_visible_child_name("loading");
         let (sender, generation) = (self.view.sender.clone(), self.generation);
         std::thread::Builder::new()
-            .name("punktfunk-hidden".into())
+            .name("rubyfunk-hidden".into())
             .spawn(move || {
                 let listed = hide::fetch_hidden_from(&api, &profile);
                 let _ = sender.send(LibraryMsg::HiddenListed(generation, listed));
@@ -1373,7 +1373,7 @@ impl LibraryPage {
         self.relayout();
     }
 
-    /// A title's `punktfunk://` link and a launcher label for it. A pinned shelf's preset rides
+    /// A title's `rubyfunk://` link and a launcher label for it. A pinned shelf's preset rides
     /// the link: copying off that shelf is pressing its card and picking the title.
     fn link(&self, id: &str) -> Option<(String, String)> {
         let shelf = self.shelf()?;
@@ -1418,7 +1418,7 @@ impl LibraryPage {
             let stream_port = shelf.req.host.port;
             let pin = shelf.req.host.pin().and_then(crate::trust::parse_hex32);
             std::thread::Builder::new()
-                .name("punktfunk-endgame".into())
+                .name("rubyfunk-endgame".into())
                 .spawn(move || {
                     let outcome = library::end_game(&addr, port, stream_port, &identity, pin, &id);
                     let running = library::fetch_running(&addr, port, stream_port, &identity, pin);

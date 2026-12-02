@@ -1,6 +1,6 @@
 // Launching a plugin on macOS: `sandbox-exec` with the plugin's Seatbelt profile (`seatbeltProfile`
 // in sandbox.ts), re-executing this runner in `--run-unit` mode. Nothing is bound there, so a dir
-// of the runner's own per attempt stands in for Linux's `/run/punktfunk`: the plugin's token, the
+// of the runner's own per attempt stands in for Linux's `/run/rubyfunk`: the plugin's token, the
 // socket the supervisor proxies to the host on, its page's socket and its temp dir (`VIEW`).
 import { Effect } from "effect";
 import { spawn } from "node:child_process";
@@ -67,7 +67,7 @@ export const runSeatbelt = (
 		const home = os.homedir();
 		const grants = grantedRoots(config, id);
 		warnRefused(manifest, grants, home, config, id, log);
-		const runtime = path.join(process.env.XDG_RUNTIME_DIR ?? os.tmpdir(), "punktfunk");
+		const runtime = path.join(process.env.XDG_RUNTIME_DIR ?? os.tmpdir(), "rubyfunk");
 		// One per attempt: a restart's new proxy binds while the old one is still closing.
 		const view = path.join(runtime, `p-${randomBytes(4).toString("hex")}`);
 		let forward: UiForward | undefined;
@@ -82,7 +82,7 @@ export const runSeatbelt = (
 			fs.mkdirSync(runtime, { recursive: true, mode: 0o700 });
 			fs.mkdirSync(path.join(view, VIEW.tmp), { recursive: true, mode: 0o700 });
 			fs.mkdirSync(stateDir, { recursive: true, mode: 0o700 });
-			// Where `pluginStateDir(<id>)` resolves inside, as `/run/punktfunk/plugin-state/<id>`.
+			// Where `pluginStateDir(<id>)` resolves inside, as `/run/rubyfunk/plugin-state/<id>`.
 			fs.mkdirSync(path.join(view, "plugin-state"));
 			fs.symlinkSync(stateDir, path.join(view, "plugin-state", id));
 		} catch (e) {

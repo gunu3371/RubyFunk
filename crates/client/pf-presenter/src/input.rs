@@ -23,16 +23,16 @@ use crate::touch::{
     FRAME_CONTACTS,
 };
 use pf_client_core::trust::{MouseMode, TouchMode};
-use punktfunk_core::client::{NativeClient, SurfaceTouch};
-use punktfunk_core::input::scroll::{ScrollAccumulator, ScrollEvent, ScrollPhase, ScrollSource};
-use punktfunk_core::input::{InputEvent, InputKind, MOUSE_MOVE_COUNTS};
-use punktfunk_core::quic::{GRANT_KEYBOARD, GRANT_POINTER, HOST_CAP_TEXT_INPUT};
+use rubyfunk_core::client::{NativeClient, SurfaceTouch};
+use rubyfunk_core::input::scroll::{ScrollAccumulator, ScrollEvent, ScrollPhase, ScrollSource};
+use rubyfunk_core::input::{InputEvent, InputKind, MOUSE_MOVE_COUNTS};
+use rubyfunk_core::quic::{GRANT_KEYBOARD, GRANT_POINTER, HOST_CAP_TEXT_INPUT};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 impl Act {
     /// Motion/scroll packing for the wire. Lives here, not in `touch.rs`: the
-    /// gesture engine takes no `punktfunk_core` dependency.
+    /// gesture engine takes no `rubyfunk_core` dependency.
     pub fn wire(self) -> Option<(InputKind, u32, i32, i32, u32)> {
         match self {
             Act::MoveRel { dx, dy } => Some((InputKind::MouseMove, 0, dx, dy, 0)),

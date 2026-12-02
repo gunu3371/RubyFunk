@@ -216,7 +216,7 @@ impl ConnectPlan {
     pub fn session_args(&self) -> Vec<String> {
         let mut args = vec![
             "--connect".into(),
-            punktfunk_core::client::join_host_port(&self.host.addr, self.host.port),
+            rubyfunk_core::client::join_host_port(&self.host.addr, self.host.port),
         ];
         if let Some(fp) = self.host.pin() {
             args.push("--fp".into());
@@ -280,7 +280,7 @@ impl ConnectPlan {
 pub enum PlanOutcome {
     Connect(Box<ConnectPlan>),
     /// Same plan, but the link named the host by a guessable label, address, or `host=`.
-    /// `x-scheme-handler/punktfunk` lets any page emit that, so the front-end asks first.
+    /// `x-scheme-handler/rubyfunk` lets any page emit that, so the front-end asks first.
     /// Not [`PlanOutcome::ConfirmUnknown`]: this host is saved and pinned; pairing would
     /// drop the pin.
     ConfirmConnect(Box<ConnectPlan>),
@@ -335,7 +335,7 @@ impl PlanError {
     }
 }
 
-/// Plan from a `punktfunk://` link against this device's stores. Shared URL-router
+/// Plan from a `rubyfunk://` link against this device's stores. Shared URL-router
 /// half (`design/client-architecture-split.md`): no pairing, no silent trust, no
 /// dial on a guessable reference — only the stable record id yields
 /// [`PlanOutcome::Connect`]; a name or address yields [`PlanOutcome::ConfirmConnect`].
@@ -595,7 +595,7 @@ pub fn wake_and_wait(host: &HostTarget, mut each: impl FnMut(&WakeTick) -> bool)
 /// carries (`design/client-architecture-split.md`).
 ///
 /// The session is a renderer: given this, it performs no store reads. A hand-run
-/// `punktfunk-session --connect` with no spec still resolves through the same
+/// `rubyfunk-session --connect` with no spec still resolves through the same
 /// helper (`effective_settings`), so the two modes cannot drift.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ResolvedSpec {
@@ -641,7 +641,7 @@ impl ResolvedSpec {
     /// something inspectable.
     ///
     /// CSPRNG name, `create_new` + 0600. On Linux this is `$XDG_RUNTIME_DIR`
-    /// (per-user 0700), not shared `/tmp` — a predictable `punktfunk-spec-<pid>-<n>`
+    /// (per-user 0700), not shared `/tmp` — a predictable `rubyfunk-spec-<pid>-<n>`
     /// name lets another local user pre-create the path as a symlink or swap the
     /// spec before the child reads it. A collision fails the exclusive create;
     /// the caller already falls back to letting the child resolve for itself.
@@ -657,7 +657,7 @@ impl ResolvedSpec {
         #[cfg(not(target_os = "linux"))]
         let dir = std::env::temp_dir();
         let path = dir.join(format!(
-            "punktfunk-spec-{:032x}.json",
+            "rubyfunk-spec-{:032x}.json",
             u128::from_le_bytes(rand::random::<[u8; 16]>())
         ));
         let mut opts = std::fs::OpenOptions::new();
@@ -701,7 +701,7 @@ pub enum SessionEvent {
     /// `{"awaiting_approval":true}`: the host parked the dial for its operator.
     AwaitingApproval,
     /// One `stats-json:` window, once a second.
-    Stats(Box<punktfunk_core::hud::StatsSnapshot>),
+    Stats(Box<rubyfunk_core::hud::StatsSnapshot>),
     Error(SessionError),
     Ended(String),
     /// Session window logical size under match-window. The SPAWNER persists it:
@@ -737,7 +737,7 @@ pub fn parse_session_line(line: &str) -> Option<SessionEvent> {
             refused: v
                 .get("refused")
                 .and_then(|r| r.as_str())
-                .and_then(punktfunk_core::reject::RejectReason::from_token),
+                .and_then(rubyfunk_core::reject::RejectReason::from_token),
         }));
     }
     if let Some(msg) = v.get("ended").and_then(|m| m.as_str()) {
@@ -772,7 +772,7 @@ pub const UNLOCK_STDIN_MAX: usize = 4096;
 /// dropping `to`. Every copy made here wipes.
 pub fn write_unlock(
     mut to: impl std::io::Write,
-    unlock: punktfunk_core::quic::v2::msg::ProfileUnlock,
+    unlock: rubyfunk_core::quic::v2::msg::ProfileUnlock,
 ) -> std::io::Result<()> {
     let frame = unlock.encode();
     drop(unlock);
@@ -786,8 +786,8 @@ pub fn write_unlock(
 /// and no error carries a byte of the frame.
 pub fn read_unlock(
     mut from: impl std::io::Read,
-) -> std::io::Result<punktfunk_core::quic::v2::msg::ProfileUnlock> {
-    use punktfunk_core::quic::v2::{field, msg, registry};
+) -> std::io::Result<rubyfunk_core::quic::v2::msg::ProfileUnlock> {
+    use rubyfunk_core::quic::v2::{field, msg, registry};
     let bad = |what| std::io::Error::new(std::io::ErrorKind::InvalidData, what);
     let mut len = [0u8; 4];
     from.read_exact(&mut len)?;
@@ -809,7 +809,7 @@ pub fn read_unlock(
 }
 
 /// [`read_unlock`] on this process's stdin, past std's buffer, which is never wiped.
-pub fn read_unlock_from_stdin() -> std::io::Result<punktfunk_core::quic::v2::msg::ProfileUnlock> {
+pub fn read_unlock_from_stdin() -> std::io::Result<rubyfunk_core::quic::v2::msg::ProfileUnlock> {
     #[cfg(unix)]
     let raw = std::os::fd::AsFd::as_fd(&std::io::stdin()).try_clone_to_owned()?;
     #[cfg(windows)]
@@ -825,7 +825,7 @@ pub enum SessionLine<'a> {
     Error {
         msg: &'a str,
         trust_rejected: Option<bool>,
-        refused: Option<punktfunk_core::reject::RejectReason>,
+        refused: Option<rubyfunk_core::reject::RejectReason>,
     },
     Ended(&'a str),
     Window {
@@ -836,7 +836,7 @@ pub enum SessionLine<'a> {
     /// written as one line.
     Stats {
         text: &'a str,
-        snap: &'a punktfunk_core::hud::StatsSnapshot,
+        snap: &'a rubyfunk_core::hud::StatsSnapshot,
     },
 }
 
@@ -956,9 +956,9 @@ pub fn session_process() -> Command {
 }
 
 #[cfg(windows)]
-const SESSION_BIN: &str = "punktfunk-session.exe";
+const SESSION_BIN: &str = "rubyfunk-session.exe";
 #[cfg(not(windows))]
-const SESSION_BIN: &str = "punktfunk-session";
+const SESSION_BIN: &str = "rubyfunk-session";
 
 /// Records cancellation and kills the spawned session child. Cancellation remains
 /// visible when it arrives before the child is armed or after an event is queued.
@@ -1095,7 +1095,7 @@ pub fn spawn_child_with_unlock(
     spec_path: Option<std::path::PathBuf>,
     cancel: Option<CancelHandle>,
     stderr_sink: impl std::io::Write + Send + 'static,
-    unlock: Option<punktfunk_core::quic::v2::msg::ProfileUnlock>,
+    unlock: Option<rubyfunk_core::quic::v2::msg::ProfileUnlock>,
     on_event: impl FnMut(SessionEvent) + Send + 'static,
 ) -> Result<CancelHandle, String> {
     if unlock.is_some() {
@@ -1200,14 +1200,14 @@ mod tests {
     use crate::connect::tests::host;
     use crate::deeplink;
     use crate::trust::StatsVerbosity;
-    use punktfunk_core::config::{GamepadPref, Mode};
-    use punktfunk_core::quic::HdrMeta;
+    use rubyfunk_core::config::{GamepadPref, Mode};
+    use rubyfunk_core::quic::HdrMeta;
 
     /// One unlock crosses the session's stdin whole. Past its bound, torn, followed by more
     /// bytes, empty or of another type, the frame is refused.
     #[test]
     fn one_unlock_crosses_the_session_stdin() {
-        use punktfunk_core::quic::v2::msg::{
+        use rubyfunk_core::quic::v2::msg::{
             ProfileUnlock, V2Message, Zeroizing, ENROLL_NONE, UNLOCK_PASSWORD,
         };
         let secret = Zeroizing::new(b" tr0ub4dor &3 ".to_vec());
@@ -1222,7 +1222,7 @@ mod tests {
         more.push(0);
         let mut long = wire.clone();
         long[..4].copy_from_slice(&(UNLOCK_STDIN_MAX as u32 + 1).to_le_bytes());
-        let other = punktfunk_core::quic::PairResult { ok: true }.encode_v2();
+        let other = rubyfunk_core::quic::PairResult { ok: true }.encode_v2();
         let mut wrong = (other.len() as u32).to_le_bytes().to_vec();
         wrong.extend_from_slice(&other);
         for bad in [
@@ -1361,7 +1361,7 @@ mod tests {
         let plan =
             |url: &str| plan_from_link(&deeplink::parse(url).unwrap(), &known, &catalog, &base);
 
-        let out = plan("punktfunk://connect/11111111-2222-4333-8444-555555555555").unwrap();
+        let out = plan("rubyfunk://connect/11111111-2222-4333-8444-555555555555").unwrap();
         match out {
             PlanOutcome::Connect(p) => {
                 assert_eq!(p.host.addr, "192.168.1.50");
@@ -1373,42 +1373,42 @@ mod tests {
 
         // Same host named by its label: any page can guess that, so the shell must ask.
         // Not ConfirmUnknown — that would re-run pairing on an already-pinned host.
-        match plan("punktfunk://connect/Desk").unwrap() {
+        match plan("rubyfunk://connect/Desk").unwrap() {
             PlanOutcome::ConfirmConnect(p) => {
                 assert_eq!(p.host.addr, "192.168.1.50");
                 assert!(p.host.pin().is_some());
             }
             other => panic!("expected a confirm-connect, got {other:?}"),
         }
-        match plan("punktfunk://connect/192.168.1.50?launch=steam:570").unwrap() {
+        match plan("rubyfunk://connect/192.168.1.50?launch=steam:570").unwrap() {
             PlanOutcome::ConfirmConnect(p) => assert_eq!(p.launch.as_deref(), Some("steam:570")),
             other => panic!("expected a confirm-connect, got {other:?}"),
         }
 
         assert_eq!(
-            plan(&format!("punktfunk://connect/Desk?fp={}", "b".repeat(64))),
+            plan(&format!("rubyfunk://connect/Desk?fp={}", "b".repeat(64))),
             Err(PlanError::PinConflict {
                 host: "Desk".into()
             })
         );
         assert_eq!(
-            plan("punktfunk://connect/Couch"),
+            plan("rubyfunk://connect/Couch"),
             Err(PlanError::AmbiguousHost("Couch".into()))
         );
         assert_eq!(
-            plan("punktfunk://connect/00000000-0000-4000-8000-000000000000"),
+            plan("rubyfunk://connect/00000000-0000-4000-8000-000000000000"),
             Err(PlanError::UnresolvableHost(
                 "00000000-0000-4000-8000-000000000000".into()
             ))
         );
         assert_eq!(
-            plan("punktfunk://connect/Desk?profile=NoSuchProfile"),
+            plan("rubyfunk://connect/Desk?profile=NoSuchProfile"),
             Err(PlanError::UnknownPreset("NoSuchProfile".into()))
         );
         // Unknown address: confirmation sheet, never auto-connect. Carries the claimed
         // name and expected pin so the first connect is verified, not TOFU.
         match plan(&format!(
-            "punktfunk://connect/10.0.0.9:7000?name=Studio&fp={fp}"
+            "rubyfunk://connect/10.0.0.9:7000?name=Studio&fp={fp}"
         ))
         .unwrap()
         {
@@ -1427,7 +1427,7 @@ mod tests {
             other => panic!("expected a confirmation, got {other:?}"),
         }
         // Saved but never pinned: known ≠ trusted.
-        match plan("punktfunk://connect/192.168.1.60").unwrap() {
+        match plan("rubyfunk://connect/192.168.1.60").unwrap() {
             PlanOutcome::ConfirmUnknown(u) => {
                 assert_eq!(u.addr, "192.168.1.60");
                 assert_eq!(u.name.as_deref(), Some("Couch"));
@@ -1435,7 +1435,7 @@ mod tests {
             other => panic!("expected a confirmation, got {other:?}"),
         }
         assert!(matches!(
-            plan("punktfunk://wake/Desk").unwrap(),
+            plan("rubyfunk://wake/Desk").unwrap(),
             PlanOutcome::Unsupported(Route::Wake)
         ));
     }
@@ -1454,8 +1454,8 @@ mod tests {
         };
         let (catalog, base) = (PresetsFile::default(), Settings::default());
         for url in [
-            "punktfunk://connect/10.0.0.9:7000?as=Kid",
-            "punktfunk://connect/192.168.1.60?as=Kid",
+            "rubyfunk://connect/10.0.0.9:7000?as=Kid",
+            "rubyfunk://connect/192.168.1.60?as=Kid",
         ] {
             let link = deeplink::parse(url).unwrap();
             match plan_from_link(&link, &known, &catalog, &base).unwrap() {
@@ -1530,7 +1530,7 @@ mod tests {
             Ok(LinkStep::Connect { req, wake, confirm })
         };
         let guess = "It names the host by its label or address, which anything that can open a \
-                     link could guess. Shortcuts made in Punktfunk name the host's id and connect \
+                     link could guess. Shortcuts made in RubyFunk name the host's id and connect \
                      without asking.";
         let asks = format!("A link asks to connect to Desk (192.168.1.50).\n\n{guess}");
         let asks_title = format!(
@@ -1555,91 +1555,91 @@ mod tests {
         for (case, url, want) in [
             (
                 "a record id dials",
-                format!("punktfunk://connect/{desk_id}?launch=steam:570&preset=Night&as=Kid"),
+                format!("rubyfunk://connect/{desk_id}?launch=steam:570&preset=Night&as=Kid"),
                 connect(titled, true, None),
             ),
             (
                 "a host with no MAC dials without a wake",
-                "punktfunk://connect/44444444-5555-4666-8777-888888888888".into(),
+                "rubyfunk://connect/44444444-5555-4666-8777-888888888888".into(),
                 connect(to(&den, None), false, None),
             ),
             (
                 "a label asks first",
-                "punktfunk://connect/Desk?launch=steam:570".into(),
+                "rubyfunk://connect/Desk?launch=steam:570".into(),
                 connect(to(&desk, Some("steam:570")), true, Some(&asks_title)),
             ),
             (
                 "an address asks first",
-                "punktfunk://connect/192.168.1.50".into(),
+                "rubyfunk://connect/192.168.1.50".into(),
                 connect(to(&desk, None), true, Some(&asks)),
             ),
             (
                 "a saved host with no pin pairs",
-                "punktfunk://connect/192.168.1.60?as=Kid".into(),
+                "rubyfunk://connect/192.168.1.60?as=Kid".into(),
                 paired(couch_claimed, Some("Kid")),
             ),
             (
                 "an unknown host pairs, expecting the link's pin",
-                format!("punktfunk://connect/10.0.0.9:7000?name=Studio&fp={other}"),
+                format!("rubyfunk://connect/10.0.0.9:7000?name=Studio&fp={other}"),
                 paired(studio, None),
             ),
             (
                 "a wake link opens nothing",
-                "punktfunk://wake/Desk".into(),
+                "rubyfunk://wake/Desk".into(),
                 Ok(LinkStep::Unsupported(Route::Wake)),
             ),
             (
                 "browse by record id",
-                format!("punktfunk://browse/{desk_id}"),
+                format!("rubyfunk://browse/{desk_id}"),
                 Ok(LinkStep::Browse(HostTarget::from(&desk))),
             ),
             (
                 "browse by label, with no prompt",
-                "punktfunk://browse/Desk".into(),
+                "rubyfunk://browse/Desk".into(),
                 Ok(LinkStep::Browse(HostTarget::from(&desk))),
             ),
             (
                 "browse a saved host with no pin",
-                "punktfunk://browse/Couch".into(),
+                "rubyfunk://browse/Couch".into(),
                 Ok(LinkStep::Browse(HostTarget::from(&couch))),
             ),
             (
                 "browse an unsaved host",
-                "punktfunk://browse/10.0.0.9".into(),
+                "rubyfunk://browse/10.0.0.9".into(),
                 Err(PlanError::HostNotSaved),
             ),
             (
                 "browse an ambiguous label",
-                "punktfunk://browse/Twin".into(),
+                "rubyfunk://browse/Twin".into(),
                 Err(PlanError::HostNotSaved),
             ),
             (
                 "a contradicted pin",
-                format!("punktfunk://connect/Desk?fp={other}"),
+                format!("rubyfunk://connect/Desk?fp={other}"),
                 Err(PlanError::PinConflict {
                     host: "Desk".into(),
                 }),
             ),
             (
                 "an ambiguous label",
-                "punktfunk://connect/Twin".into(),
+                "rubyfunk://connect/Twin".into(),
                 Err(PlanError::AmbiguousHost("Twin".into())),
             ),
             (
                 "an id no record holds",
-                "punktfunk://connect/00000000-0000-4000-8000-000000000000".into(),
+                "rubyfunk://connect/00000000-0000-4000-8000-000000000000".into(),
                 Err(PlanError::UnresolvableHost(
                     "00000000-0000-4000-8000-000000000000".into(),
                 )),
             ),
             (
                 "an unknown preset",
-                format!("punktfunk://connect/{desk_id}?preset=Nope"),
+                format!("rubyfunk://connect/{desk_id}?preset=Nope"),
                 Err(PlanError::UnknownPreset("Nope".into())),
             ),
             (
                 "an ambiguous preset",
-                format!("punktfunk://connect/{desk_id}?preset=Dup"),
+                format!("rubyfunk://connect/{desk_id}?preset=Dup"),
                 Err(PlanError::AmbiguousPreset("Dup".into())),
             ),
         ] {
@@ -1661,8 +1661,8 @@ mod tests {
         let shells: [fn(Result<LinkStep, PlanError>) -> Then; 2] = [shell, shell];
         let not_saved = || Then::Notice(pf_l10n::client::link_host_not_saved().into());
         for (url, want) in [
-            ("punktfunk://browse/Desk", [Then::Shelf, Then::Shelf]),
-            ("punktfunk://browse/10.0.0.9", [not_saved(), not_saved()]),
+            ("rubyfunk://browse/Desk", [Then::Shelf, Then::Shelf]),
+            ("rubyfunk://browse/10.0.0.9", [not_saved(), not_saved()]),
         ] {
             assert_eq!(shells.map(|s| s(step(url))), want, "{url}: GTK, WinUI");
         }
@@ -1852,7 +1852,7 @@ mod tests {
             Some(SessionEvent::Error(SessionError {
                 msg: "gone".into(),
                 trust_rejected: false,
-                refused: Some(punktfunk_core::reject::RejectReason::ProfileUnknown),
+                refused: Some(rubyfunk_core::reject::RejectReason::ProfileUnknown),
             }))
         );
         assert!(matches!(
@@ -1869,7 +1869,7 @@ mod tests {
             ConnectOutcome::from_exit(2, Some(locked), None, false),
             ConnectOutcome::Refused {
                 msg: "Wrong password.".into(),
-                reason: punktfunk_core::reject::RejectReason::ProfileLocked,
+                reason: rubyfunk_core::reject::RejectReason::ProfileLocked,
             }
         );
         assert_eq!(
@@ -1934,14 +1934,14 @@ mod tests {
         let refused = SessionLine::Error {
             msg: "All seats are taken.",
             trust_rejected: Some(false),
-            refused: Some(punktfunk_core::reject::RejectReason::NoSeat),
+            refused: Some(rubyfunk_core::reject::RejectReason::NoSeat),
         };
         assert_eq!(
             parse(refused),
             Some(SessionEvent::Error(SessionError {
                 msg: "All seats are taken.".into(),
                 trust_rejected: false,
-                refused: Some(punktfunk_core::reject::RejectReason::NoSeat),
+                refused: Some(rubyfunk_core::reject::RejectReason::NoSeat),
             }))
         );
         assert_eq!(
@@ -1951,7 +1951,7 @@ mod tests {
         let win = SessionLine::Window { w: 1600, h: 900 };
         assert_eq!(win.render(), r#"{"window":{"w":1600,"h":900}}"#);
         assert_eq!(parse(win), Some(SessionEvent::Window { w: 1600, h: 900 }));
-        let snap = punktfunk_core::hud::StatsSnapshot {
+        let snap = rubyfunk_core::hud::StatsSnapshot {
             width: 1280,
             received: 60,
             ..Default::default()
@@ -2050,7 +2050,7 @@ mod tests {
             "the av1 ceiling, not H.264's"
         );
         assert_eq!(params.pyrowave_bpp_x100, 120);
-        assert_eq!(params.preferred_codec, punktfunk_core::quic::CODEC_AV1);
+        assert_eq!(params.preferred_codec, rubyfunk_core::quic::CODEC_AV1);
         assert_ne!(plan.settings.codec, Settings::default().codec);
         assert_eq!(params.exclude_codecs, 0);
         assert_eq!(params.want_444, plan.settings.enable_444);
@@ -2058,7 +2058,7 @@ mod tests {
         assert!(params.display_hdr.is_none());
         assert_eq!(
             params.video_caps,
-            punktfunk_core::quic::VIDEO_CAP_MULTI_SLICE
+            rubyfunk_core::quic::VIDEO_CAP_MULTI_SLICE
         );
         assert_eq!(
             params.mode,
@@ -2075,7 +2075,7 @@ mod tests {
         assert_eq!(params.stats_verbosity, StatsVerbosity::Detailed);
         assert!(Arc::ptr_eq(&params.force_software, &force_software));
         // A setup refusal before any frame reads as a waking host until the window shuts.
-        let setup = Some(punktfunk_core::reject::RejectReason::SetupFailed);
+        let setup = Some(rubyfunk_core::reject::RejectReason::SetupFailed);
         assert!(params.auto_wake && params.settle_until.is_none() && params.not_ready(setup, 0));
         assert!(!params.not_ready(setup, 1), "it streamed");
         let mut settling = params.clone();
@@ -2092,16 +2092,16 @@ mod tests {
         let hdr = plan.session_params([9; 32], probes(true, false));
         assert_eq!(
             hdr.video_caps,
-            punktfunk_core::quic::VIDEO_CAP_MULTI_SLICE
-                | punktfunk_core::quic::VIDEO_CAP_10BIT
-                | punktfunk_core::quic::VIDEO_CAP_HDR
+            rubyfunk_core::quic::VIDEO_CAP_MULTI_SLICE
+                | rubyfunk_core::quic::VIDEO_CAP_10BIT
+                | rubyfunk_core::quic::VIDEO_CAP_HDR
         );
         assert!(hdr.display_hdr.is_some());
 
         let chroma = plan.session_params([9; 32], probes(false, true));
         assert_eq!(
             chroma.video_caps,
-            punktfunk_core::quic::VIDEO_CAP_MULTI_SLICE | punktfunk_core::quic::VIDEO_CAP_444
+            rubyfunk_core::quic::VIDEO_CAP_MULTI_SLICE | rubyfunk_core::quic::VIDEO_CAP_444
         );
         assert!(chroma.want_444);
         assert!(chroma.display_hdr.is_none());
@@ -2109,7 +2109,7 @@ mod tests {
         let mut declined = plan.clone();
         declined.settings.hdr_enabled = false;
         let off = declined.session_params([9; 32], probes(true, false));
-        assert_eq!(off.video_caps, punktfunk_core::quic::VIDEO_CAP_MULTI_SLICE);
+        assert_eq!(off.video_caps, rubyfunk_core::quic::VIDEO_CAP_MULTI_SLICE);
         assert!(
             off.display_hdr.is_none(),
             "the volume stays off with HDR off"
@@ -2210,7 +2210,7 @@ mod tests {
             [9; 32],
             probes(mode(&serde_json::json!([1920, 1080, 60])), true),
         );
-        assert_ne!(params.video_caps & punktfunk_core::quic::VIDEO_CAP_HDR, 0);
+        assert_ne!(params.video_caps & rubyfunk_core::quic::VIDEO_CAP_HDR, 0);
         assert_eq!(
             params.hud_preset().as_deref(),
             Some("set by the host for this game")
@@ -2230,7 +2230,7 @@ mod tests {
             probes(mode(&serde_json::json!([1920, 1080, 60])), true),
         );
         assert_eq!(
-            params.video_caps & punktfunk_core::quic::VIDEO_CAP_HDR,
+            params.video_caps & rubyfunk_core::quic::VIDEO_CAP_HDR,
             0,
             "the device's off"
         );

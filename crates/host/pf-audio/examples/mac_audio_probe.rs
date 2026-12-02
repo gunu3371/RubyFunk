@@ -1,7 +1,7 @@
 //! Opens the macOS desktop-audio capture for three seconds and prints what it delivered:
 //! the backend's own log lines (tap rate and format), then frames and peak level.
 //!
-//! Never muted: it refuses to run unless `PUNKTFUNK_AUDIO_OUTPUT_MODE=host_and_client`, so a
+//! Never muted: it refuses to run unless `RUBYFUNK_AUDIO_OUTPUT_MODE=host_and_client`, so a
 //! listener on this Mac hears nothing change. The tap needs the System Audio Recording
 //! permission for the process that owns this terminal; without it the tap delivers digital
 //! silence.
@@ -19,7 +19,7 @@ fn main() -> anyhow::Result<()> {
         pf_host_config::config()
             .audio_output_mode
             .prefers_host_hardware(),
-        "run the probe with PUNKTFUNK_AUDIO_OUTPUT_MODE=host_and_client: it must not mute"
+        "run the probe with RUBYFUNK_AUDIO_OUTPUT_MODE=host_and_client: it must not mute"
     );
     tracing_subscriber::fmt().init();
 

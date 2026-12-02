@@ -9,8 +9,8 @@ use crate::hid_user_device::{HidUserDevice, Identity};
 use crate::uhid_manager::{PadFeedback, PadProto, UhidManager};
 use anyhow::Result;
 use pf_driver_proto::gamepad::{DEVTYPE_XBOX, DEVTYPE_XBOX_ELITE, DEVTYPE_XBOX_ONE_S};
-use punktfunk_core::input::GamepadFrame;
-use punktfunk_core::quic::RichInput;
+use rubyfunk_core::input::GamepadFrame;
+use rubyfunk_core::quic::RichInput;
 
 /// The identity of pad `index` as `devtype`.
 pub(crate) fn identity(devtype: u8, index: u8) -> Identity {
@@ -18,7 +18,7 @@ pub(crate) fn identity(devtype: u8, index: u8) -> Identity {
         bluetooth: true,
         ..Identity::of(
             devtype,
-            format!("punktfunk-xbox{devtype}-{index}"),
+            format!("rubyfunk-xbox{devtype}-{index}"),
             pf_driver_proto::xbox::rdesc(devtype),
         )
     }

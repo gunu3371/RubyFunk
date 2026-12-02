@@ -1,0 +1,6 @@
+# pacman scriptlet for the seat supervisor. Nothing here enables the daemon: the console turns
+# seats on. The host's post-install makes its directories and rubyfunk-restart.hook restarts it.
+pre_remove() {
+  # A removal, not an upgrade: the door goes off for its owner, or its units are disabled.
+  /usr/libexec/rubyfunk/door-remove || true
+}

@@ -126,7 +126,7 @@ function remove(id: string, appId: number): void {
     write(localKey(id), null);
     write(localArtKey(appId), null);
   } catch (e) {
-    console.warn("punktfunk: synced entry not removed", e);
+    console.warn("rubyfunk: synced entry not removed", e);
   }
 }
 

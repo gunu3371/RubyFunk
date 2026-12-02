@@ -33,7 +33,7 @@ pub const FRAME_BYTES: usize = CHANNELS * 2;
 /// 8192 frames ≈ 170 ms: a power of two, far beyond one 10 ms engine period.
 pub const RING_FRAMES: u64 = 8192;
 /// The dedicated Remote Desktop listener whose sessions get pad endpoints.
-pub const LISTENER: &str = "punktfunk-tcp";
+pub const LISTENER: &str = "rubyfunk-tcp";
 /// Its loopback port. While the listener is not configured, the keeper dials Remote Desktop's
 /// own port instead (`pf-seats` `keeper::rdp_port`).
 pub const LISTENER_PORT: u16 = 3390;
@@ -118,23 +118,23 @@ impl RingHeader {
     }
 }
 
-/// `Global\punktfunk-seat-pad-<session>-<slot>-present`: the presence section.
+/// `Global\rubyfunk-seat-pad-<session>-<slot>-present`: the presence section.
 #[must_use]
 pub fn presence_name(session: u32, slot: u8) -> alloc::string::String {
-    alloc::format!("Global\\punktfunk-seat-pad-{session}-{slot}-present")
+    alloc::format!("Global\\rubyfunk-seat-pad-{session}-{slot}-present")
 }
 
-/// `Global\punktfunk-seat-pad-<session>-<slot>-pcm`: the ring section.
+/// `Global\rubyfunk-seat-pad-<session>-<slot>-pcm`: the ring section.
 #[must_use]
 pub fn ring_name(session: u32, slot: u8) -> alloc::string::String {
-    alloc::format!("Global\\punktfunk-seat-pad-{session}-{slot}-pcm")
+    alloc::format!("Global\\rubyfunk-seat-pad-{session}-{slot}-pcm")
 }
 
-/// `Global\punktfunk-seat-pad-<session>-<slot>-wake`: an auto-reset event the seat host creates
+/// `Global\rubyfunk-seat-pad-<session>-<slot>-wake`: an auto-reset event the seat host creates
 /// with the ring, so its reader can sleep until an endpoint publishes.
 #[must_use]
 pub fn wake_name(session: u32, slot: u8) -> alloc::string::String {
-    alloc::format!("Global\\punktfunk-seat-pad-{session}-{slot}-wake")
+    alloc::format!("Global\\rubyfunk-seat-pad-{session}-{slot}-wake")
 }
 
 /// The slot's bare endpoint GUID. AudioEndpointBuilder prefixes `{3.0.0.<session hex>}.`.
@@ -230,12 +230,9 @@ mod tests {
 
     #[test]
     fn names_carry_session_and_slot() {
-        assert_eq!(
-            presence_name(5, 2),
-            "Global\\punktfunk-seat-pad-5-2-present"
-        );
-        assert_eq!(ring_name(5, 2), "Global\\punktfunk-seat-pad-5-2-pcm");
-        assert_eq!(wake_name(5, 2), "Global\\punktfunk-seat-pad-5-2-wake");
+        assert_eq!(presence_name(5, 2), "Global\\rubyfunk-seat-pad-5-2-present");
+        assert_eq!(ring_name(5, 2), "Global\\rubyfunk-seat-pad-5-2-pcm");
+        assert_eq!(wake_name(5, 2), "Global\\rubyfunk-seat-pad-5-2-wake");
     }
 
     #[test]

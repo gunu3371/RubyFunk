@@ -16,7 +16,7 @@ Stream from a source build, then run the checks that prove a change before you p
 ### Without a desktop
 
 The [first run](/docs/developers#first-run) is this setup: the synthetic host speaks `punktfunk/2`
-with generated frames, and `punktfunk-probe` byte-checks them. It runs anywhere the host
+with generated frames, and `rubyfunk-probe` byte-checks them. It runs anywhere the host
 compiles, macOS included. `--allow-tofu` lets an unpaired client connect; leave it out to test
 pairing.
 
@@ -25,16 +25,16 @@ pairing.
 Start the host inside the session, then, in a second terminal, open a pairing window:
 
 ```sh
-cargo run -rp punktfunk-host -- serve
-cargo run -rp punktfunk-host -- ctl pair arm       # prints the PIN
+cargo run -rp rubyfunk-host -- serve
+cargo run -rp rubyfunk-host -- ctl pair arm       # prints the PIN
 ```
 
-On the client box, pair and stream with the CLI (it starts `punktfunk-session` from beside itself):
+On the client box, pair and stream with the CLI (it starts `rubyfunk-session` from beside itself):
 
 ```sh
-cargo build --release -p punktfunk-cli -p punktfunk-client-session
-target/release/punktfunk pair <host-ip>            # asks for the PIN
-target/release/punktfunk launch <host-ip>
+cargo build --release -p rubyfunk-cli -p rubyfunk-client-session
+target/release/rubyfunk pair <host-ip>            # asks for the PIN
+target/release/rubyfunk launch <host-ip>
 ```
 
 Any installed client pairs the same way. For the web console against this host, run
@@ -42,9 +42,9 @@ Any installed client pairs the same way. For the web console against this host, 
 
 ### One plane at a time
 
-`punktfunk-probe` exercises single planes against a live host: `--input-test`, `--mic-test`,
+`rubyfunk-probe` exercises single planes against a live host: `--input-test`, `--mic-test`,
 `--touch-test`, `--rich-input-test`. Its flags are in
-[clients/probe](https://git.unom.io/unom/punktfunk/src/branch/main/clients/probe/README.md).
+[clients/probe](https://github.com/gunu3371/RubyFunk/blob/main/clients/probe/README.md).
 
 ## The workspace suite
 
@@ -64,25 +64,25 @@ themselves or are `#[ignore]`d.
 
 Two traps:
 
-- `punktfunk-core` and `punktfunk-ffi` alone build without their `quic` feature, which drops the
-  connection tests. Use `cargo test -p punktfunk-core -p punktfunk-ffi --features quic`.
-- `punktfunk-host` has no library target: pass test filters after `--`, never `--lib`.
+- `rubyfunk-core` and `rubyfunk-ffi` alone build without their `quic` feature, which drops the
+  connection tests. Use `cargo test -p rubyfunk-core -p rubyfunk-ffi --features quic`.
+- `rubyfunk-host` has no library target: pass test filters after `--`, never `--lib`.
 
 ## Checks by area
 
 | You touched | Run |
 |---|---|
 | FEC or loss handling | `cargo run -p loss-harness` (loss with no network) |
-| The C ABI | `bash crates/client/punktfunk-ffi/tests/c/run.sh` (links from C) |
-| Scroll, on the wire | `cargo test -p punktfunk-core --features quic scroll` |
+| The C ABI | `bash crates/client/rubyfunk-ffi/tests/c/run.sh` (links from C) |
+| Scroll, on the wire | `cargo test -p rubyfunk-core --features quic scroll` |
 | Scroll, host mapping (any OS) | `cargo test -p pf-inject --lib scroll` |
 | Touch and scroll in the presenter (macOS too) | `cargo test -p pf-presenter --no-default-features` |
 | The console UI (macOS too, CPU raster) | `cargo test -p pf-console-ui` |
 | Messages in `l10n/` | `cargo run -p pf-l10n --locked -- check` |
 | A Linux GPU encoder | `cargo test -p pf-encode -p pf-encode-core --locked --features nvenc,vulkan-encode,pyrowave` |
 | Vulkan code, on a box with a device and the validation layer | `sh scripts/vk-validation-tests.sh` |
-| The host without GameStream | `cargo clippy -p punktfunk-host --no-default-features --features pyrowave --all-targets -- -D warnings` |
-| The guided installer | `cargo test -p punktfunk-setup` and `sh scripts/ci/check-installer-behavior.sh` |
+| The host without GameStream | `cargo clippy -p rubyfunk-host --no-default-features --features pyrowave --all-targets -- -D warnings` |
+| The guided installer | `cargo test -p rubyfunk-setup` and `sh scripts/ci/check-installer-behavior.sh` |
 | A host setting | `cargo test -p pf-host-config docs_table_is_current` |
 | Windows code, from another OS | `scripts/xcheck.sh` |
 | A docs page | `sh scripts/ci/check-docs-links.sh` and `sh scripts/ci/check-docs-drift.sh` |
@@ -107,21 +107,21 @@ typecheck imports.
 
 ## Apple client
 
-Build `PunktfunkCore.xcframework` first
+Build `RubyFunkCore.xcframework` first
 ([Build from source](/docs/developers/build-from-source#apple-client)), then from `clients/apple`:
 
 ```sh
 swift test                  # macOS units; tests that need a host skip without one
 bash test-loopback.sh       # synthetic hosts on 127.0.0.1, then the integration tests
 swift test --filter ScrollCaptureTests
-xcodebuild -project Punktfunk.xcodeproj -scheme Punktfunk-iOS \
+xcodebuild -project RubyFunk.xcodeproj -scheme RubyFunk-iOS \
   -destination 'generic/platform=iOS Simulator' CODE_SIGNING_ALLOWED=NO build
 ```
 
 The iOS and tvOS builds need those slices in the xcframework (`BUILD_IOS=1`, `BUILD_TVOS=1`). The
-tvOS scheme is the same with `-scheme Punktfunk-tvOS`, `'generic/platform=tvOS Simulator'` and
+tvOS scheme is the same with `-scheme RubyFunk-tvOS`, `'generic/platform=tvOS Simulator'` and
 `-skipMacroValidation -skipPackagePluginValidation`. `ScrollCaptureTests` needs an xcframework built
-from the same tree, whose header defines `PUNKTFUNK_FEATURE_QUIC`; `build-xcframework.sh` produces
+from the same tree, whose header defines `RUBYFUNK_FEATURE_QUIC`; `build-xcframework.sh` produces
 that.
 
 ## Android client

@@ -1,4 +1,4 @@
-//! What the keeper, `punktfunk-seat-keeper.exe`, uses from this crate.
+//! What the keeper, `rubyfunk-seat-keeper.exe`, uses from this crate.
 //!
 //! The keeper is the small RDP client that signs a seat's account in. It links IronRDP, whose
 //! pinned release-candidate crypto crates can't share a lockfile with the host. So the keeper
@@ -17,8 +17,8 @@ use std::time::{Duration, SystemTime};
 pub use super::rdp::{machine_pins, store_pin};
 pub use crate::bootstrap::RdpBootstrap;
 
-/// The keeper's file name, beside `punktfunk-host.exe`.
-pub const KEEPER_EXE: &str = "punktfunk-seat-keeper.exe";
+/// The keeper's file name, beside `rubyfunk-host.exe`.
+pub const KEEPER_EXE: &str = "rubyfunk-seat-keeper.exe";
 
 /// The seat listener's loopback port, where a session also gets its pads' audio endpoints.
 pub const SEAT_LISTENER_PORT: u16 = pf_driver_proto::seat_audio::LISTENER_PORT;

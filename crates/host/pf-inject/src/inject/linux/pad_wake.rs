@@ -45,7 +45,7 @@ impl PadWake {
         let waker = {
             let set = set.clone();
             std::thread::Builder::new()
-                .name("punktfunk1-padwake".into())
+                .name("rubyfunk1-padwake".into())
                 .spawn(move || {
                     crate::boost_this_thread();
                     wait(&set, wake);

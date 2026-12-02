@@ -1,4 +1,4 @@
-//! `punktfunk-seats loopback <account>`: gives a made seat a loopback address of its own for
+//! `rubyfunk-seats loopback <account>`: gives a made seat a loopback address of its own for
 //! Steam's UI link. The seat's unit runs it as root on every start (`ExecStartPost=`).
 //!
 //! The problem: Steam's client serves its UI on `127.0.0.1:57343` whichever user runs it, and
@@ -17,7 +17,7 @@
 
 use std::net::Ipv4Addr;
 
-/// The verb of `punktfunk-seats` that runs the helper.
+/// The verb of `rubyfunk-seats` that runs the helper.
 pub const VERB: &str = "loopback";
 
 /// Steam's UI link.

@@ -27,7 +27,7 @@ it is on. A host holds up to 8 profiles, and two can't share a name.
 ## On Windows
 
 **Own account (take turns)** binds a profile to a Windows account on this PC. When someone picks it,
-Punktfunk brings that account to the screen and streams it, so each person has their own desktop,
+RubyFunk brings that account to the screen and streams it, so each person has their own desktop,
 Steam and saves. One person streams at a time — picking another profile switches the PC to that
 account, the way Windows' own **Switch user** does. This needs no Windows Server, no Remote Desktop
 and no extra licence. To play at the same time instead, see [On Windows Server](#on-windows-server).
@@ -68,13 +68,13 @@ own: **Own desktop** is a user of its own with its own Steam. Your seat counts t
    keeps the groups it started with, so logging out is not enough:
 
    ```sh
-   sudo usermod -aG punktfunk-update $USER
+   sudo usermod -aG rubyfunk-update $USER
    ```
 
-   On SteamOS, run `bash ~/punktfunk/scripts/steamdeck/update.sh` in Konsole instead and enter
+   On SteamOS, run `bash ~/rubyfunk/scripts/steamdeck/update.sh` in Konsole instead and enter
    your password: it sets the switch up and joins the group. Restart once after. On NixOS, set
-   `services.punktfunk.seats.enable = true`, rebuild and restart: the users in
-   `services.punktfunk.host.users` join the group.
+   `services.rubyfunk.seats.enable = true`, rebuild and restart: the users in
+   `services.rubyfunk.host.users` join the group.
 
 2. Open **Profiles** and tick **Reachable without logging in**. Confirm with the console
    password. The page reloads while the host restarts, and the console asks you to sign in again.
@@ -82,7 +82,7 @@ own: **Own desktop** is a user of its own with its own Steam. Your seat counts t
 What turning it on does:
 
 - **Files move.** The host's identity, pairings, profiles and the console password are copied
-  to `/var/lib/punktfunk`, owned by a `punktfunk` system user that runs the host from then on.
+  to `/var/lib/rubyfunk`, owned by a `rubyfunk` system user that runs the host from then on.
   Display settings and hooks stay yours. Paired clients keep working.
 - **You become a seat.** Your own desktop is the first seat, with your library, plugins and Steam.
 - **The monitor wins.** When you log in at the machine, the background session ends within a few
@@ -92,7 +92,7 @@ What turning it on does:
 - **Seats see your games.** Every seat shows your Steam libraries: its Steam plays, updates and
   runs Proton from them while the files stay yours. A library on a filesystem other than btrfs,
   ext4, xfs or f2fs stays hidden from seats. New games a seat installs go to
-  `/var/lib/punktfunk-seats/games`.
+  `/var/lib/rubyfunk-seats/games`.
 - **Seats get your non-Steam games.** Each seat's Steam lists the non-Steam games you added to
   yours, with their art, launch options and the Proton you picked. A seat plays them from your
   folder, and what a game writes there goes to a copy of the seat's own; your folder stays as it
@@ -118,7 +118,7 @@ their own stay on the box, stopped, and come back with the switch.
 
 | Check | Fix |
 |---|---|
-| The switch says `Add … to the punktfunk-update group first` | Run the command in step 1, restart, then try again. |
+| The switch says `Add … to the rubyfunk-update group first` | Run the command in step 1, restart, then try again. |
 | The switch is greyed out, with a line under it | The line names what this box is missing and the command that adds it. Reload the page after. |
 | A profile shows **Unavailable** | Its seat didn't start. **Doctor** names the failing check. |
 
@@ -164,7 +164,7 @@ What can be given:
 - A controller's built-in keyboard and mouse emulation, a Steam Controller's desktop mode, is off
   for everyone while a profile has it.
 
-The client that shows the seat's picture never sees the controller. It can't open Punktfunk's menu
+The client that shows the seat's picture never sees the controller. It can't open RubyFunk's menu
 or shortcuts in the stream, it isn't in the session's controller list or in **Diagnostics** →
 **Controllers**, and using it doesn't count as someone playing: a seat nobody streams still stops
 after **Stop an idle seat after**.
@@ -207,14 +207,14 @@ Every seat shares one set of **Seats** settings on **Host**, shown while seats a
 ## How many seats
 
 **Seat limit** is the most seats the box holds: 6 until you change it, 8 at most. At the limit,
-**Add profile** refuses another **Own desktop**. **Restart Punktfunk** applies a change.
+**Add profile** refuses another **Own desktop**. **Restart RubyFunk** applies a change.
 
 Every seat that plays shares the one graphics card, so the limit says how many seats can exist,
 not how many play well at once. Seats five to eight use [ports](/docs/ports) of their own.
 
 | | Linux | Windows Server |
 |---|---|---|
-| Where to set it | **Host** only: a `host.env` line doesn't reach the seats | **Host**, or `PUNKTFUNK_SEAT_LIMIT` in [`host.env`](/docs/configuration#hostenv) |
+| Where to set it | **Host** only: a `host.env` line doesn't reach the seats | **Host**, or `RUBYFUNK_SEAT_LIMIT` in [`host.env`](/docs/configuration#hostenv) |
 | What counts | Every seat, yours included | Every seat |
 | A higher limit | Costs nothing until the seats exist | Sets displays aside for seats at once: the table below |
 | A lower limit | Removes no seat, and every seat keeps starting | Removes no seat. One added as the fifth or later may not start until you raise it again |
@@ -285,8 +285,8 @@ The Linux and Windows apps ask on the first connect and remember the answer for 
 
 Elsewhere:
 
-- A [`punktfunk://` link's `as=`](/docs/presets-and-links) or the command line's
-  [`--as`](/docs/clients#scripting-the-punktfunk-cli) plays as a profile for one connect.
+- A [`rubyfunk://` link's `as=`](/docs/presets-and-links) or the command line's
+  [`--as`](/docs/clients#scripting-the-rubyfunk-cli) plays as a profile for one connect.
 - The [Decky plugin](/docs/steam-deck) shows one chip per profile under the host.
 - [Moonlight](/docs/moonlight) and the other clients play as the owner.
 
@@ -297,7 +297,7 @@ stays its [access level](/docs/access-levels).
 ## Lock a profile
 
 A locked profile opens only on the devices you choose. On the profile's card, **Lock** it, then
-**Add a device** from the devices paired with this host, Punktfunk or
+**Add a device** from the devices paired with this host, RubyFunk or
 [Moonlight](/docs/moonlight). Unlocking, giving it a PIN and adding a device ask for the console
 password.
 
@@ -308,7 +308,7 @@ password.
   every device's picker, and the right PIN puts that device on its list for the visit, or until
   you sign it out when the device stays signed in. A device with a fingerprint reader or face
   unlock can keep that instead, and opens the profile with it from then on. An app that can't
-  ask for a PIN yet says `This profile needs its PIN. Update Punktfunk on this device.`
+  ask for a PIN yet says `This profile needs its PIN. Update RubyFunk on this device.`
 - Wrong PINs make a device wait, as a wrong account password does. Ten wrong PINs for one profile
   within 15 minutes, from any devices, stop PIN entry for it for a while. Each further round of
   ten doubles the wait, up to a day, until the right PIN or a new one; the devices on its list
@@ -318,7 +318,7 @@ password.
 - The devices on its list can hide a game from this profile's shelf with **Hide for Kid** in the
   game's menu, and bring it back from **Hidden for Kid**. The Linux and Windows apps and the
   controller interface offer it. Changing this profile's own games and game-exit choice waits
-  for the Punktfunk apps to offer it.
+  for the RubyFunk apps to offer it.
 - Locking the owner profile also keeps Moonlight to the Moonlight devices on its list.
 - A profile that shares your desktop opens with your lock, your devices and your PIN: one
   desktop, one lock. A profile on its own Windows account (take turns) has a lock of its own.

@@ -148,7 +148,7 @@ fn one_host_under_two_instance_names() {
     let mut svc = service(&LibraryShared::default());
     for name in ["Den", "Den (2)"] {
         let den = discovery::DiscoveredHost {
-            fullname: format!("{name}._punktfunk._udp.local."),
+            fullname: format!("{name}._rubyfunk._udp.local."),
             ..advert("Den", "10.0.0.5", &fp('c'))
         };
         svc.on_discovery(discovery::DiscoveryEvent::Resolved(den));
@@ -462,7 +462,7 @@ fn service(library: &LibraryShared) -> ServiceState {
         console: ConsoleShared::default(),
         library: library.clone(),
         bus: pf_console_ui::ConsoleBus::default(),
-        identity: punktfunk_core::quic::endpoint::generate_identity().expect("identity"),
+        identity: rubyfunk_core::quic::endpoint::generate_identity().expect("identity"),
         seed: None,
         discovered: discovery::Adverts::default(),
         swept: Arc::default(),

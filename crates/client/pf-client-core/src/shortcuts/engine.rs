@@ -2,7 +2,7 @@
 //! get out. Pure: the caller owns the clock and the wire.
 
 use super::model::{Action, ActionKind, Binding, Device};
-use punktfunk_core::input::key_vk;
+use rubyfunk_core::input::key_vk;
 use std::time::{Duration, Instant};
 
 /// A held trigger fires after this long.

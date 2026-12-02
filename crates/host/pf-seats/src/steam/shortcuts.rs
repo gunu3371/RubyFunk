@@ -671,7 +671,7 @@ mod tests {
         assert_eq!(folder(&no_start).as_deref(), Some("/srv/g"));
         assert_eq!(folder(&linux_entry("run.exe", "./", "")), None);
 
-        let to = "/run/media/punktfunk/shortcuts/00aa";
+        let to = "/run/media/rubyfunk/shortcuts/00aa";
         let moved = moved(&game, "/home/o/Games/A", to).unwrap();
         assert_eq!(text(&moved, "Exe").unwrap(), format!("{to}/bin/run.sh"));
         assert_eq!(text(&moved, "StartDir").unwrap(), format!("{to}/"));

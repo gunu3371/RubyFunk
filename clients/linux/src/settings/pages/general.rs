@@ -15,7 +15,7 @@ use pf_client_core::settings::GamepadUi;
 use pf_client_core::start::{self, StartIn};
 use pf_client_core::trust::{HudCorner, StatsVerbosity};
 use pf_l10n::{client, common, desktop};
-use punktfunk_core::hud::STATS_SCALE_PCTS;
+use rubyfunk_core::hud::STATS_SCALE_PCTS;
 use std::rc::Rc;
 
 pub fn general(b: &mut Build, switcher: adw::PreferencesGroup, next: &NextScope) {
@@ -287,7 +287,7 @@ fn start_in_subtitle(store: &Store) -> String {
 fn docs_row() -> adw::ActionRow {
     let row = adw::ActionRow::builder()
         .title(client::player_stats_docs_link())
-        .subtitle("docs.punktfunk.unom.io/docs/stats")
+        .subtitle("docs.rubyfunk.unom.io/docs/stats")
         .activatable(true)
         .build();
     row.add_suffix(&gtk::Image::from_icon_name("adw-external-link-symbolic"));

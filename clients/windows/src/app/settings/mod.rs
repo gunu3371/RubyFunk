@@ -142,7 +142,7 @@ pub(crate) fn probe_devices(ctx: &Arc<AppCtx>) {
                 speakers,
                 mics,
                 native: primary_mode(),
-                link: punktfunk_core::transport::ifinfo::local_link_facts(None),
+                link: rubyfunk_core::transport::ifinfo::local_link_facts(None),
             };
             if let Some(set) = ctx.shared.set_devices.lock().unwrap().as_ref() {
                 set.call(());
@@ -155,7 +155,7 @@ pub(crate) fn probe_devices(ctx: &Arc<AppCtx>) {
 
 /// The primary display's current mode in real pixels: what a Native stream asks for here.
 /// `None` when Windows names none.
-fn primary_mode() -> Option<punktfunk_core::Mode> {
+fn primary_mode() -> Option<rubyfunk_core::Mode> {
     use windows::Win32::wingdi::DEVMODEW;
     use windows::Win32::winuser::{EnumDisplaySettingsW, ENUM_CURRENT_SETTINGS};
     // SAFETY: DEVMODEW is integers, arrays and unions of integers; all-zero is a valid value.
@@ -183,7 +183,7 @@ fn primary_mode() -> Option<punktfunk_core::Mode> {
     let mhz = primary_refresh_mhz()
         .filter(|m| m.abs_diff(whole.saturating_mul(1000)) < 1000)
         .unwrap_or(whole.saturating_mul(1000));
-    Some(punktfunk_core::Mode::exact(
+    Some(rubyfunk_core::Mode::exact(
         dm.dmPelsWidth,
         dm.dmPelsHeight,
         mhz,
@@ -261,8 +261,8 @@ pub(crate) struct DeviceProbes {
     gpus: Vec<String>,
     speakers: Vec<pf_client_core::audio::AudioDevice>,
     mics: Vec<pf_client_core::audio::AudioDevice>,
-    native: Option<punktfunk_core::Mode>,
-    link: punktfunk_core::transport::LinkFacts,
+    native: Option<rubyfunk_core::Mode>,
+    link: rubyfunk_core::transport::LinkFacts,
 }
 
 /// The layer the settings screen is editing, resolved for display: `None` = the defaults.

@@ -145,7 +145,7 @@ fn streaming_line(names: &[&str]) -> String {
 /// waking first on `wake`.
 fn link_connect(sender: relm4::Sender<AppMsg>, req: ConnectRequest, wake: bool) {
     let spawned = std::thread::Builder::new()
-        .name("punktfunk-link".into())
+        .name("rubyfunk-link".into())
         .spawn(move || {
             sender.emit(match orchestrate::opens(req) {
                 Opens::Shelf(req) => AppMsg::OpenLibrary(req),
@@ -374,7 +374,7 @@ impl AppModel {
                     .hosts
                     .emit(HostsMsg::ShowError(error.unwrap_or_else(|| {
                         trust::connect_reject_message(
-                            punktfunk_core::reject::RejectReason::ProfileLocked,
+                            rubyfunk_core::reject::RejectReason::ProfileLocked,
                         )
                     }))),
             },
@@ -399,7 +399,7 @@ impl AppModel {
         }
     }
 
-    /// Routes a `punktfunk://` URL by [`orchestrate::link_step`], which holds every rule a link
+    /// Routes a `rubyfunk://` URL by [`orchestrate::link_step`], which holds every rule a link
     /// keeps. This end raises the messages a card click raises, so a link gets the card's wake,
     /// trust and error surfaces. A link never preempts the session of the host it names, and
     /// only this end knows what runs; another host streams beside it.

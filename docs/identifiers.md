@@ -1,56 +1,43 @@
 # Identifiers
 
-A reverse-DNS identifier is `io.unom.punktfunk`, all lowercase. A second part is a lowercase
-dotted suffix: `io.unom.punktfunk.host`. Linux and Windows compare these case-sensitively, so a
-match that ignores case is no match. A name that follows a platform's own convention keeps that
-convention instead.
+RubyFunk uses `io.github.gunu3371.rubyfunk` with lowercase dotted suffixes.
+Punktfunk uses a separate set of application and installation identifiers.
 
-## Reverse-DNS identifiers
+| Platform | Identifiers |
+| --- | --- |
+| Apple client | Bundle `io.github.gunu3371.rubyfunk`, widget suffix `.widgets`, App Group `group.io.github.gunu3371.rubyfunk`, Keychain services `io.github.gunu3371.rubyfunk` and `io.github.gunu3371.rubyfunk.local` |
+| macOS host | Bundle and LaunchAgent `io.github.gunu3371.rubyfunk.host`, app `RubyFunk Host.app` |
+| Android | Application ID and Kotlin package `io.github.gunu3371.rubyfunk`, JNI prefix `Java_io_github_gunu3371_rubyfunk_` |
+| Linux client | Flatpak, AppStream, GTK, Wayland and icon ID `io.github.gunu3371.rubyfunk`, console ID `io.github.gunu3371.rubyfunk.console` |
+| Linux host | KWin grant `io.github.gunu3371.rubyfunk.host.desktop`, D-Bus `io.github.gunu3371.rubyfunk.shell`, polkit `io.github.gunu3371.rubyfunk.dm-helper` |
+| GNOME Shell | `rubyfunk-windows@gunu3371.github.io` |
+| Windows | MSIX `io.github.gunu3371.rubyfunk`, AUMIDs `io.github.gunu3371.rubyfunk.client` and `io.github.gunu3371.rubyfunk.tray` |
+| Windows service and task | `RubyFunkHost` and `RubyFunkScripting` |
+| Windows uninstall GUIDs | Host `83A06109-E816-5458-906C-CA987C55D3A4`, client `4A50073A-5798-51F0-8918-F3260AE0F3F5` |
+| winget | `gunu3371.RubyFunkHost` and `gunu3371.RubyFunkClient` |
 
-| Platform | Identifiers | Defined in |
-| --- | --- | --- |
-| Apple | Bundle `io.unom.punktfunk`, widgets `io.unom.punktfunk.widgets`, App Group `group.io.unom.punktfunk` | `clients/apple/Punktfunk.xcodeproj` |
-| Android | Application id and package `io.unom.punktfunk` | `clients/android/app/build.gradle.kts` |
-| Linux client | Flatpak, AppStream, GTK and Wayland app id, icon `io.unom.punktfunk`; console window app id `io.unom.punktfunk.console`; launchers `io.unom.punktfunk.desktop` and `io.unom.punktfunk.console.desktop` | `packaging/flatpak/`, `packaging/linux/`, `crates/client/pf-presenter/` |
-| Linux host | KWin grant `io.unom.punktfunk.host.desktop`, launchers `io.unom.punktfunk.starthost.desktop` and `io.unom.punktfunk.webconsole.desktop`, tray autostart `io.unom.punktfunk.tray.desktop`, D-Bus `io.unom.punktfunk.shell`, polkit `io.unom.punktfunk.dm-helper` | `packaging/linux/`, `crates/host/` |
-| macOS host | Bundle id and LaunchAgent label `io.unom.punktfunk.host`, app `Punktfunk Host.app` | `packaging/macos/` |
-| Windows | MSIX `io.unom.punktfunk`, AUMIDs `io.unom.punktfunk.client` and `io.unom.punktfunk.tray` | `clients/windows/`, `crates/install/` |
+Executables, packages, configuration directories and systemd units use `rubyfunk`.
+Windows registry product keys use `RubyFunk`. Plugin AppContainer names use
+`rubyfunk.plugin.<id>`. Deep links use `rubyfunk://` and DNS-SD uses `_rubyfunk._udp`.
+C symbols use `rubyfunk_`, Swift modules use `RubyFunk`, and environment variables use
+`RUBYFUNK_`. The JavaScript packages are `@rubyfunk/host` and `@rubyfunk/plugin-kit`.
 
-## Platform conventions
+## Install compatibility
 
-| Kind | Form | Example |
-| --- | --- | --- |
-| Packages, binaries, systemd units, sysext images | Lowercase, hyphenated | `punktfunk-host`, `punktfunk-client.raw` |
-| Windows services, tasks, registry keys | CamelCase, no dots | `PunktfunkHost`, `HKLM\SOFTWARE\Punktfunk` |
-| winget | Publisher.Package | `unom.PunktfunkHost`, `unom.PunktfunkClient` |
-| URL scheme, DNS-SD service | Lowercase | `punktfunk://`, `_punktfunk._udp` |
-| GNOME Shell extension | name@domain | `punktfunk-windows@unom.io` |
+Install RubyFunk alongside Punktfunk with separate application data and credentials.
+Pair devices again and configure the new install. Build the host, workers, drivers, clients
+and native libraries from the same RubyFunk revision, with headers for C ABI 79.
+The update feed points at the fork's release downloads. Publishing signed channel manifests
+and provisioning distribution credentials are separate release tasks.
 
-## Never rename
+The wire versions `punktfunk/1` and `punktfunk/2`, ALPN `pkf1` and `pkf2`, pairing proof labels,
+device-auth and unlock contexts, and WebTransport attestation prefix `punktfunk-wt-cert-v1:`
+keep their existing values. GameStream discovery keeps `_nvstream._tcp`.
 
-- **Apple bundle id and App Group.** A new bundle id is a new App Store app, and the keychain
-  identity stays with the old one.
-- **Android application id.** Play ties the listing to it.
-- **Windows Add/Remove Programs GUIDs and the winget `ProductCode`.** Upgrades find the install by
-  them.
-- **macOS host bundle id.** The HID Virtual Device capability request, every provisioning profile
-  and every privacy grant name it. A new id starts them all over.
-- **Plugin AppContainers, `punktfunk.plugin.<id>`.** The name derives the SID that every folder
-  grant names.
-- **The Windows emulator store, `NT SERVICE\PunktfunkEmulators`.** No service runs under it. The
-  name derives the SID that the emulator folders grant and that the host's emulator installs run
-  with.
-- **The host sysext image `punktfunk`.** systemd-sysext merges an image only when its
-  `extension-release` name matches the file, and the feed's updater writes that file.
+## Stable within the fork
 
-## Older names still read
-
-Older releases shipped `io.unom.Punktfunk` on Linux and `unom.punktfunk.*` on Windows. The code
-that moves those installs names the old form on purpose:
-
-- The Flatpak remote keeps the old refs, end-of-life with a rebase onto the new id
-  (`.gitea/workflows/flatpak.yml`).
-- Decky, its launch wrapper and the installer drive an old Flatpak until it moves.
-- The host renames the tray's old autostart entry, and the Windows installer deletes the old tray
-  AUMID key.
-- Native packages link the old icon name to the new one for desktop entries users already have.
+Keep package IDs, App Groups, Windows uninstall GUIDs, winget product codes and
+AppContainer names stable after release. They determine upgrades and access grants.
+Keep the macOS host bundle ID stable for HID Virtual Device entitlements and privacy grants.
+Keep the Windows emulator store identity `NT SERVICE\RubyFunkEmulators` stable for inherited
+folder permissions. The systemd-sysext image name `rubyfunk` matches its extension-release file.

@@ -1,5 +1,5 @@
 use super::*;
-use punktfunk_core::input::key_vk;
+use rubyfunk_core::input::key_vk;
 use serde_json::{json, Value};
 use std::time::{Duration, Instant};
 use Press::{Hold, Keys};

@@ -22,11 +22,9 @@ mod mac {
     use pf_inject::switch_pro_macos::SwitchProMacManager;
     use pf_inject::uhid_manager::{PadProto, UhidManager};
     use pf_inject::xbox_macos::{XboxMacManager, XboxMacProto};
-    use punktfunk_core::input::gamepad::{
-        BTN_A, MOTION_ACCEL_LSB_PER_G, MOTION_GYRO_LSB_PER_DEG_S,
-    };
-    use punktfunk_core::input::{GamepadEvent, GamepadFrame};
-    use punktfunk_core::quic::RichInput;
+    use rubyfunk_core::input::gamepad::{BTN_A, MOTION_ACCEL_LSB_PER_G, MOTION_GYRO_LSB_PER_DEG_S};
+    use rubyfunk_core::input::{GamepadEvent, GamepadFrame};
+    use rubyfunk_core::quic::RichInput;
     use std::time::{Duration, Instant};
 
     pub fn main() {

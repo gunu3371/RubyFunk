@@ -3,7 +3,7 @@ title: Virtual displays
 description: Choose what happens to your screens when a device connects — presets, keep-alive, your monitors, per-device settings and game sessions.
 ---
 
-When a device connects, Punktfunk creates a virtual display at that device's resolution and
+When a device connects, RubyFunk creates a virtual display at that device's resolution and
 refresh rate and streams it. The **Displays** page of the [web console](/docs/web-console) decides
 what happens around it. A change applies to the next connection.
 
@@ -63,7 +63,7 @@ release it each time the host sleeps, add the hook in
 - **Stay on**: the stream is an extra screen beside your monitors.
 - **Stay on, stream is main**: the stream becomes the main screen.
 - **Turn off**: the stream is the only screen until streaming ends.
-- **Automatic**: **Turn off**, or **Stay on** when `PUNKTFUNK_COMPOSITOR` pins a compositor.
+- **Automatic**: **Turn off**, or **Stay on** when `RUBYFUNK_COMPOSITOR` pins a compositor.
 
 Devices that may [choose their screen](/docs/access-levels#individual-grants) can pick otherwise
 ([Per-device settings](#per-device-settings)).
@@ -86,7 +86,7 @@ Devices that may [choose their screen](/docs/access-levels#individual-grants) ca
   A config reload lights them mid-stream.
 - **KWin, Sway, Hyprland, niri, Umbriel and mango** can keep chosen monitors lit under **Turn off**: set each to
   **Stay on** on its row in **Screens**.
-- Punktfunk never turns off a screen it created, so a second device never goes dark.
+- RubyFunk never turns off a screen it created, so a second device never goes dark.
 
 ### A second device connects
 
@@ -221,7 +221,7 @@ monitor. A scale you set as the table says stays. A device that does not report 
 starts at 100%.
 
 Steam Gaming Mode has no desktop scale: Steam sizes its own interface. A host with
-[`punktfunk-gamescope`](/docs/gamescope#hdr-on-gamescope) tells Steam the size of your device's
+[`rubyfunk-gamescope`](/docs/gamescope#hdr-on-gamescope) tells Steam the size of your device's
 screen, so Steam draws its interface larger on a phone or a handheld than on a monitor or a TV.
 A **UI Scale** you set in Steam's Display settings stays.
 

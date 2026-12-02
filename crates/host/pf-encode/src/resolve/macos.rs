@@ -27,7 +27,7 @@ pub(crate) fn open(
 pub(crate) fn wire_caps(r: &Resolved) -> u8 {
     r.codecs()
         .and_then(codec_support_wire_mask)
-        .unwrap_or(punktfunk_core::quic::CODEC_H264 | punktfunk_core::quic::CODEC_HEVC)
+        .unwrap_or(rubyfunk_core::quic::CODEC_H264 | rubyfunk_core::quic::CODEC_HEVC)
 }
 
 pub(crate) fn advertised(r: &Resolved) -> Option<CodecSupport> {
@@ -97,7 +97,7 @@ impl Resolved {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use punktfunk_core::quic::{CODEC_H264, CODEC_HEVC};
+    use rubyfunk_core::quic::{CODEC_H264, CODEC_HEVC};
 
     fn resolved() -> Resolved {
         Resolved::new(ResolveInputs {

@@ -15,10 +15,10 @@ use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Path, PathBuf};
 
 /// The account that installs box-wide emulators. It has no login and runs nothing else.
-pub const USER: &str = "punktfunk-emulators";
-/// The verb `punktfunk-seats` runs as [`USER`] to install or update one emulator.
+pub const USER: &str = "rubyfunk-emulators";
+/// The verb `rubyfunk-seats` runs as [`USER`] to install or update one emulator.
 pub const INSTALL_VERB: &str = "install-emulator";
-/// The verb `punktfunk-seats` runs as [`USER`] to remove one emulator.
+/// The verb `rubyfunk-seats` runs as [`USER`] to remove one emulator.
 pub const REMOVE_VERB: &str = "remove-emulator";
 
 const CODE: &str = "emulator_failed";
@@ -121,7 +121,7 @@ fn own_dir(user: &Passwd) -> Result<(), BackendError> {
         .map_err(|e| io("set the mode of emulators", e.into()))
 }
 
-/// `punktfunk-seats <verb> <id>` as `user`, which prints hermir's row. `setpriv` gives it the
+/// `rubyfunk-seats <verb> <id>` as `user`, which prints hermir's row. `setpriv` gives it the
 /// user's ids and home and no PAM session, which this unit's sandbox refuses.
 fn as_installer(user: &Passwd, verb: &str, id: &str) -> Result<String, BackendError> {
     let exe = std::env::current_exe().map_err(|e| err(CODE, format!("find this program: {e}")))?;
@@ -170,7 +170,7 @@ mod tests {
     #[test]
     fn a_running_copy_holds_its_change_back() {
         let proc = tempfile::tempdir().unwrap();
-        let folder = Path::new("/var/lib/punktfunk-seats/emulators/rpcs3");
+        let folder = Path::new("/var/lib/rubyfunk-seats/emulators/rpcs3");
         let pid = |n: u32, cmdline: &[u8]| {
             let dir = proc.path().join(n.to_string());
             std::fs::create_dir(&dir).unwrap();
@@ -178,22 +178,22 @@ mod tests {
         };
         pid(
             10,
-            b"/var/lib/punktfunk-seats/emulators/vita3k/app/AppRun\0--fullscreen\0",
+            b"/var/lib/rubyfunk-seats/emulators/vita3k/app/AppRun\0--fullscreen\0",
         );
-        pid(11, b"/var/lib/punktfunk-seats/emulators/rpcs3-old/AppRun\0");
+        pid(11, b"/var/lib/rubyfunk-seats/emulators/rpcs3-old/AppRun\0");
         pid(12, b"");
         assert!(refuse_running(proc.path(), folder).is_ok());
         pid(
             13,
-            b"/var/lib/punktfunk-seats/emulators/rpcs3/app/usr/bin/rpcs3\0--no-gui\0",
+            b"/var/lib/rubyfunk-seats/emulators/rpcs3/app/usr/bin/rpcs3\0--no-gui\0",
         );
         let refused = refuse_running(proc.path(), folder).unwrap_err();
         assert_eq!(refused.code, "emulator_running");
-        let shell = Path::new("/var/lib/punktfunk-seats/emulators/shadps4");
+        let shell = Path::new("/var/lib/rubyfunk-seats/emulators/shadps4");
         assert!(refuse_running(proc.path(), shell).is_ok());
         pid(
             14,
-            b"/bin/sh\0/var/lib/punktfunk-seats/emulators/shadps4/app/AppRun\0game\0",
+            b"/bin/sh\0/var/lib/rubyfunk-seats/emulators/shadps4/app/AppRun\0game\0",
         );
         assert!(refuse_running(proc.path(), shell).is_err());
     }
@@ -236,13 +236,13 @@ mod tests {
     #[test]
     fn an_installer_that_is_root_is_refused() {
         let _machine = super::super::fake::install(|program, _| match program {
-            "getent" => (0, "punktfunk-emulators:x:0:0::/root:/bin/sh\n".into()),
+            "getent" => (0, "rubyfunk-emulators:x:0:0::/root:/bin/sh\n".into()),
             _ => (1, String::new()),
         });
         assert_eq!(installer().unwrap_err().code, "emulators_user");
         assert_eq!(
             super::super::fake::calls(),
-            ["getent passwd punktfunk-emulators"]
+            ["getent passwd rubyfunk-emulators"]
         );
     }
 
@@ -252,7 +252,7 @@ mod tests {
     fn an_install_runs_as_a_system_user_made_for_it() {
         let made = std::rc::Rc::new(std::cell::Cell::new(false));
         let seen = made.clone();
-        let row = "punktfunk-emulators:x:961:961::/var/lib/punktfunk-seats/emulators:/sbin/nologin";
+        let row = "rubyfunk-emulators:x:961:961::/var/lib/rubyfunk-seats/emulators:/sbin/nologin";
         let _machine = super::super::fake::install(move |program, _| match program {
             "useradd" => {
                 seen.set(true);
@@ -268,13 +268,13 @@ mod tests {
         let installed = as_installer(&user, INSTALL_VERB, "rpcs3").unwrap();
         assert_eq!(installed, r#"{"emulator":"rpcs3"}"#);
         let calls = super::super::fake::calls();
-        assert_eq!(calls[0], "getent passwd punktfunk-emulators");
+        assert_eq!(calls[0], "getent passwd rubyfunk-emulators");
         assert_eq!(
             calls[1],
             "useradd --system --user-group --no-create-home --home-dir \
-             /var/lib/punktfunk-seats/emulators --shell /usr/sbin/nologin punktfunk-emulators"
+             /var/lib/rubyfunk-seats/emulators --shell /usr/sbin/nologin rubyfunk-emulators"
         );
-        assert_eq!(calls[2], "getent passwd punktfunk-emulators");
+        assert_eq!(calls[2], "getent passwd rubyfunk-emulators");
         let ids = "setpriv --reuid 961 --regid 961 --clear-groups --reset-env /";
         assert!(calls[3].starts_with(ids), "{}", calls[3]);
         assert!(

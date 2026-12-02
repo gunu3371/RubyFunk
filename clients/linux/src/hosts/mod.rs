@@ -721,7 +721,7 @@ impl HostsPage {
         let mgmt = (req.host.mgmt_port).unwrap_or(pf_client_core::library::DEFAULT_MGMT_PORT);
         let (identity, sender) = (self.identity.clone(), self.sender.clone());
         std::thread::Builder::new()
-            .name("punktfunk-screen".into())
+            .name("rubyfunk-screen".into())
             .spawn(move || {
                 let (addr, port, fp) = (&req.host.addr, req.host.port, req.host.pin_or_empty());
                 if let Err(e) = display_targets::set_pick(addr, mgmt, port, &identity, fp, &pick) {
@@ -734,7 +734,7 @@ impl HostsPage {
             .ok();
     }
 
-    /// The host's self-emitted `punktfunk://` link and a launcher label for it. It carries the
+    /// The host's self-emitted `rubyfunk://` link and a launcher label for it. It carries the
     /// stable id AND host+fp, so it still resolves after a re-address or a reinstall.
     fn link(&self, host: &HostRef, preset: Option<&str>) -> Option<(String, String)> {
         let known = self.store.hosts();

@@ -1,6 +1,6 @@
 //! Which Windows input APIs can see this gamepad?
 //!
-//! The Xbox-pad-on-Windows work (`punktfunk-planning/design/xbox-pad-windows-handoff.md`) is a
+//! The Xbox-pad-on-Windows work (`rubyfunk-planning/design/xbox-pad-windows-handoff.md`) is a
 //! five-row matrix — classic XInput, WGI `Gamepad`, WGI `RawGameController`, GameInput, and the
 //! HID/DirectInput/Steam family. This makes the matrix a command you can run twice and diff.
 //!
@@ -696,7 +696,7 @@ mod imp {
             let lower = p.to_ascii_lowercase();
             if lower.contains("vid_045e")
                 || lower.contains("vid_054c")
-                || lower.contains("punktfunk")
+                || lower.contains("rubyfunk")
             {
                 println!("  {p}");
             }

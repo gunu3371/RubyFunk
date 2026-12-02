@@ -606,7 +606,7 @@ fn a_launch_on_this_device_that_did_not_happen_says_why() {
     s.sync();
     assert_eq!(
         s.connect.launching().and_then(|l| l.failed.as_deref()),
-        Some("Update Punktfunk on this device to play here.")
+        Some("Update RubyFunk on this device to play here.")
     );
 
     let (mut s, library, _bus) = started_here();

@@ -1,6 +1,6 @@
 //! Shows the box owner's Steam libraries to a made seat, without copying them.
 //!
-//! Each library the owner's Steam lists appears in the seat at `/run/media/punktfunk/<key>`:
+//! Each library the owner's Steam lists appears in the seat at `/run/media/rubyfunk/<key>`:
 //!
 //! - Its `steamapps` folder comes through an id-mapped mount. On disk every file still belongs
 //!   to the owner. Inside the seat it belongs to the seat's user, so the seat's Steam can play,
@@ -43,12 +43,12 @@ const STAGING: [&str; 2] = ["downloading", "temp"];
 
 /// Root-only: each seat's stages wait here for its unit to bind them, and [`super::mount_share`] names
 /// a scratch beside each that no one else can swap.
-pub(super) const STAGE_ROOT: &str = "/run/punktfunk/libraries";
+pub(super) const STAGE_ROOT: &str = "/run/rubyfunk/libraries";
 
 /// Where a seat sees each library and the shared games folder: in its own `/run/media`, a tmpfs
 /// only root writes, so a seat can't swap a bind target for a link. Steam's client container
 /// shares `/run/media` and no part of `/var`, where both live on the host.
-pub(super) const VIEW: &str = "/run/media/punktfunk";
+pub(super) const VIEW: &str = "/run/media/rubyfunk";
 
 /// Filesystems that take an idmapped mount. A library elsewhere (exFAT, NTFS, FUSE) is skipped.
 /// ZFS takes one from OpenZFS 2.2; an older one fails the mount, which [`unmounted`] reports.
@@ -58,7 +58,7 @@ pub(super) const IDMAP_FS: [&str; 5] = ["btrfs", "ext4", "xfs", "f2fs", "zfs"];
 const DEFAULTS: &str = "seat-defaults.json";
 
 const LIST: &str = "libraryfolders.vdf";
-const LIST_TEMP: &str = "libraryfolders.vdf.punktfunk";
+const LIST_TEMP: &str = "libraryfolders.vdf.rubyfunk";
 /// Root tokenises a text VDF whole, at about 40 bytes a byte. A real library list is a few
 /// kilobytes, a real `config.vdf` tens of kilobytes.
 pub(super) const MAX_TEXT_VDF_BYTES: u64 = 1024 * 1024;
@@ -807,7 +807,7 @@ fn prepare(
     Ok(())
 }
 
-/// `<library>/.punktfunk-seats/<seat id>` with its `steamapps` mount point, made as the owner:
+/// `<library>/.rubyfunk-seats/<seat id>` with its `steamapps` mount point, made as the owner:
 /// the seat's folder for the library, on the library's own drive, where Steam reads the free
 /// space an install needs. `None` where the owner can't write beside `steamapps`; the seat's
 /// folder then stays under `seats/<id>`, and Steam reads the seat's free space.
@@ -1390,12 +1390,12 @@ mod tests {
 
     /// How a drop-in line starts the [`super::super::mount_share`] helper.
     const STAGE: &str = "ExecStartPre=-+/usr/bin/nsenter -t 1 -m -- \
-                         \"/usr/libexec/punktfunk/punktfunk-seats\" mount-share";
+                         \"/usr/libexec/rubyfunk/rubyfunk-seats\" mount-share";
 
     fn shares(read_only: bool, spots: Vec<Spot>) -> Shares {
         Shares {
             nsenter: PathBuf::from("/usr/bin/nsenter"),
-            seats: PathBuf::from("/usr/libexec/punktfunk/punktfunk-seats"),
+            seats: PathBuf::from("/usr/libexec/rubyfunk/rubyfunk-seats"),
             mount: PathBuf::from("/usr/bin/mount"),
             umount: PathBuf::from("/usr/bin/umount"),
             steam_owner: 1000,
@@ -1423,14 +1423,14 @@ mod tests {
             overlays: vec![Overlay {
                 root: PathBuf::from("/home/enrico/Games/My Game"),
                 key: "33dd".into(),
-                view: PathBuf::from("/run/media/punktfunk/shortcuts/33dd"),
+                view: PathBuf::from("/run/media/rubyfunk/shortcuts/33dd"),
                 owner: 1000,
                 idmap: "u:1000:987:1 g:1000:956:1".into(),
             }],
             ..shares(false, Vec::new())
         };
         let text = unit_lines(Path::new("/b"), &id(), &shown);
-        let stage = "/run/punktfunk/libraries/0123456789abcdef0123456789abcdef/33dd";
+        let stage = "/run/rubyfunk/libraries/0123456789abcdef0123456789abcdef/33dd";
         let upper = "/b/seats/0123456789abcdef0123456789abcdef/overlays/33dd";
         let umount = "ExecStopPost=-+/usr/bin/nsenter -t 1 -m -- /usr/bin/umount -l";
         assert_eq!(
@@ -1441,7 +1441,7 @@ mod tests {
                  \"/home/enrico/Games/My Game\" {stage} {upper}\n\
                  {umount} {stage}\n\
                  {umount} {stage}.lower\n\
-                 BindPaths={stage}:/run/media/punktfunk/shortcuts/33dd\n"
+                 BindPaths={stage}:/run/media/rubyfunk/shortcuts/33dd\n"
             )
         );
     }
@@ -1584,8 +1584,8 @@ mod tests {
             ..shares(false, Vec::new())
         };
         let text = unit_lines(Path::new("/b"), &id(), &shown);
-        let stage = "/run/punktfunk/libraries/0123456789abcdef0123456789abcdef/11bb";
-        let card = "/run/punktfunk/libraries/0123456789abcdef0123456789abcdef/22cc";
+        let stage = "/run/rubyfunk/libraries/0123456789abcdef0123456789abcdef/11bb";
+        let card = "/run/rubyfunk/libraries/0123456789abcdef0123456789abcdef/22cc";
         assert_eq!(
             text,
             format!(
@@ -1622,9 +1622,9 @@ mod tests {
             Some(&shares(false, Vec::new())),
         );
         let seat = "/b/seats/0123456789abcdef0123456789abcdef";
-        let stage = "/run/punktfunk/libraries/0123456789abcdef0123456789abcdef/00aa";
+        let stage = "/run/rubyfunk/libraries/0123456789abcdef0123456789abcdef/00aa";
         let owner = "/run/media/bazzite/QEMU HARDDISK/steamapps";
-        let (games, view) = ("/run/media/punktfunk/games", "/run/media/punktfunk/00aa");
+        let (games, view) = ("/run/media/rubyfunk/games", "/run/media/rubyfunk/00aa");
         let mut expected = format!(
             "[Service]\n\
              TemporaryFileSystem=/run/media:ro\n\
@@ -1650,7 +1650,7 @@ mod tests {
         }
         expected.push_str(&format!(
             "BindReadOnlyPaths=-{stage}/libraryfolders.vdf:{view}/steamapps/libraryfolders.vdf\n\
-             BindPaths=-/dev/punktfunk/uinput-pf-seat-1:/dev/uinput\n"
+             BindPaths=-/dev/rubyfunk/uinput-pf-seat-1:/dev/uinput\n"
         ));
         assert_eq!(text, expected);
     }
@@ -1674,7 +1674,7 @@ mod tests {
         let writable = unit_lines(state, &id(), &shares(false, Vec::new()));
         let read_only = unit_lines(state, &id(), &shares(true, shares_spots));
         let seat = "/b/seats/0123456789abcdef0123456789abcdef";
-        let steamapps = "/run/media/punktfunk/00aa/steamapps";
+        let steamapps = "/run/media/rubyfunk/00aa/steamapps";
         let mut binds = String::new();
         for name in STAGING {
             binds.push_str(&format!(
@@ -1701,18 +1701,18 @@ mod tests {
         let without = shares(true, Vec::new());
         let mut with = without.clone();
         let anchor =
-            "/run/media/bazzite/QEMU HARDDISK/.punktfunk-seats/0123456789abcdef0123456789abcdef";
+            "/run/media/bazzite/QEMU HARDDISK/.rubyfunk-seats/0123456789abcdef0123456789abcdef";
         with.libraries[0].anchor = Some(PathBuf::from(anchor));
-        let stage = "/run/punktfunk/libraries/0123456789abcdef0123456789abcdef/00aa.root";
+        let stage = "/run/rubyfunk/libraries/0123456789abcdef0123456789abcdef/00aa.root";
         let root = "BindPaths=/b/seats/0123456789abcdef0123456789abcdef/libraries/00aa:\
-                    /run/media/punktfunk/00aa\n";
+                    /run/media/rubyfunk/00aa\n";
         let rest = unit_lines(state, &id(), &without);
         assert!(rest.starts_with(root), "{rest}");
         let expected = format!(
             "{STAGE} owner=1000 /usr/bin/mount \
              \"nosuid,nodev,X-mount.idmap=u:1000:987:1 g:1000:956:1\" \"{anchor}\" {stage}\n\
              ExecStopPost=-+/usr/bin/nsenter -t 1 -m -- /usr/bin/umount -l {stage}\n\
-             BindPaths={stage}:/run/media/punktfunk/00aa\n{}",
+             BindPaths={stage}:/run/media/rubyfunk/00aa\n{}",
             &rest[root.len()..]
         );
         assert_eq!(unit_lines(state, &id(), &with), expected);
@@ -1890,11 +1890,11 @@ mod tests {
             &seat,
             std::slice::from_ref(&library),
         );
-        let games = "/run/media/punktfunk/games";
+        let games = "/run/media/rubyfunk/games";
         let after = steam::library_folders_vdf(&[
             own.clone(),
             games.to_owned(),
-            "/run/media/punktfunk/00aa".to_owned(),
+            "/run/media/rubyfunk/00aa".to_owned(),
         ]);
         for dir in ["steamapps", "config"] {
             assert_eq!(
@@ -1938,7 +1938,7 @@ mod tests {
         register(Path::new("/b"), &id(), &me(&home), &[]);
         let read = |dir: &str| std::fs::read_to_string(steam_file(&home, dir)).unwrap();
         assert_eq!(read("steamapps"), padded);
-        let games = "/run/media/punktfunk/games";
+        let games = "/run/media/rubyfunk/games";
         assert_eq!(steam::library_paths(&read("config")), [own.as_str(), games]);
     }
 

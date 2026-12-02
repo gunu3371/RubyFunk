@@ -16,7 +16,7 @@
 //! extend. Teardown puts the arrangement back before it removes the display.
 //!
 //! After its first display configuration, a process sees a display made later only while an
-//! AppKit loop runs on its main thread; `punktfunk-host` runs one.
+//! AppKit loop runs on its main thread; `rubyfunk-host` runs one.
 
 use crate::backend::{VirtualDisplay, VirtualOutput};
 use crate::macos_virtual::{Display, Spec};
@@ -320,7 +320,7 @@ impl OwnScreen {
         let taken: Vec<u32> = live().iter().map(|l| l.serial).collect();
         let serial = serial(self.slot, mode, self.hdr, &taken);
         let display = Display::create(&Spec {
-            name: "Punktfunk",
+            name: "RubyFunk",
             width,
             height,
             refresh_hz: f64::from(mode.millihz()) / 1000.0,
@@ -466,7 +466,7 @@ fn any_asleep() -> bool {
 fn declare_user_activity() {
     static ID: Mutex<IOPMAssertionID> = Mutex::new(0);
     let mut id = ID.lock().unwrap_or_else(|e| e.into_inner());
-    let name = CFString::from_static_str("Punktfunk display wake");
+    let name = CFString::from_static_str("RubyFunk display wake");
     // SAFETY: `name` is a live CFString for the call, which copies what it keeps, and `id`
     // points at the locked static, which the call reads and writes before it returns.
     let rc = unsafe {

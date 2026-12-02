@@ -10,8 +10,8 @@
 # buried in a generator.
 #
 # Usage (from windows-host.yml, stable tags only):
-#     & scripts/ci/winget-manifest.ps1 -Version 0.19.2 -InstallerPath C:\t\out\punktfunk-host-setup-0.19.2.exe -OutDir C:\t\out\winget
-# The client's two architectures come from windows-client.yml: -Package PunktfunkClient and
+#     & scripts/ci/winget-manifest.ps1 -Version 0.19.2 -InstallerPath C:\t\out\rubyfunk-host-setup-0.19.2.exe -OutDir C:\t\out\winget
+# The client's two architectures come from windows-client.yml: -Package RubyFunkClient and
 # -Arm64InstallerPath fill the template's `Architecture: arm64` entry.
 #
 # Emits: <OutDir>/unom.<Package>.yaml
@@ -26,10 +26,10 @@ param(
     # Hashed the same way; the template's `Architecture: arm64` entry takes it.
     [string]$Arm64InstallerPath,
     [Parameter(Mandatory = $true)][string]$OutDir,
-    [string]$Package = 'PunktfunkHost',
+    [string]$Package = 'RubyFunkHost',
     [string]$TemplateDir = (Join-Path $PSScriptRoot '..\..\packaging\winget'),
     # Overridable so a fork/mirror can retarget without editing the templates.
-    [string]$UrlBase = 'https://git.unom.io/unom/punktfunk/releases/download'
+    [string]$UrlBase = 'https://github.com/gunu3371/RubyFunk/releases/download'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -77,7 +77,7 @@ foreach ($f in $files) {
     })
     # The release-notes link is per-version and lives outside the anchored keys above.
     $text = [regex]::Replace($text, '(?m)^ReleaseNotesUrl:.*$',
-        "ReleaseNotesUrl: https://git.unom.io/unom/punktfunk/src/tag/v$Version/docs/releases/v$Version.md")
+        "ReleaseNotesUrl: https://github.com/gunu3371/RubyFunk/blob/v$Version/docs/releases/v$Version.md")
 
     $dest = Join-Path $OutDir $f
     # UTF-8 *without* BOM: winget's YAML parser rejects a BOM'd manifest.

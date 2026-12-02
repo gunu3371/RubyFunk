@@ -1,8 +1,8 @@
 # RubyFunk
 
-An independent fork of punktfunk, bringing Rubylight-inspired packed 4:4:4 streaming to AMD GPUs across multiple client platforms.
+An independent fork of Punktfunk, bringing Rubylight-inspired packed 4:4:4 streaming to AMD GPUs across multiple client platforms.
 
-Based on [punktfunk](https://git.unom.io/unom/punktfunk). The initial packed path targets a
+Based on [Punktfunk](https://git.unom.io/unom/punktfunk). The initial packed path targets a
 Windows AMD host and macOS client, using the existing **Full chroma** preference. Other clients
 keep their existing stream format. See the [format and license review](docs/adr/0003-packed444.md)
 and [validation status](docs/packed444-validation.md) before deploying this experimental path.
@@ -14,7 +14,7 @@ palette, platform sources and regeneration commands.
 The upstream project information follows.
 
 <p align="center">
-  <img src="assets/punktfunk-logo.svg" alt="Punktfunk" width="320" />
+  <img src="assets/rubyfunk-logo.svg" alt="RubyFunk" width="320" />
 </p>
 
 <p align="center"><b>Low-latency desktop and game streaming with first-class Linux and Windows hosts.</b></p>
@@ -24,7 +24,7 @@ phone, tablet or TV. Each client gets **its own virtual display at its own nativ
 so a laptop at 1080p60 and a TV at 4K can stream from one box at once without rearranging your real
 monitors.
 
-📖 **[docs.punktfunk.unom.io](https://docs.punktfunk.unom.io)** —
+📖 **[Upstream documentation](https://docs.punktfunk.unom.io)** —
 [How it works](https://docs.punktfunk.unom.io/docs/how-it-works) ·
 [Quick start](https://docs.punktfunk.unom.io/docs/quickstart) ·
 [Support matrix](https://docs.punktfunk.unom.io/docs/support-matrix) (what works where) ·
@@ -43,7 +43,7 @@ monitors.
   monitors; turn several devices into monitors of one desktop. Presets in the console —
   [Virtual displays](https://docs.punktfunk.unom.io/docs/virtual-displays).
 - **A real virtual display on Windows, too.** Linux uses per-compositor virtual outputs; Windows
-  gets the same on-the-fly display from Punktfunk's own signed IddCx driver (`pf-vdisplay`) — no
+  gets the same on-the-fly display from RubyFunk's own signed IddCx driver (`pf-vdisplay`) — no
   dummy HDMI plug, no Desktop Duplication or WGC screen-scraping, and it survives the secure desktop
   (UAC, lock screen).
 - **GPU end to end.** Frames reach the encoder with no CPU copies (dmabuf → CUDA/Vulkan → NVENC on
@@ -62,49 +62,18 @@ monitors.
 - **Secure by default.** One-time SPAKE2 **PIN pairing**, then pinned-identity reconnects. No
   accounts, no cloud. Hosts advertise over mDNS, so clients find them without typing an IP.
 
-## Install the host
+## Install RubyFunk
 
-One command on Linux (preview) — it detects your distro, adds the repo, installs the host and
-console, opens the firewall, and tells you how to pair:
+Use matching host and client builds from this revision. See the platform build instructions
+for [Windows](packaging/windows/README.md), [macOS](packaging/macos/README.md) and
+[Linux](packaging/README.md). The native [Apple](clients/apple/README.md),
+[Android](clients/android/README.md), [Windows](clients/windows/README.md) and
+[Linux](clients/linux/README.md) clients each have their own build instructions.
 
-```sh
-curl -fsSL https://punktfunk.unom.io/install.sh | sh
-```
-
-On **Windows 11 22H2+** it's a signed installer (host + virtual-display and gamepad drivers):
-
-```powershell
-winget source add -n punktfunk https://winget.punktfunk.unom.io -t Microsoft.Rest
-winget install unom.PunktfunkHost
-```
-
-On a **Mac with Apple silicon** (macOS 15+) it's a disk image from the
-[latest release](https://git.unom.io/unom/punktfunk/releases): drag **Punktfunk Host** to
-Applications and open it.
-
-Prefer to add the repo yourself? Every platform has a one-page guide — apt, dnf, pacman, the Bazzite
-sysext, NixOS, SteamOS on-device build, the Windows `setup.exe` and the Mac app:
-**[/docs/install](https://docs.punktfunk.unom.io/docs/install)**. Updating, rolling back and
-uninstalling are [/docs/updating](https://docs.punktfunk.unom.io/docs/updating) and
-[/docs/uninstall](https://docs.punktfunk.unom.io/docs/uninstall).
-
-## Connect a client
-
-| Streaming to… | Use |
-|---|---|
-| Mac | The **Apple app** — notarized DMG, or TestFlight |
-| iPhone, iPad, Apple TV | The **Apple app** on the [App Store](https://apps.apple.com/app/id6779991756) |
-| Linux desktop / laptop | **`punktfunk-client`** — Flatpak (any distro), or apt / rpm / pacman |
-| Steam Deck | The **Decky plugin** in Gaming Mode; the Flatpak in Desktop Mode |
-| Android phone or TV | The **Android app** on Google Play |
-| Windows | Native **`punktfunk-client`** — signed installer (portable zip and MSIX too) |
-| LG webOS TV | **`client-webos`**, in its own repo |
-| Scripts and launchers | **`punktfunk`**, the headless CLI in the Linux client packages |
-| Anything else | **Moonlight** over GameStream |
-
-Every client discovers hosts automatically and does a one-time
-[PIN pairing](https://docs.punktfunk.unom.io/docs/pairing). Per-device steps:
-**[/docs/install-client](https://docs.punktfunk.unom.io/docs/install-client)**.
+Published fork artifacts appear on the [RubyFunk releases page](https://github.com/gunu3371/RubyFunk/releases).
+See [install compatibility](docs/identifiers.md#install-compatibility) for the identities that
+change when moving from Punktfunk. Native clients discover RubyFunk hosts over mDNS and pair
+with a one-time PIN. Moonlight clients connect through the optional GameStream plane.
 
 ## Develop
 
@@ -139,14 +108,14 @@ additional terms or conditions. See [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ### Third-party components
 
-Punktfunk's own source is MIT/Apache-2.0. Shipped binaries additionally link third-party components
+RubyFunk's own source is MIT/Apache-2.0. Shipped binaries additionally link third-party components
 under their own (permissive) licenses — see [`THIRD-PARTY-NOTICES.txt`](THIRD-PARTY-NOTICES.txt)
 (regenerate with `scripts/gen-third-party-notices.sh`). Nothing links FFmpeg any more: host encode
 went native in 2026-09, and the clients decode natively.
 
 ### Trademarks
 
-Punktfunk is an independent project and is **not affiliated with, endorsed by, or sponsored by**
+RubyFunk is an independent project and is **not affiliated with, endorsed by, or sponsored by**
 NVIDIA, Microsoft, Sony, Valve, or the Moonlight project. "GameStream", "Moonlight", "Xbox",
 "DualSense", "DualShock", and "PlayStation" are trademarks of their respective owners and are used
 here only to describe interoperability.

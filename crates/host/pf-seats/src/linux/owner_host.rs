@@ -2,7 +2,7 @@
 //! while the owner sits at the machine.
 //!
 //! While the owner has a session at the machine ([`owner_at_desk`]), the row's headless unit stays
-//! down and the owner's own `punktfunk-host` serves the row ([`LinuxBackend::owner_status`]).
+//! down and the owner's own `rubyfunk-host` serves the row ([`LinuxBackend::owner_status`]).
 //! [`user_host`] starts or restarts that host: the owner's user units stand down while the row's
 //! unit runs, so `start` is what brings them back.
 //!
@@ -17,12 +17,12 @@ use super::{run, Inner, LinuxBackend};
 use crate::backend::BackendError;
 use crate::model::{Ledger, RuntimeState, RuntimeStatus, Seat};
 
-/// Runs `systemctl --user <verb>` on the owner's own `punktfunk-host`. The owner's user units
+/// Runs `systemctl --user <verb>` on the owner's own `rubyfunk-host`. The owner's user units
 /// stand down while the row's unit runs, so `start` is what brings them back: the host, and the
 /// headless KDE session when the owner enabled it. A user with no manager has no login to host,
 /// and nothing runs. `setpriv` becomes the user without a PAM session.
 pub(super) fn user_host(account: &str, verb: &str) {
-    const KDE_SESSION: &str = "punktfunk-kde-session.service";
+    const KDE_SESSION: &str = "rubyfunk-kde-session.service";
     let Ok(Some(user)) = accounts::lookup(account) else {
         return;
     };
@@ -43,7 +43,7 @@ pub(super) fn user_host(account: &str, verb: &str) {
         all.extend_from_slice(args);
         run("systemctl_failed", "setpriv", &all)
     };
-    let mut units = vec![verb, "punktfunk-host.service"];
+    let mut units = vec![verb, "rubyfunk-host.service"];
     if verb == "start" && systemctl(&["is-enabled", "--quiet", KDE_SESSION]).is_ok() {
         units.push(KDE_SESSION);
     }

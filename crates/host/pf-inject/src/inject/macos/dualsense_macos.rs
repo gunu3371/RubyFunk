@@ -13,8 +13,8 @@ use super::dualsense_proto::{
 use crate::hid_user_device::{HidUserDevice, Identity};
 use crate::uhid_manager::{PadFeedback, PadProto, UhidManager};
 use anyhow::Result;
-use punktfunk_core::input::GamepadFrame;
-use punktfunk_core::quic::RichInput;
+use rubyfunk_core::input::GamepadFrame;
+use rubyfunk_core::quic::RichInput;
 
 /// The identity of pad `index`: feature replies `0x05`, `0x09` and `0x20`. The pairing MAC
 /// derives from `index`, so two pads never share one.
@@ -30,7 +30,7 @@ pub(crate) fn identity(devtype: u8, index: u8) -> Identity {
             ds_pairing_reply(devtype, index).to_vec(),
             DS_FEATURE_FIRMWARE.to_vec(),
         ],
-        ..Identity::of(devtype, format!("punktfunk-{slug}-{index}"), rdesc)
+        ..Identity::of(devtype, format!("rubyfunk-{slug}-{index}"), rdesc)
     }
 }
 

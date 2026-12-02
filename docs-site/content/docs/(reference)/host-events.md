@@ -57,7 +57,7 @@ absent on Moonlight.
 desktop stream with no game, or when the session outlives its game. Dim the lights on
 `game.running`, when the game's process runs; send "ready" on `game.window`, when its window is on
 screen, which can be half a minute later on a cold Proton prefix. `game.window` doesn't fire on
-KWin without its window-list permission or on GNOME without the Punktfunk extension.
+KWin without its window-list permission or on GNOME without the RubyFunk extension.
 
 [Scripts](/docs/automation#commands) read `PF_EVENT_GAME_TITLE`, `PF_EVENT_GAME_APP` and, on
 `game.exited`, `PF_EVENT_REASON`: `exited` when the player quit, `terminated` when the host closed
@@ -72,16 +72,16 @@ A game the host starts on its own screen for an app on the same machine
 `session.*` or `stream.*` event fires for it.
 
 A hook written for streams sees these `game.*` events too. Filter on `plane` to tell them apart
-([Events & hooks](/docs/automation#hooks)): `local` for the desk, `native` for a Punktfunk stream.
+([Events & hooks](/docs/automation#hooks)): `local` for the desk, `native` for a RubyFunk stream.
 A hook that filters on a `fingerprint` never matches one.
 
 ## The event stream
 
-For a shell script, [`punktfunk-host ctl watch`](/docs/host-cli#ctl) prints one JSON object per
+For a shell script, [`rubyfunk-host ctl watch`](/docs/host-cli#ctl) prints one JSON object per
 line, and resumes and reconnects by itself:
 
 ```sh
-punktfunk-host ctl watch --kinds pairing.pending,stream.'*'
+rubyfunk-host ctl watch --kinds pairing.pending,stream.'*'
 ```
 
 A `{"kind":"ctl.resync"}` line means events were missed: re-read the state you need.
@@ -89,8 +89,8 @@ A `{"kind":"ctl.resync"}` line means events were missed: re-read the state you n
 To read Server-Sent Events directly, call the management API on the host with its token:
 
 ```sh
-. ~/.config/punktfunk/mgmt-token   # sets PUNKTFUNK_MGMT_TOKEN
-curl -Nk -H "Authorization: Bearer $PUNKTFUNK_MGMT_TOKEN" \
+. ~/.config/rubyfunk/mgmt-token   # sets RUBYFUNK_MGMT_TOKEN
+curl -Nk -H "Authorization: Bearer $RUBYFUNK_MGMT_TOKEN" \
   "https://127.0.0.1:47990/api/v1/events?kinds=pairing.*,stream.*"
 ```
 

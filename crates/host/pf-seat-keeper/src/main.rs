@@ -1,4 +1,4 @@
-//! `punktfunk-seat-keeper`: holds one seat's RDP session open. Its verbs:
+//! `rubyfunk-seat-keeper`: holds one seat's RDP session open. Its verbs:
 //!
 //! - `keep` holds the session. It reads its bootstrap (account, password, pin, host root) from
 //!   stdin, which only the supervisor writes. It never takes a secret on argv or from the
@@ -25,12 +25,12 @@ fn main() {
         ["trust", "--replace"] => trust(true),
         ["observe"] => observe(),
         _ => {
-            eprintln!("usage: punktfunk-seat-keeper keep | trust [--replace] | observe");
+            eprintln!("usage: rubyfunk-seat-keeper keep | trust [--replace] | observe");
             std::process::exit(2);
         }
     };
     if let Err(error) = outcome {
-        eprintln!("punktfunk-seat-keeper: {error}");
+        eprintln!("rubyfunk-seat-keeper: {error}");
         std::process::exit(1);
     }
 }
@@ -59,6 +59,6 @@ fn observe() -> Result<(), pf_seats::BackendError> {
 
 #[cfg(not(windows))]
 fn main() {
-    eprintln!("punktfunk-seat-keeper runs on Windows only");
+    eprintln!("rubyfunk-seat-keeper runs on Windows only");
     std::process::exit(2);
 }

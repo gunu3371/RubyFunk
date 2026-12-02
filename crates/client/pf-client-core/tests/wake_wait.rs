@@ -3,7 +3,7 @@
 #![cfg(any(target_os = "linux", windows))]
 
 use pf_client_core::orchestrate::{wake_and_wait, HostTarget, Woken};
-use punktfunk_core::quic::{endpoint, v2::registry::ALPN};
+use rubyfunk_core::quic::{endpoint, v2::registry::ALPN};
 use std::time::Duration;
 
 /// A host on loopback under `identity`. It answers handshakes until the runtime drops, which
@@ -33,7 +33,7 @@ fn serve(port: u16, identity: &(String, String)) -> tokio::runtime::Runtime {
 #[test]
 fn a_wake_wait_ends_where_the_host_answers_as_itself() {
     let identity = endpoint::generate_identity().unwrap();
-    let pin = punktfunk_core::fp::hex(&endpoint::fingerprint_of_pem(&identity.0).unwrap());
+    let pin = rubyfunk_core::fp::hex(&endpoint::fingerprint_of_pem(&identity.0).unwrap());
     let port = std::net::UdpSocket::bind("127.0.0.1:0")
         .unwrap()
         .local_addr()
@@ -44,9 +44,9 @@ fn a_wake_wait_ends_where_the_host_answers_as_itself() {
 
     // A stranger holds the address, as after a lease moved: the wait keeps going.
     let stranger = serve(port, &endpoint::generate_identity().unwrap());
-    let probe = punktfunk_core::client::NativeClient::probe_identity;
+    let probe = rubyfunk_core::client::NativeClient::probe_identity;
     let there = probe("127.0.0.1", port, Duration::from_millis(900));
-    assert!(there.is_some_and(|fp| punktfunk_core::fp::hex(&fp) != pin));
+    assert!(there.is_some_and(|fp| rubyfunk_core::fp::hex(&fp) != pin));
     let mut ticks = 0;
     let woken = wake_and_wait(&host, |_| {
         ticks += 1;

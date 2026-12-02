@@ -3,12 +3,12 @@
 //                                    German, into <dir>/<language>/; nothing shows on screen
 //   HostUIPreview --canned <state>   the menu bar app on one canned state (Preview.scenarios)
 //   HostUIPreview                    the menu bar app against the management port in
-//                                    $PUNKTFUNK_CONFIG_DIR; $PUNKTFUNK_HOST_EXE names the host
+//                                    $RUBYFUNK_CONFIG_DIR; $RUBYFUNK_HOST_EXE names the host
 //                                    binary for `ctl`
-// The last two put a menu bar item on screen: run them in a VM. PUNKTFUNK_HOST_UI_OPEN=panel
+// The last two put a menu bar item on screen: run them in a VM. RUBYFUNK_HOST_UI_OPEN=panel
 // or onboarding opens one at launch.
 import Foundation
-import PunktfunkHostUI
+import RubyFunkHostUI
 
 let args = CommandLine.arguments
 let env = ProcessInfo.processInfo.environment
@@ -37,6 +37,6 @@ if let dir = value(after: "--render") {
     signal(SIGUSR1) { _ in }
     MainActor.assumeIsolated {
         Preview.runLive(configDir: HostContext.defaultConfigDir(),
-                        hostExecutable: env["PUNKTFUNK_HOST_EXE"].map { URL(fileURLWithPath: $0) })
+                        hostExecutable: env["RUBYFUNK_HOST_EXE"].map { URL(fileURLWithPath: $0) })
     }
 }

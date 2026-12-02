@@ -1,4 +1,4 @@
-//! `adl-emul` — the AMD ADL EDID-emulation probe (design: punktfunk-planning
+//! `adl-emul` — the AMD ADL EDID-emulation probe (design: rubyfunk-planning
 //! `design/vdisplay-disturbance-immunity.md` §9 T1).
 //!
 //! The implementation lives in `pf_win_display::adl_emul` — one FFI surface shared with the

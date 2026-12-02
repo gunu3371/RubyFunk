@@ -225,7 +225,7 @@ pub(super) fn window_mode(
     render_scale: f64,
     max_dim: u32,
 ) -> ((u32, u32), Option<(u32, u32)>) {
-    use punktfunk_core::render_scale::{apply, view};
+    use rubyfunk_core::render_scale::{apply, view};
     (
         apply(pw, ph, render_scale, max_dim),
         view(pw, ph, render_scale, max_dim),
@@ -234,7 +234,7 @@ pub(super) fn window_mode(
 
 /// `1920×1080@59.94`: a session's mode, for the title and the log.
 fn mode_line(m: &Mode) -> String {
-    let hz = punktfunk_core::config::hz_label(m.millihz());
+    let hz = rubyfunk_core::config::hz_label(m.millihz());
     format!("{}×{}@{hz}", m.width, m.height)
 }
 
@@ -254,7 +254,7 @@ pub(super) fn hud_mode_tick(
     if st.titled != Some((picture, m.millihz())) {
         st.titled = Some((picture, m.millihz()));
         let (w, h) = picture;
-        let hz = punktfunk_core::config::hz_label(m.millihz());
+        let hz = rubyfunk_core::config::hz_label(m.millihz());
         let _ = window.set_title(&format!("{title_base} · {w}×{h}@{hz}"));
     }
     if st.shown_mode.is_some_and(|prev| prev != m) {
@@ -453,7 +453,7 @@ pub(super) fn ring_facts(
     stats: StatsVerbosity,
     mic_muted: bool,
     ring_opener: Option<u8>,
-    pad_type: punktfunk_core::config::GamepadPref,
+    pad_type: rubyfunk_core::config::GamepadPref,
 ) -> RingFacts {
     let c = st.connector.as_ref().expect("filtered on connector");
     let m = c.mode();
@@ -467,7 +467,7 @@ pub(super) fn ring_facts(
             .as_name()
             .into(),
         invert_scroll: c.invert_scroll(),
-        host_accepts_touch: c.host_caps2() & punktfunk_core::quic::HOST_CAP2_TOUCH != 0,
+        host_accepts_touch: c.host_caps2() & rubyfunk_core::quic::HOST_CAP2_TOUCH != 0,
         stats_tier: stats.label().into(),
         // The mic control answers `toggle` with `None` when no uplink runs; a session
         // with a mic is one whose settings asked for it.
@@ -476,7 +476,7 @@ pub(super) fn ring_facts(
         pad_mouse_target: target,
         pad_mouse: c.pad_mouse_mode(target),
         audio_mute: c.audio_mute(),
-        pointer_granted: c.access_grants() & punktfunk_core::quic::GRANT_POINTER != 0,
+        pointer_granted: c.access_grants() & rubyfunk_core::quic::GRANT_POINTER != 0,
         // Gamescope owns the one surface: nothing to minimize or leave fullscreen into.
         windowed: !in_gamescope(),
         pointer_capture: st.capture.is_some(),
@@ -667,7 +667,7 @@ impl Shell {
         stream: &mut Option<StreamState>,
         msg: String,
         trust_rejected: bool,
-        refused: Option<punktfunk_core::reject::RejectReason>,
+        refused: Option<rubyfunk_core::reject::RejectReason>,
     ) -> ControlFlow<Outcome> {
         if !self.browse {
             return ControlFlow::Break(Outcome::ConnectFailed {
@@ -678,7 +678,7 @@ impl Shell {
         }
         tracing::warn!(%msg, "connect failed — back to the console");
         if let Some(o) = self.overlay.as_mut() {
-            use punktfunk_core::reject::RejectReason;
+            use rubyfunk_core::reject::RejectReason;
             match refused {
                 Some(RejectReason::ProfileUnknown) => o.profile_gone(),
                 Some(RejectReason::ProfileLocked) => o.profile_locked(),
@@ -754,7 +754,7 @@ impl Shell {
         // contact would vanish with no error, so the session runs the trackpad
         // model and the notice says so.
         let touch_mode = if self.opts.touch_mode == TouchMode::Touch
-            && c.host_caps2() & punktfunk_core::quic::HOST_CAP2_TOUCH == 0
+            && c.host_caps2() & rubyfunk_core::quic::HOST_CAP2_TOUCH == 0
         {
             st.session_notice = Some((
                 pf_l10n::client::notice_touch_unsupported().into(),
@@ -1062,7 +1062,7 @@ impl Shell {
             }
             RingCommand::ToggleStreamMute => {
                 if let Some(c) = stream.as_ref().and_then(|st| st.connector.as_ref()) {
-                    let on = c.audio_mute() & punktfunk_core::client::AUDIO_MUTE_LOCAL != 0;
+                    let on = c.audio_mute() & rubyfunk_core::client::AUDIO_MUTE_LOCAL != 0;
                     c.set_audio_muted(!on);
                 }
             }
@@ -1100,7 +1100,7 @@ impl Shell {
                 let (addr, mgmt, fp) = (st.params.host.clone(), c.mgmt_port(), st.fp_hex.clone());
                 let port = st.params.port;
                 std::thread::Builder::new()
-                    .name("punktfunk-endgame".into())
+                    .name("rubyfunk-endgame".into())
                     .spawn(move || {
                         let answer = match pf_client_core::trust::load_or_create_identity() {
                             Ok(id) => pf_client_core::library::end_game(
@@ -1141,7 +1141,7 @@ impl Shell {
                 if let Some(c) = st
                     .connector
                     .as_ref()
-                    .filter(|c| c.access_grants() & punktfunk_core::quic::GRANT_POINTER != 0)
+                    .filter(|c| c.access_grants() & rubyfunk_core::quic::GRANT_POINTER != 0)
                 {
                     c.set_invert_scroll(!c.invert_scroll());
                     // Inverted scroll keeps the fingers off the host's touchpad.
@@ -1154,7 +1154,7 @@ impl Shell {
                 let accepts_touch = st
                     .connector
                     .as_ref()
-                    .is_some_and(|c| c.host_caps2() & punktfunk_core::quic::HOST_CAP2_TOUCH != 0);
+                    .is_some_and(|c| c.host_caps2() & rubyfunk_core::quic::HOST_CAP2_TOUCH != 0);
                 if let Some(cap) = &mut st.capture {
                     let next = match (cap.touch_mode(), accepts_touch) {
                         (TouchMode::Trackpad, _) => TouchMode::Pointer,
@@ -1181,7 +1181,7 @@ impl Shell {
                     } else {
                         refresh_hz.saturating_mul(1000)
                     };
-                    let mode = punktfunk_core::config::Mode::exact(width, height, mhz);
+                    let mode = rubyfunk_core::config::Mode::exact(width, height, mhz);
                     if let Err(e) = c.request_mode(mode) {
                         tracing::warn!(error = %e, "ring: mode request");
                     }
