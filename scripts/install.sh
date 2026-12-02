@@ -1,8 +1,8 @@
 #!/bin/sh
 # rubyfunk guided installer — PREVIEW.
 #
-#   curl -fsSL https://punktfunk.unom.io/install.sh | sh
-#   curl -fsSLO https://punktfunk.unom.io/install.sh && sh install.sh --help   # read it first
+#   curl -fsSL https://github.com/gunu3371/RubyFunk/raw/main/scripts/install.sh | sh
+#   curl -fsSLO https://github.com/gunu3371/RubyFunk/raw/main/scripts/install.sh && sh install.sh --help   # read it first
 #
 # This is a stub. It checks that this is a Linux box it has a build for, downloads the
 # `rubyfunk-setup` binary, verifies its sha256 and execs it with every argument and every
@@ -14,15 +14,16 @@
 # years ago keeps working against a newer installer. Anything that looks like a new option
 # belongs in the binary, which is what parses it.
 #
-# The sha256 comes from the same host as the binary, so it catches a truncated or corrupted
-# download, not a hostile registry: TLS to git.unom.io is the trust anchor — exactly the
-# posture `curl | sh` already had.
+# The download and checksum share the HTTPS release origin.
 #
 # Exit codes: 0 done · 1 unsupported system / a step failed · 2 bad usage.
 set -u
 
-DOCS=https://docs.punktfunk.unom.io/docs
-REGISTRY=${RUBYFUNK_SETUP_REGISTRY:-https://git.unom.io/api/packages/unom/generic/rubyfunk-setup}
+REPO_URL=${RUBYFUNK_REPO_URL:-https://github.com/gunu3371/RubyFunk}
+REPO_URL=${REPO_URL%/}
+REPO_URL=${REPO_URL%.git}
+DOCS="$REPO_URL/blob/main/docs-site/content/docs"
+INSTALL_DOC="$DOCS/(guide)/(install)/install.mdx"
 CHANNEL_DIR=${RUBYFUNK_SETUP_VERSION:-latest}
 
 die() { printf '\033[1;31m  xx\033[0m %s\n' "$*" >&2; exit 1; }
@@ -36,7 +37,7 @@ for arg in "$@"; do
             cat <<EOF
 rubyfunk guided installer (preview)
 
-  curl -fsSL https://punktfunk.unom.io/install.sh | sh
+  curl -fsSL https://github.com/gunu3371/RubyFunk/raw/main/scripts/install.sh | sh
 
 This script downloads the rubyfunk-setup binary, checks its sha256 and runs it. It takes no
 options of its own — everything you pass is handed to the installer untouched, as is every
@@ -49,13 +50,13 @@ RUBYFUNK_INSTALL_* variable in the environment.
 
 Those four are the ones worth knowing before you start. The installer accepts more — component
 and channel selection, the per-option environment twins, the Omarchy hand-off — and prints the
-authoritative list itself: $DOCS/install, or "rubyfunk-setup --help" once it is on the box.
+authoritative list itself: $INSTALL_DOC, or "rubyfunk-setup --help" once it is on the box.
 
 Override the download for local work or CI:
 
   RUBYFUNK_SETUP_BIN=/path/to/rubyfunk-setup sh install.sh …
 
-Docs: $DOCS/install
+Docs: $INSTALL_DOC
 EOF
             exit 0
             ;;
@@ -65,20 +66,20 @@ done
 cat <<EOF
 
   rubyfunk guided installer — PREVIEW
-  The per-distro pages stay the documented path; this automates them. Docs: $DOCS/install
+  The per-distro pages stay the documented path; this automates them. Docs: $INSTALL_DOC
 
 EOF
 
 case "$(uname -s)" in
     Linux) ;;
-    Darwin) die "this installer is for Linux hosts — macOS: $DOCS/macos-host" ;;
-    *) die "this installer is for Linux hosts — Windows: $DOCS/windows-host" ;;
+    Darwin) die "this installer is for Linux hosts — macOS: $DOCS/(guide)/(install)/macos-host.mdx" ;;
+    *) die "this installer is for Linux hosts — Windows: $DOCS/(guide)/(install)/windows-host.mdx" ;;
 esac
 
 case "$(uname -m)" in
     x86_64|amd64)   ARCH=x86_64 ;;
     aarch64|arm64)  ARCH=aarch64 ;;
-    *) die "no rubyfunk-setup build for $(uname -m) — build from source: $DOCS/build-from-source" ;;
+    *) die "no rubyfunk-setup build for $(uname -m) — build from source: $DOCS/developers/build-from-source.md" ;;
 esac
 
 # RUBYFUNK_SETUP_BIN skips the download entirely. installer-smoke points it at the binary built
@@ -90,16 +91,20 @@ fi
 
 command -v curl >/dev/null 2>&1 || die "curl is required (install it with your package manager first)"
 
-TMP=$(mktemp -d) || die "could not create a temporary directory"
+TMP=$(mktemp -d) || die "Couldn't create a temporary directory"
 trap 'rm -rf "$TMP"' EXIT INT TERM
 
 NAME=rubyfunk-setup_$ARCH
-URL=$REGISTRY/$CHANNEL_DIR/$NAME
+if [ -n "${RUBYFUNK_SETUP_REGISTRY:-}" ]; then
+    URL=${RUBYFUNK_SETUP_REGISTRY%/}/$CHANNEL_DIR/$NAME
+else
+    URL=$REPO_URL/releases/download/setup-$CHANNEL_DIR/$NAME
+fi
 
 curl -fsSL -o "$TMP/$NAME" "$URL" \
-    || die "could not download the installer from $URL — check your connection, or follow the page for your distro: $DOCS/install"
+    || die "Couldn't download the installer from $URL — check your connection, or follow the page for your distro: $INSTALL_DOC"
 curl -fsSL -o "$TMP/$NAME.sha256" "$URL.sha256" \
-    || die "could not download the installer's checksum from $URL.sha256 — $DOCS/install"
+    || die "Couldn't download the installer's checksum from $URL.sha256 — $INSTALL_DOC"
 
 # No checksum tool means the download cannot be verified, and an unverified binary does not get
 # executed. Every distro this installer supports ships coreutils.
@@ -111,12 +116,12 @@ elif command -v shasum >/dev/null 2>&1; then
 elif command -v openssl >/dev/null 2>&1; then
     got=$(openssl dgst -sha256 "$TMP/$NAME" | awk '{print $NF}')
 else
-    die "no sha256 tool (sha256sum, shasum or openssl) — cannot verify the download: $DOCS/install"
+    die "no sha256 tool (sha256sum, shasum or openssl) — can't verify the download: $INSTALL_DOC"
 fi
-[ -n "$want" ] || die "the published checksum for $NAME is empty — $DOCS/install"
-[ "$got" = "$want" ] || die "checksum mismatch for $NAME (got $got, expected $want) — the download is corrupt; retry, or follow $DOCS/install"
+[ -n "$want" ] || die "the published checksum for $NAME is empty — $INSTALL_DOC"
+[ "$got" = "$want" ] || die "checksum mismatch for $NAME (got $got, expected $want) — the download is corrupt; retry, or follow $INSTALL_DOC"
 
-chmod +x "$TMP/$NAME" || die "could not make the installer executable"
+chmod +x "$TMP/$NAME" || die "Couldn't make the installer executable"
 
 # The trap cannot fire across exec, so the temporary directory outlives this shell, and the
 # installer runs from it.

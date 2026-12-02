@@ -12,7 +12,7 @@
 use pf_l10n::tools as t;
 
 use crate::choices::Choices;
-use crate::facts::{Channel, Facts, DOCS};
+use crate::facts::{docs_url, Channel, Facts};
 use crate::plan::{Level, Plan, StepAction};
 use crate::seam::{BasePaths, CommandRunner, Stdin};
 use crate::ui::Reporter;
@@ -353,7 +353,7 @@ impl Executor<'_> {
         if pins.is_empty() {
             return Err(Failed(t::setup_apt_channel_empty(
                 choices.channel.as_str(),
-                format!("{DOCS}/channels"),
+                docs_url("channels"),
             )));
         }
         self.shell(&format!("sudo apt install --allow-downgrades{pins}"), facts)

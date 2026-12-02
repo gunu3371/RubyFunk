@@ -121,11 +121,11 @@ def _client_argv() -> list[str] | None:
     """The argv prefix that runs the client headlessly, or None when none is installed.
 
     An installed flatpak wins (the tested Deck path); a native binary is the fallback.
-    ``PF_DECKY_CLIENT=native|flatpak`` forces one. The flatpak form pins ``--branch=`` and keeps the
+    ``RUBYFUNK_DECKY_CLIENT=native|flatpak`` forces one. The flatpak form pins ``--branch=`` and keeps the
     app id LAST, since flatpak hands everything after it to the app, so it runs the exact ref the
     update check reads.
     """
-    forced = os.environ.get("PF_DECKY_CLIENT", "").strip().lower()
+    forced = os.environ.get("RUBYFUNK_DECKY_CLIENT", "").strip().lower()
     native = _native_client()
     if forced == "native":
         return [native] if native else None
@@ -153,7 +153,7 @@ def _cli_argv() -> list[str] | None:
 
 
 def _client_is_flatpak() -> bool:
-    """Is the client this plugin drives the flatpak one? ``PF_DECKY_CLIENT=native`` picks the
+    """Is the client this plugin drives the flatpak one? ``RUBYFUNK_DECKY_CLIENT=native`` picks the
     native binary on a box with both, and the update check describes the client that launches."""
     prefix = _client_argv()
     return bool(prefix) and prefix[0] == _flatpak()

@@ -39,7 +39,7 @@ if [[ ${#layered[@]} -eq 0 ]]; then
   mapfile -t layered < <(rpm -qa --qf '%{NAME}\n' 'rubyfunk' 'rubyfunk-web' 2>/dev/null | sort -u)
 fi
 if [[ ${#layered[@]} -eq 0 ]]; then
-  echo "no rubyfunk packages are layered — install first (see https://docs.punktfunk.unom.io/docs/bazzite)" >&2
+  echo "no rubyfunk packages are layered — install first (see https://github.com/gunu3371/RubyFunk)" >&2
   exit 1
 fi
 echo "layered rubyfunk packages: ${layered[*]}"

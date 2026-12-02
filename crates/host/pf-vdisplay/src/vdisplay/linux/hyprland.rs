@@ -1864,27 +1864,16 @@ fn reconcile_shim_at(config: &std::path::Path, shim: &str, sel: &str) -> Result<
     write_shim(shim, sel, fallback.as_deref())
 }
 
-/// Point xdph at our custom picker: install the shim and write the managed
-/// config, restarting xdph if the config changed (it reads config only at
-/// startup).
-///
-/// The picker is borrowed, not taken. `custom_picker_binary` is one key; a
-/// distro that ships its own (every Chromium share on the box) would have
-/// every share pointed at us. The shim delegates: with no selection pending
-/// it `exec`s whatever was configured before us. The config edit records
-/// what it replaced, so [`restore_xdph_config`] can put it back.
+/// Borrow the picker slot while it is available. The shim delegates to the prior picker
+/// when no RubyFunk session has selected an output.
 fn ensure_xdph_config() -> Result<()> {
     let path = xdph_config_path()?;
-    // Prior value: our marker if we have already taken over, else whatever
-    // is in the file. Marker first, or a second takeover records our shim
-    // as "theirs".
+    crate::portal_config::check_available(&path, XDPH_BLOCK, &[XDPH_PICKER_KEY])?;
     let (current, prior) = crate::portal_config::peek(&path, XDPH_BLOCK, XDPH_PICKER_KEY);
     let shim = picker_shim_path();
     let fallback = fallback_picker(prior, current, &shim);
     write_shim(&shim, &selection_file(), fallback.as_deref())?;
 
-    // One key, in place. Overwriting the whole file would destroy every
-    // other xdph setting the user owned.
     let changed = crate::portal_config::ensure_key(&path, XDPH_BLOCK, XDPH_PICKER_KEY, &shim)?;
     if !changed {
         return Ok(());

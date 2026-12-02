@@ -48,14 +48,14 @@
   },
 
   "installer": {
-    "$comment": "The guided Linux installer (WP4, preview). Canonical URL is the website's /install.sh, a redirect to the raw script on main so it's versioned with the code it installs; the docs hub and the download page quote these lines.",
+    "$comment": "The Linux installer uses the bootstrap script on the RubyFunk main branch.",
     "status": "preview",
-    "url": "https://punktfunk.unom.io/install.sh",
+    "url": "https://github.com/gunu3371/RubyFunk/raw/main/scripts/install.sh",
     "source": "https://github.com/gunu3371/RubyFunk/raw/main/scripts/install.sh",
-    "oneLiner": "curl -fsSL https://punktfunk.unom.io/install.sh | sh",
-    "canaryOneLiner": "curl -fsSL https://punktfunk.unom.io/install.sh | sh -s -- --channel canary",
+    "oneLiner": "curl -fsSL https://github.com/gunu3371/RubyFunk/raw/main/scripts/install.sh | sh",
+    "canaryOneLiner": "curl -fsSL https://github.com/gunu3371/RubyFunk/raw/main/scripts/install.sh | sh -s -- --channel canary",
     "inspectFirst": [
-      "curl -fsSLO https://punktfunk.unom.io/install.sh",
+      "curl -fsSLO https://github.com/gunu3371/RubyFunk/raw/main/scripts/install.sh",
       "less install.sh",
       "sh install.sh"
     ],
@@ -77,11 +77,11 @@
       "packageManager": "apt",
       "docs": "/docs/debian",
       "floor": "Debian 13 or newer; Ubuntu 26.04 or newer",
-      "repo": "https://git.unom.io/api/packages/unom/debian",
+      "repo": "https://github.com/gunu3371/RubyFunk/releases",
       "install": [
         "sudo install -d -m 0755 /etc/apt/keyrings",
-        "curl -fsSL https://git.unom.io/api/packages/unom/debian/repository.key | sudo tee /etc/apt/keyrings/rubyfunk.asc >/dev/null",
-        "echo \"deb [signed-by=/etc/apt/keyrings/rubyfunk.asc] https://git.unom.io/api/packages/unom/debian stable main\" | sudo tee /etc/apt/sources.list.d/rubyfunk.list",
+        "key=$(curl -fsSL \"${RUBYFUNK_APT_REPO_URL:?Set RUBYFUNK_APT_REPO_URL to the RubyFunk apt repository}/repository.key\") && printf '%s\\n' \"$key\" | sudo tee /etc/apt/keyrings/rubyfunk.asc >/dev/null",
+        "echo \"deb [signed-by=/etc/apt/keyrings/rubyfunk.asc] ${RUBYFUNK_APT_REPO_URL:?Set RUBYFUNK_APT_REPO_URL to the RubyFunk apt repository} stable main\" | sudo tee /etc/apt/sources.list.d/rubyfunk.list",
         "sudo apt update",
         "sudo apt install rubyfunk-host rubyfunk-web rubyfunk-scripting"
       ]
@@ -93,11 +93,11 @@
       "packageManager": "pacman",
       "docs": "/docs/arch",
       "floor": "Current Arch Linux or CachyOS",
-      "repo": "https://git.unom.io/api/packages/unom/arch",
+      "repo": "https://github.com/gunu3371/RubyFunk/releases",
       "install": [
-        "curl -fsS https://git.unom.io/api/packages/unom/arch/repository.key | sudo pacman-key --add -",
-        "sudo pacman-key --lsign-key E0CA04465C99C936E0B0C6510A317015A34DDD69",
-        "grep -q '^\\[rubyfunk\\]' /etc/pacman.conf || printf '\\n[rubyfunk]\\nServer = https://git.unom.io/api/packages/unom/arch/$repo/$arch\\n' | sudo tee -a /etc/pacman.conf >/dev/null",
+        "key=$(curl -fsSL \"${RUBYFUNK_ARCH_REPO_URL:?Set RUBYFUNK_ARCH_REPO_URL to the RubyFunk pacman repository}/repository.key\") && printf '%s\\n' \"$key\" | sudo pacman-key --add -",
+        "sudo pacman-key --lsign-key \"${RUBYFUNK_ARCH_KEY_FINGERPRINT:?Set RUBYFUNK_ARCH_KEY_FINGERPRINT to the RubyFunk signing key fingerprint}\"",
+        "grep -q '^\\[rubyfunk\\]' /etc/pacman.conf || printf '\\n[rubyfunk]\\nServer = %s/$repo/$arch\\n' \"${RUBYFUNK_ARCH_REPO_URL:?Set RUBYFUNK_ARCH_REPO_URL to the RubyFunk pacman repository}\" | sudo tee -a /etc/pacman.conf >/dev/null",
         "sudo pacman -Syu rubyfunk-host rubyfunk-web rubyfunk-scripting"
       ]
     },
@@ -109,11 +109,11 @@
       "packageManager": "pacman",
       "docs": "/docs/omarchy",
       "floor": "Current Omarchy",
-      "repo": "https://git.unom.io/api/packages/unom/arch",
+      "repo": "https://github.com/gunu3371/RubyFunk/releases",
       "install": [
-        "curl -fsS https://git.unom.io/api/packages/unom/arch/repository.key | sudo pacman-key --add -",
-        "sudo pacman-key --lsign-key E0CA04465C99C936E0B0C6510A317015A34DDD69",
-        "grep -q '^\\[rubyfunk\\]' /etc/pacman.conf || printf '\\n[rubyfunk]\\nServer = https://git.unom.io/api/packages/unom/arch/$repo/$arch\\n' | sudo tee -a /etc/pacman.conf >/dev/null",
+        "key=$(curl -fsSL \"${RUBYFUNK_ARCH_REPO_URL:?Set RUBYFUNK_ARCH_REPO_URL to the RubyFunk pacman repository}/repository.key\") && printf '%s\\n' \"$key\" | sudo pacman-key --add -",
+        "sudo pacman-key --lsign-key \"${RUBYFUNK_ARCH_KEY_FINGERPRINT:?Set RUBYFUNK_ARCH_KEY_FINGERPRINT to the RubyFunk signing key fingerprint}\"",
+        "grep -q '^\\[rubyfunk\\]' /etc/pacman.conf || printf '\\n[rubyfunk]\\nServer = %s/$repo/$arch\\n' \"${RUBYFUNK_ARCH_REPO_URL:?Set RUBYFUNK_ARCH_REPO_URL to the RubyFunk pacman repository}\" | sudo tee -a /etc/pacman.conf >/dev/null",
         "sudo pacman -Sy",
         "sudo pacman -S rubyfunk-host rubyfunk-web rubyfunk-scripting rubyfunk-client",
         "rubyfunk-omarchy setup"
@@ -126,18 +126,18 @@
       "packageManager": "dnf",
       "docs": "/docs/fedora",
       "floor": "Fedora 43 or newer",
-      "repo": "https://git.unom.io/api/packages/unom/rpm/fedora-44",
+      "repo": "https://github.com/gunu3371/RubyFunk/releases",
       "install": [
-        "sudo tee /etc/yum.repos.d/rubyfunk.repo >/dev/null <<'REPO'",
+        "sudo tee /etc/yum.repos.d/rubyfunk.repo >/dev/null <<REPO",
         "[rubyfunk]",
         "name=rubyfunk",
         "# fedora-44 on Fedora 44; bazzite on Fedora 43 (a plain Fedora 43 build of the same package)",
-        "baseurl=https://git.unom.io/api/packages/unom/rpm/fedora-44",
+        "baseurl=${RUBYFUNK_RPM_REPO_URL:?Set RUBYFUNK_RPM_REPO_URL to the RubyFunk RPM repository}/fedora-44",
         "enabled=1",
         "gpgcheck=1",
         "repo_gpgcheck=1",
-        "gpgkey=https://git.unom.io/api/packages/unom/rpm/repository.key",
-        "       https://git.unom.io/api/packages/unom/generic/rubyfunk-keys/1/RPM-GPG-KEY-punktfunk",
+        "gpgkey=${RUBYFUNK_RPM_REPO_URL:?Set RUBYFUNK_RPM_REPO_URL to the RubyFunk RPM repository}/repository.key",
+        "       ${RUBYFUNK_RPM_GPG_KEY_URL:-$RUBYFUNK_RPM_REPO_URL/RPM-GPG-KEY-rubyfunk}",
         "REPO",
         "sudo dnf install rubyfunk rubyfunk-web rubyfunk-scripting"
       ]
@@ -151,7 +151,7 @@
       "floor": "Current Bazzite; Fedora Atomic 43 or newer",
       "install": [
         "curl -fsSLO https://github.com/gunu3371/RubyFunk/raw/main/packaging/bazzite/rubyfunk-sysext.sh",
-        "sudo bash rubyfunk-sysext.sh install"
+        "sudo --preserve-env=RUBYFUNK_SYSEXT_FEED_URL,RUBYFUNK_SYSEXT_PUBLIC_KEY_FILE bash rubyfunk-sysext.sh install"
       ]
     },
     {
@@ -174,7 +174,7 @@
       "docs": "/docs/steamos-host",
       "floor": "SteamOS 3",
       "install": [
-        "git clone --branch stable https://github.com/gunu3371/RubyFunk ~/rubyfunk",
+        "git clone --branch stable -- \"${RUBYFUNK_REPO_URL:-https://github.com/gunu3371/RubyFunk.git}\" ~/rubyfunk",
         "bash ~/rubyfunk/scripts/steamdeck/install.sh"
       ]
     },
@@ -208,7 +208,7 @@
       "docs": "/docs/install-client#linux-desktop-flatpak",
       "floor": "Any distro with Flatpak; native packages on Ubuntu 26.04, Fedora 43 and Arch, or newer",
       "install": [
-        "flatpak install --user https://flatpak.unom.io/io.github.gunu3371.rubyfunk.flatpakref"
+        "flatpak install --user \"${RUBYFUNK_FLATPAK_REPO_URL:?Set RUBYFUNK_FLATPAK_REPO_URL to the RubyFunk Flatpak repository}/io.github.gunu3371.rubyfunk.flatpakref\""
       ]
     },
     {

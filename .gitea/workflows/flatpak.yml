@@ -1,23 +1,5 @@
-# Build the native rubyfunk Linux CLIENT as a single-file Flatpak bundle and publish it to
-# Gitea's GENERIC package registry, so the Steam Deck (and any flatpak distro) installs it
-# the SteamOS-native, update-survivable way: `flatpak install --user <downloaded>.flatpak`.
-# (The HOST stays an RPM/deb — it needs unsandboxed /dev/uinput + zero-copy NVENC; only the
-# CLIENT is sandbox-friendly. See packaging/README.md and packaging/flatpak/README.md.)
-#
-# Gitea has NO flatpak/ostree registry, so the bundle lives in the generic registry:
-#   PUT  https://git.unom.io/api/packages/unom/generic/rubyfunk-client-flatpak/<version>/<file>
-#   GET  https://git.unom.io/api/packages/unom/generic/rubyfunk-client-flatpak/<version>/<file>
-# On tags the bundle is ALSO attached to the Gitea release (mirrors apple.yml's DMG).
-#
-# PRIVILEGED-BUILD CONSTRAINT: flatpak-builder runs bubblewrap, which needs user namespaces.
-# In a Gitea/act_runner Docker executor that means the job container must be --privileged
-# (the same runner already runs `docker build` in docker.yml, so its Docker daemon allows it).
-# If your runner CANNOT grant --privileged, this job will fail at `flatpak-builder` with
-# "Creating new namespace failed: Operation not permitted" — see the fallback in
-# packaging/flatpak/README.md (build on the Deck via org.flatpak.Builder, or on a Linux box,
-# then upload with the curl line below).
-#
-# REGISTRY_TOKEN: repo Actions secret, a PAT with write:package scope (shared with deb/rpm/docker).
+# Build the Linux client bundle and optionally publish it to a RubyFunk package registry
+# or signed OSTree server. The privileged container lets flatpak-builder run bubblewrap.
 name: flatpak
 # One pending run per workflow+ref: a newer push supersedes the queued/running one and cancels
 # it (a canary only needs the latest commit; each release tag is its own ref so tag runs never
@@ -69,16 +51,17 @@ on:
   workflow_dispatch:
 
 env:
-  REGISTRY: git.unom.io
-  OWNER: unom
   APP_ID: io.github.gunu3371.rubyfunk
   # The CamelCase id the client shipped under. Its refs stay published, end-of-life with a rebase
   # onto APP_ID, so `flatpak update` moves an old install instead of failing on a missing ref.
   LEGACY_APP_ID: io.github.gunu3371.RubyFunk
   MANIFEST: packaging/flatpak/io.github.gunu3371.rubyfunk.yml
-  PACKAGE: rubyfunk-client-flatpak     # generic-registry package name
-  REPO_URL: https://flatpak.unom.io   # shared unom OSTree repo (reusable across unom apps)
-  DEPLOY_DIR: unom-flatpak             # ~/<dir> on unom-1 (compose + ./site tree)
+  REPO_URL: ${{ vars.RUBYFUNK_FLATPAK_REPO_URL }}
+  DEPLOY_DIR: rubyfunk-flatpak
+
+defaults:
+  run:
+    shell: bash
 
 jobs:
   build-publish:
@@ -237,19 +220,31 @@ jobs:
         # build-update-repo writes a summary of the LOCAL repo's refs, so every published app ref
         # of every arch is seeded first, or this run's summary drops the other channels.
         # --depth=0 pulls each tip alone. The current channel's tip is also the static delta's
-        # parent. gpg verification is off: the deploy step re-signs everything it publishes.
+        # parent. Seed only from the configured RubyFunk repository.
+        env:
+          FLATPAK_GPG_PRIVATE_KEY: ${{ secrets.RUBYFUNK_FLATPAK_GPG_PRIVATE_KEY }}
         run: |
           set -euo pipefail
           mkdir -p "$PWD/repo"
           ostree --repo="$PWD/repo" init --mode=archive
-          ostree --repo="$PWD/repo" remote add --if-not-exists --no-gpg-verify unom "$REPO_URL/repo/"
+          if [ -z "$REPO_URL" ] || [ -z "$FLATPAK_GPG_PRIVATE_KEY" ]; then
+            exit 0
+          fi
+          REPO_URL="${REPO_URL%/}"
+          GNUPGHOME="$(mktemp -d)"; export GNUPGHOME
+          trap 'gpgconf --kill gpg-agent || true; rm -rf "$GNUPGHOME"' EXIT
+          printf '%s' "$FLATPAK_GPG_PRIVATE_KEY" | base64 -d | gpg --batch --import
+          gpg --batch --export > "$GNUPGHOME/repo.gpg"
+          ostree --repo="$PWD/repo" remote add --if-not-exists \
+            --gpg-import="$GNUPGHOME/repo.gpg" rubyfunk "$REPO_URL/repo/"
           # Only a real 404 starts a fresh repo. An unreachable server fails the job, or its
           # summary would drop a channel.
           if bash scripts/ci/retry.sh 5 curl -fsS -o /dev/null "$REPO_URL/repo/summary"; then
-            for ref in $(bash scripts/ci/retry.sh 5 ostree --repo="$PWD/repo" remote refs unom); do
-              case "$ref" in unom:app/$APP_ID/* | unom:app/$LEGACY_APP_ID/*) ;; *) continue ;; esac
-              ref=${ref#unom:}
-              if ! bash scripts/ci/retry.sh 5 ostree --repo="$PWD/repo" pull --mirror --depth=0 unom "$ref"; then
+            REFS=$(bash scripts/ci/retry.sh 5 ostree --repo="$PWD/repo" remote refs rubyfunk)
+            for ref in $REFS; do
+              case "$ref" in rubyfunk:app/$APP_ID/* | rubyfunk:app/$LEGACY_APP_ID/*) ;; *) continue ;; esac
+              ref=${ref#rubyfunk:}
+              if ! bash scripts/ci/retry.sh 5 ostree --repo="$PWD/repo" pull --mirror --depth=0 rubyfunk "$ref"; then
                 # This leg rebuilds its own ref, so a tip it can't fetch costs only the delta.
                 [ "$ref" = "app/$APP_ID/${{ matrix.arch }}/$FLATPAK_BRANCH" ] || exit 1
                 echo "::warning::$ref tip is not fetchable, publishing it without a delta"
@@ -355,53 +350,60 @@ jobs:
           flatpak build-bundle "$PWD/repo" "$BUNDLE" "$APP_ID" "$FLATPAK_BRANCH"
           ls -lh "$BUNDLE"
 
-      - name: Publish to the Gitea generic registry
+      - uses: actions/upload-artifact@ff15f0306b3f739f7b6fd43fb5d26cd321bd4de5 # v3
+        with:
+          name: rubyfunk-flatpak-${{ matrix.arch }}
+          path: rubyfunk-client-*.flatpak
+
+      - name: Publish the bundle to the RubyFunk package registry
         env:
-          TOKEN: ${{ secrets.REGISTRY_TOKEN }}
+          PACKAGE_URL: ${{ vars.RUBYFUNK_FLATPAK_PACKAGE_URL }}
+          PACKAGE_USER: ${{ secrets.RUBYFUNK_FLATPAK_PACKAGE_USER }}
+          TOKEN: ${{ secrets.RUBYFUNK_FLATPAK_PACKAGE_TOKEN }}
         run: |
-          BASE="https://$REGISTRY/api/packages/$OWNER/generic/$PACKAGE"
+          if [ -z "$PACKAGE_URL" ]; then
+            exit 0
+          fi
+          : "${PACKAGE_USER:?Set RUBYFUNK_FLATPAK_PACKAGE_USER}" "${TOKEN:?Set RUBYFUNK_FLATPAK_PACKAGE_TOKEN}"
+          BASE="${PACKAGE_URL%/}"
           # 1) Versioned URL. A re-tagged release re-fires this workflow and the registry 409s on
           #    duplicate uploads — delete any prior copy first (404 on the first publish is fine).
-          curl -fsS -o /dev/null --user "enricobuehler:$TOKEN" -X DELETE \
+          curl -fsS -o /dev/null --user "$PACKAGE_USER:$TOKEN" -X DELETE \
             "$BASE/$VERSION/$BUNDLE" || true
-          curl -fsS --user "enricobuehler:$TOKEN" --upload-file "$BUNDLE" \
+          curl -fsS --user "$PACKAGE_USER:$TOKEN" --upload-file "$BUNDLE" \
             "$BASE/$VERSION/$BUNDLE"
           echo "published $BASE/$VERSION/$BUNDLE"
           # 2) Channel alias (stable release -> latest/, canary main build -> canary/) for the
           #    Decky fallback + scripts. The generic registry rejects re-uploading an existing
           #    version/file (409), so delete the prior alias file first (ignore 404 on run #1).
           AFILE="rubyfunk-client${{ matrix.suffix }}.flatpak"
-          curl -fsS -o /dev/null --user "enricobuehler:$TOKEN" -X DELETE \
+          curl -fsS -o /dev/null --user "$PACKAGE_USER:$TOKEN" -X DELETE \
             "$BASE/$ALIAS/$AFILE" || true
-          curl -fsS --user "enricobuehler:$TOKEN" --upload-file "$BUNDLE" \
+          curl -fsS --user "$PACKAGE_USER:$TOKEN" --upload-file "$BUNDLE" \
             "$BASE/$ALIAS/$AFILE"
           echo "published $BASE/$ALIAS/$AFILE"
 
-      # Sign the OSTree repo flatpak-builder already produced and publish it to flatpak.unom.io on
-      # unom-1, so users get `flatpak update` (the single-file bundle above has no remote). Mirrors
-      # docker.yml's deploy-docs (DEPLOY_* = the unom-ci-deploy key). No-ops cleanly when the GPG
-      # secret, DEPLOY_HOST or DEPLOY_KNOWN_HOSTS is unset, so the bundle build stays green.
-      - name: Sign + deploy the OSTree repo to unom-1 (flatpak.unom.io)
+      - name: Sign and deploy the RubyFunk OSTree repo
         env:
-          FLATPAK_GPG_PRIVATE_KEY: ${{ secrets.FLATPAK_GPG_PRIVATE_KEY }}
-          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
-          DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
-          DEPLOY_PORT: ${{ secrets.DEPLOY_PORT }}
-          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
-          # unom-1's SSH host key, `ssh-keyscan -p "$DEPLOY_PORT" "$DEPLOY_HOST"` — the same repo
-          # secret nix.yml publishes with (packaging/nix/README.md). Gated with the rest below: no
-          # pinned host key, no deploy, never a first-contact-trusts-anything push.
-          DEPLOY_KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
+          FLATPAK_GPG_PRIVATE_KEY: ${{ secrets.RUBYFUNK_FLATPAK_GPG_PRIVATE_KEY }}
+          DEPLOY_HOST: ${{ secrets.RUBYFUNK_FLATPAK_DEPLOY_HOST }}
+          DEPLOY_USER: ${{ secrets.RUBYFUNK_FLATPAK_DEPLOY_USER }}
+          DEPLOY_PORT: ${{ secrets.RUBYFUNK_FLATPAK_DEPLOY_PORT }}
+          DEPLOY_SSH_KEY: ${{ secrets.RUBYFUNK_FLATPAK_DEPLOY_SSH_KEY }}
+          DEPLOY_KNOWN_HOSTS: ${{ secrets.RUBYFUNK_FLATPAK_DEPLOY_KNOWN_HOSTS }}
         run: |
           set -euo pipefail
-          if [ -z "${FLATPAK_GPG_PRIVATE_KEY:-}" ] || [ -z "${DEPLOY_HOST:-}" ] || [ -z "${DEPLOY_KNOWN_HOSTS:-}" ]; then
-            echo "::warning::FLATPAK_GPG_PRIVATE_KEY/DEPLOY_*/DEPLOY_KNOWN_HOSTS not set — skipping repo deploy (bundle still published). See packaging/nix/README.md for the host key."
+          if [ -z "$REPO_URL" ] || [ -z "$FLATPAK_GPG_PRIVATE_KEY" ] || [ -z "$DEPLOY_HOST" ]; then
+            echo "::warning::RubyFunk Flatpak deployment is not configured"
             exit 0
           fi
-          # 1) Import the signing key into a throwaway keyring; sign the repo.
-          export GNUPGHOME="$(mktemp -d)"; chmod 700 "$GNUPGHOME"
-          echo "$FLATPAK_GPG_PRIVATE_KEY" | base64 -d | gpg --batch --import
-          KEYID="$(gpg --list-keys --with-colons | awk -F: '/^fpr:/{print $10; exit}')"
+          : "${DEPLOY_USER:?Set the deploy user}" "${DEPLOY_SSH_KEY:?Set the deploy key}" "${DEPLOY_KNOWN_HOSTS:?Set the pinned SSH host key}"
+          REPO_URL="${REPO_URL%/}"
+          GNUPGHOME="$(mktemp -d)"; export GNUPGHOME
+          trap 'gpgconf --kill gpg-agent || true; rm -rf "$GNUPGHOME"' EXIT
+          printf '%s' "$FLATPAK_GPG_PRIVATE_KEY" | base64 -d | gpg --batch --import
+          KEYID="$(gpg --list-secret-keys --with-colons | awk -F: '/^fpr:/ && !seen++ {print $10}')"
+          : "${KEYID:?Read the RubyFunk Flatpak signing key}"
           # build-sign signs the COMMIT objects; build-update-repo signs the SUMMARY. Both are
           # required — clients with gpg-verify=true verify the commit, so summary-only signing
           # fails the pull with "GPG verification enabled, but no signatures found".
@@ -413,20 +415,20 @@ jobs:
           # orders only the upload.
           if [ -n "${SEEDED:-}" ]; then
             # Assigned first so a failed listing aborts the publish; a bare `for … in $(…)` would not.
-            REFS=$(bash scripts/ci/retry.sh 5 ostree --repo="$PWD/repo" remote refs unom)
+            REFS=$(bash scripts/ci/retry.sh 5 ostree --repo="$PWD/repo" remote refs rubyfunk)
             for ref in $REFS; do
               case "$ref" in
-                "unom:app/$APP_ID/${{ matrix.arch }}/$FLATPAK_BRANCH") continue ;;
-                unom:app/$APP_ID/* | unom:app/$LEGACY_APP_ID/*) ;;
+                "rubyfunk:app/$APP_ID/${{ matrix.arch }}/$FLATPAK_BRANCH") continue ;;
+                rubyfunk:app/$APP_ID/* | rubyfunk:app/$LEGACY_APP_ID/*) ;;
                 *) continue ;;
               esac
               bash scripts/ci/retry.sh 5 ostree --repo="$PWD/repo" pull --mirror --depth=0 \
-                unom "${ref#unom:}"
+                rubyfunk "${ref#rubyfunk:}"
             done
           fi
           # After the re-pull, which would reset a ref to the remote's commit. A legacy ref rebases
           # onto the new id only where that arch and branch has published.
-          bash scripts/ci/flatpak-legacy-refs.sh "$PWD/repo" unom "$APP_ID" "$LEGACY_APP_ID" \
+          bash scripts/ci/flatpak-legacy-refs.sh "$PWD/repo" rubyfunk "$APP_ID" "$LEGACY_APP_ID" \
             "$KEYID" "$GNUPGHOME"
           flatpak build-update-repo --generate-static-deltas \
             --gpg-sign="$KEYID" --gpg-homedir="$GNUPGHOME" "$PWD/repo"
@@ -434,15 +436,15 @@ jobs:
           # has ever published (the seed step ensures the other channel's commit is present). If this
           # ever shows only one branch on a repo that had two, the seed didn't run — investigate.
           echo "published summary advertises:"; ls -d "$PWD/repo/refs/heads/app/$APP_ID"/*/* 2>/dev/null || echo "  (none)"
-          # 2) Build the install descriptors (GPGKey = the committed public key, base64).
-          GPGKEY="$(base64 -w0 packaging/flatpak/unom-flatpak.gpg)"
+          # Export the public half of the same key that signs the repository.
+          GPGKEY="$(gpg --batch --export "$KEYID" | base64 -w0)"
           rm -rf site && mkdir -p site
-          cat > site/unom.flatpakrepo <<EOF
+          cat > site/rubyfunk.flatpakrepo <<EOF
           [Flatpak Repo]
-          Title=unom
+          Title=RubyFunk
           Url=$REPO_URL/repo/
-          Homepage=https://punktfunk.unom.io
-          Comment=unom Flatpak applications
+          Homepage=https://github.com/gunu3371/RubyFunk
+          Comment=RubyFunk Flatpak applications
           GPGKey=$GPGKEY
           EOF
           # Two refs, one per channel; the legacy file names below carry the same two. Every
@@ -466,7 +468,7 @@ jobs:
           Branch=$2
           Url=$REPO_URL/repo/
           Title=$3
-          Homepage=https://punktfunk.unom.io
+          Homepage=https://github.com/gunu3371/RubyFunk
           IsRuntime=false
           GPGKey=$GPGKEY
           RuntimeRepo=https://dl.flathub.org/repo/flathub.flatpakrepo
@@ -478,26 +480,26 @@ jobs:
           write_ref "${LEGACY_APP_ID}.flatpakref"        stable "RubyFunk"
           write_ref "${LEGACY_APP_ID}.Canary.flatpakref" canary "RubyFunk (Canary)"
           cat > site/index.html <<EOF
-          <!doctype html><meta charset=utf-8><title>unom flatpak repo</title>
-          <h1>unom Flatpak repository</h1>
+          <!doctype html><meta charset=utf-8><title>RubyFunk Flatpak repo</title>
+          <h1>RubyFunk Flatpak repository</h1>
           <p>Install the RubyFunk Linux client (auto-adds Flathub for the GNOME runtime, then tracks updates).</p>
           <p><b>Stable</b> (recommended — only moves on releases):</p>
           <pre>flatpak install --user $REPO_URL/${APP_ID}.flatpakref
           flatpak run $(channel_id stable)</pre>
           <p><b>Canary</b> (latest main build, unstable):</p>
           <pre>flatpak install --user $REPO_URL/${APP_ID}.canary.flatpakref</pre>
-          <p>Or add the whole remote: <code>flatpak remote-add --user --if-not-exists unom $REPO_URL/unom.flatpakrepo</code></p>
+          <p>Or add the whole remote: <code>flatpak remote-add --user --if-not-exists rubyfunk $REPO_URL/rubyfunk.flatpakrepo</code></p>
           EOF
-          # 3) Prune, ship to unom-1 and (re)start the static server.
+          # 3) Prune, deploy the repo and (re)start the static server.
           install -d -m700 ~/.ssh
           printf '%s\n' "$DEPLOY_SSH_KEY" > ~/.ssh/deploy; chmod 600 ~/.ssh/deploy
-          # Pin unom-1's host key instead of trusting whoever answers first. This step is holding
+          # Pin the deploy server's host key instead of trusting whoever answers first. This step is holding
           # FLATPAK_GPG_PRIVATE_KEY and ships the signed OSTree repo, so `accept-new` — which trusts
           # the first key it ever sees, and every run starts with an empty known_hosts, so EVERY run
           # is a first contact — would hand the deploy key and the publish to anything that won the
           # race for the address. The guard above skips the deploy when the secret is unset.
           printf '%s\n' "$DEPLOY_KNOWN_HOSTS" > ~/.ssh/known_hosts; chmod 600 ~/.ssh/known_hosts
-          # Every call below rides one multiplexed connection: fresh dials to unom-1 drop (from
+          # Every call below rides one multiplexed connection: fresh connections can drop (from
           # the arm64 runner, after almost every repo rsync), and each cost ~2 min to time out.
           SSH="ssh -i $HOME/.ssh/deploy -p ${DEPLOY_PORT:-22} -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$HOME/.ssh/known_hosts -o ConnectTimeout=20 -o ServerAliveInterval=15 -o ControlMaster=auto -o ControlPath=$HOME/.ssh/cm-%C -o ControlPersist=120"
           DEST="${DEPLOY_USER}@${DEPLOY_HOST}"
@@ -518,17 +520,40 @@ jobs:
           # file into place after the last one lands, so a cut-off upload publishes nothing.
           bash scripts/ci/retry.sh 5 rsync -az --delay-updates --rsync-path="flock -w 900 $LOCK rsync" \
             --info=stats1 -e "$SSH" repo/ "$DEST:$DEPLOY_DIR/site/repo/"
-          bash scripts/ci/retry.sh 5 rsync -az -e "$SSH" site/unom.flatpakrepo "site/${APP_ID}.flatpakref" "site/${APP_ID}.canary.flatpakref" \
+          bash scripts/ci/retry.sh 5 rsync -az -e "$SSH" site/rubyfunk.flatpakrepo "site/${APP_ID}.flatpakref" "site/${APP_ID}.canary.flatpakref" \
             "site/${LEGACY_APP_ID}.flatpakref" "site/${LEGACY_APP_ID}.Canary.flatpakref" site/index.html "$DEST:$DEPLOY_DIR/site/"
           bash scripts/ci/retry.sh 5 rsync -az -e "$SSH" packaging/flatpak/server/compose.production.yml packaging/flatpak/server/Caddyfile "$DEST:$DEPLOY_DIR/"
           bash scripts/ci/retry.sh 5 $SSH "$DEST" "cd ~/$DEPLOY_DIR && docker compose -f compose.production.yml up -d"
           echo "deployed → $REPO_URL/${APP_ID}.flatpakref"
 
-      - name: Attach bundle to the Gitea release (stable tags only)
-        if: startsWith(gitea.ref, 'refs/tags/v')
+      - name: Attach the stable bundle to GitHub Releases
+        if: startsWith(github.ref, 'refs/tags/v')
         env:
-          GITEA_TOKEN: ${{ secrets.REGISTRY_TOKEN }}
+          TOKEN: ${{ secrets.RUBYFUNK_RELEASE_TOKEN }}
         run: |
-          . scripts/ci/gitea-release.sh
-          RID=$(ensure_release "$GITHUB_REF_NAME" "$GITHUB_REF_NAME" auto)
-          upsert_asset "$RID" "$BUNDLE"
+          set -euo pipefail
+          if [ -z "$TOKEN" ]; then
+            exit 0
+          fi
+          REPO=gunu3371/RubyFunk
+          API="https://api.github.com/repos/$REPO"
+          AUTH=(-H "Authorization: Bearer $TOKEN" -H "Accept: application/vnd.github+json")
+          TAG=${GITHUB_REF_NAME:?}
+          if ! RELEASE=$(curl -q -fsS "${AUTH[@]}" "$API/releases/tags/$TAG"); then
+            git ls-remote --exit-code --refs "https://github.com/$REPO.git" "refs/tags/$TAG" >/dev/null
+            BODY=$(jq -nc --arg tag "$TAG" '{tag_name: $tag}')
+            curl -q -fsS "${AUTH[@]}" -H 'Content-Type: application/json' \
+              --data "$BODY" -o /dev/null "$API/releases" || true
+            RELEASE=$(curl -q -fsS "${AUTH[@]}" "$API/releases/tags/$TAG")
+          fi
+          RID=$(jq -er '.id | numbers' <<< "$RELEASE")
+          sha256sum "$BUNDLE" | awk '{print $1}' > "$BUNDLE.sha256"
+          for file in "$BUNDLE" "$BUNDLE.sha256"; do
+            asset_id=$(jq -r --arg name "$file" '.assets[] | select(.name == $name) | .id' <<< "$RELEASE")
+            if [ -n "$asset_id" ]; then
+              curl -q -fsS "${AUTH[@]}" -X DELETE "$API/releases/assets/$asset_id"
+            fi
+            curl -q -fsS "${AUTH[@]}" -H 'Content-Type: application/octet-stream' \
+              --data-binary "@$file" -o /dev/null \
+              "https://uploads.github.com/repos/$REPO/releases/$RID/assets?name=$file"
+          done

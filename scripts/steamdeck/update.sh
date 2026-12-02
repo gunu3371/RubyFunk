@@ -37,8 +37,9 @@ if [ "$SUDO_OK" = 0 ] && door_on && { [ "${1:-}" = --pull ] || [ "$(door_version
 fi
 
 if [ "${1:-}" = "--pull" ]; then
-    [ -d "$SRC/.git" ] || die "$SRC is not a git checkout — rsync new source then run without --pull"
-    git -C "$SRC" symbolic-ref -q HEAD >/dev/null \
+    [ -e "$SRC/.git" ] || die "$SRC is not a git checkout — rsync new source then run without --pull"
+    check_source_origin
+    BRANCH="$(git -C "$SRC" symbolic-ref -q --short HEAD)" \
         || die "$SRC isn't on a branch, so there is nothing to pull. Pick a channel, then re-run:
 $SWITCH"
     # These committed files are bun2nix output. If a build left one modified, a pull that touches
@@ -46,7 +47,7 @@ $SWITCH"
     # own checkout.
     git -C "$SRC" checkout -- web/bun.nix sdk/bun.nix 2>/dev/null || true
     log "git pull"
-    git -C "$SRC" pull --ff-only \
+    git -C "$SRC" pull --ff-only origin "$BRANCH" \
         || die "git pull --ff-only failed in $SRC. If it named locally-modified files, this checkout
   has local changes: review them with 'git -C $SRC status', then commit or stash them (or discard
   one with 'git -C $SRC checkout -- <file>') and re-run. Nothing was rebuilt or restarted."
@@ -67,7 +68,7 @@ cd '$SRC' && cargo build -r -p rubyfunk-host -p rubyfunk-encode-worker -p rubyfu
 MISSING="$({ ldd "$BIN" 2>/dev/null || true; } | awk '/not found/ {print $1}' | sort -u | tr '\n' ' ')"
 [ -z "$MISSING" ] || die "the host rebuilt, but SteamOS still cannot load it. Missing: $MISSING
      Another rebuild will not help, and the services were left as they are. Report it:
-     https://punktfunk.unom.io/community#bugs"
+     https://github.com/gunu3371/RubyFunk/issues"
 ok "host rebuilt"
 if [ "$WEB" = 1 ]; then
     log "Rebuilding web console"

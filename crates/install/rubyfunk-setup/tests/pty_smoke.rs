@@ -171,7 +171,7 @@ fn a_failed_step_renders_the_failure_and_points_at_the_docs() {
         "no failure text:\n{text}"
     );
     assert!(
-        text.contains("docs.punktfunk.unom.io/docs/debian"),
+        text.contains("(guide)/(install)/debian.mdx"),
         "no docs pointer:\n{text}"
     );
     assert!(

@@ -4,7 +4,7 @@
 # are for those scripts.
 
 SRC="${RUBYFUNK_SRC:-$HOME/rubyfunk}"
-BOX="${RUBYFUNK_BOX:-pf2}"
+BOX="${RUBYFUNK_BOX:-rf2}"
 UNITS="$HOME/.config/systemd/user"
 
 # pf_set_src <dir>: the source checkout and the build output under it.
@@ -23,6 +23,14 @@ ok()   { printf '\033[1;32m  ok\033[0m %s\n' "$*"; }
 warn() { printf '\033[1;33m  !!\033[0m %s\n' "$*" >&2; }
 die()  { printf '\033[1;31merror:\033[0m %s\n' "$*" >&2; exit 1; }
 have() { command -v "$1" >/dev/null 2>&1; }
+
+# A pull or rebuild uses the same origin as a guided install.
+check_source_origin() {
+    local origin expected="${RUBYFUNK_REPO_URL:-https://github.com/gunu3371/RubyFunk.git}"
+    origin="$(git -C "$SRC" remote get-url origin 2>/dev/null)" &&
+        [ "${origin%.git}" = "${expected%.git}" ] ||
+        die "The origin of $SRC does not match RUBYFUNK_REPO_URL. Move the checkout or set RUBYFUNK_REPO_URL."
+}
 
 # Sets SUDO_OK, prompting with $1 on a terminal. Before the long build, so you authorize once and
 # walk away. `kill -0 $$` ends the keep-warm loop with the script, across update.sh's exec.

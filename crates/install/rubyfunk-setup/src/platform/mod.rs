@@ -12,7 +12,7 @@ pub mod windows;
 use std::sync::OnceLock;
 
 use crate::choices::Choices;
-use crate::facts::{Channel, Facts, Family, DOCS, FLATPAK_APP, LEGACY_FLATPAK_APP};
+use crate::facts::{docs_url, Channel, Facts, Family, FLATPAK_APP, LEGACY_FLATPAK_APP};
 use crate::plan::{switch_pkgs, Level, Step, StepAction};
 use crate::seam::{BasePaths, CommandRunner};
 
@@ -86,6 +86,28 @@ pub fn backend(family: Family) -> &'static dyn PkgBackend {
         Family::Steamos => &Steamos,
         Family::Flatpak => &Flatpak,
     }
+}
+
+/// Find a RubyFunk repository that still points at the former package host.
+pub(crate) fn legacy_repo(family: Family, paths: &BasePaths) -> bool {
+    let file = match family {
+        Family::Apt => "apt/sources.list.d/rubyfunk.list",
+        Family::Dnf => "yum.repos.d/rubyfunk.repo",
+        Family::Pacman => "pacman.conf",
+        _ => return false,
+    };
+    let Some(text) = paths.read(&paths.etc(file)) else {
+        return false;
+    };
+    let mut in_repo = family != Family::Pacman;
+    for line in text.lines().map(str::trim) {
+        if family == Family::Pacman && line.starts_with('[') {
+            in_repo = matches!(line, "[rubyfunk]" | "[rubyfunk-canary]");
+        } else if in_repo && !line.starts_with('#') && line.contains("://git.unom.io/") {
+            return true;
+        }
+    }
+    false
 }
 
 /// Keep the platforms.json line verbatim; append or swap in `rubyfunk-client` when asked.
@@ -198,18 +220,15 @@ impl PkgBackend for Dnf {
     /// The repo block is one heredoc, so its lines rejoin into a single command.
     fn write_repo(&self, facts: &Facts, choices: &Choices) -> Vec<Step> {
         let (repo, _) = split_at("fedora", "sudo dnf install");
-        let mut steps = vec![Step::run(repo.join("\n"))];
+        let repo = repo.join("\n");
         let group = match (facts.rpm_group.as_deref(), choices.channel) {
             (Some(g), Channel::Canary) => format!("{g}-canary"),
             (Some(g), Channel::Stable) => g.to_string(),
-            (None, _) => return steps,
+            (None, _) => return vec![Step::run(repo)],
         };
-        if group != "fedora-44" {
-            steps.push(Step::run(format!(
-                "sudo sed -i 's|/rpm/fedora-44|/rpm/{group}|' /etc/yum.repos.d/rubyfunk.repo"
-            )));
-        }
-        steps
+        vec![Step::run(
+            repo.replace("}/fedora-44", &format!("}}/{group}")),
+        )]
     }
 
     fn install(&self, facts: &Facts, choices: &Choices) -> Vec<Step> {
@@ -282,7 +301,8 @@ impl PkgBackend for Pacman {
 
     fn write_repo(&self, facts: &Facts, choices: &Choices) -> Vec<Step> {
         let (repo, _) = split_at(Self::entry(facts), "sudo pacman -S");
-        repo.into_iter()
+        let mut steps: Vec<_> = repo
+            .into_iter()
             .map(|line| {
                 Step::run(if choices.channel == Channel::Canary {
                     // Both the grep guard (escaped brackets) and the printf body name the repo.
@@ -292,7 +312,11 @@ impl PkgBackend for Pacman {
                     line
                 })
             })
-            .collect()
+            .collect();
+        if facts.legacy_repo {
+            steps.insert(steps.len() - 1, Step::run(PACMAN_RM_REPO));
+        }
+        steps
     }
 
     /// Omarchy's libalpm hook aborts `-S` with `-u`, so `-Sy` then `-S`. The trailing
@@ -312,10 +336,12 @@ impl PkgBackend for Pacman {
         steps
     }
 
-    /// Drop the old section first or both repos stay enabled. Then `-Sy` and `-S`, never
-    /// `-Syu`: a lower version on the way home is a no-op.
+    /// Replace the repository section before refreshing the package database.
     fn switch(&self, facts: &Facts, choices: &Choices) -> Vec<Step> {
-        let mut steps = vec![Step::run(PACMAN_RM_REPO)];
+        let mut steps = Vec::new();
+        if !facts.legacy_repo {
+            steps.push(Step::run(PACMAN_RM_REPO));
+        }
         steps.extend(self.write_repo(facts, choices));
         steps.push(Step::run("sudo pacman -Sy"));
         steps.push(Step {
@@ -452,6 +478,13 @@ impl PkgBackend for Sysext {
 /// gets from the phases below — so this is a hand-off like Omarchy's, and it ends the run.
 struct Steamos;
 
+// GitHub accepts origins with or without a .git suffix.
+const STEAMOS_ORIGIN_CHECK: &str = concat!(
+    r#"origin=$(git -C ~/rubyfunk remote get-url origin) && expected="${RUBYFUNK_REPO_URL:-https://github.com/gunu3371/RubyFunk.git}" && "#,
+    r#"[ "${origin%.git}" = "${expected%.git}" ] || { "#,
+    r#"printf '%s\n' 'The origin of ~/rubyfunk does not match RUBYFUNK_REPO_URL. Move the checkout or set RUBYFUNK_REPO_URL.' >&2; exit 1; }"#,
+);
+
 impl PkgBackend for Steamos {
     fn base_pkgs(&self) -> Vec<&'static str> {
         vec![]
@@ -466,27 +499,28 @@ impl PkgBackend for Steamos {
         let (build, clone) = lines
             .split_last()
             .expect("steamos entry has an install line");
-        // `git clone` into an existing ~/rubyfunk fails, and a re-run is documented as safe.
-        // Whatever tree is there is the one to build; `update.sh --pull` is what moves it.
+        // Reuse a checkout only when its origin matches the clone URL.
         let branch = format!("--branch {}", steamos_branch(choices.channel));
         let mut steps: Vec<Step> = clone
             .iter()
             .map(|line| {
                 let line = line.replace("--branch stable", &branch);
-                Step::run(format!("[ -d ~/rubyfunk/.git ] || {line}"))
+                Step::run(format!(
+                    "if [ -e ~/rubyfunk/.git ]; then {STEAMOS_ORIGIN_CHECK}; else {line}; fi"
+                ))
             })
             .collect();
         steps.extend(steamos_build(build, choices));
         steps
     }
 
-    /// Move the checkout to the channel's branch, then rebuild through the same hand-off.
-    /// `checkout` creates the local branch from `origin/` the first time.
+    /// Check the origin before moving the checkout to the selected channel.
     fn switch(&self, _facts: &Facts, choices: &Choices) -> Vec<Step> {
         let lines = install_lines("steamos");
         let build = lines.last().expect("steamos entry has an install line");
         let branch = steamos_branch(choices.channel);
         let mut steps = vec![
+            Step::run(STEAMOS_ORIGIN_CHECK),
             Step::run("git -C ~/rubyfunk fetch origin"),
             Step::run(format!("git -C ~/rubyfunk checkout {branch}")),
             Step::run(format!("git -C ~/rubyfunk merge --ff-only origin/{branch}")),
@@ -504,8 +538,8 @@ impl PkgBackend for Steamos {
             Step::run("systemctl --user disable --now rubyfunk-rebuild-check 2>/dev/null || true"),
             Step::note(
                 Level::Warn,
-                pf_l10n::tools::setup_steamos_no_uninstall(format!(
-                    "{DOCS}/uninstall#steamos--steam-deck-host-on-device-build"
+                pf_l10n::tools::setup_steamos_no_uninstall(docs_url(
+                    "uninstall#steamos--steam-deck-host-on-device-build",
                 )),
             ),
         ]
@@ -678,7 +712,7 @@ mod tests {
         );
         assert_eq!(
             repo[0],
-            "sudo tee /etc/yum.repos.d/rubyfunk.repo >/dev/null <<'REPO'"
+            "sudo tee /etc/yum.repos.d/rubyfunk.repo >/dev/null <<REPO"
         );
         assert_eq!(repo[10], "REPO");
         assert_eq!(

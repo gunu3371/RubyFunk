@@ -13,7 +13,7 @@
 #   bash scripts/headless/run-headless-kde.sh [WxH]    # default 1920x1080
 #
 # Then in another shell:
-#   WAYLAND_DISPLAY=wayland-kde XDG_CURRENT_DESKTOP=KDE \
+#   WAYLAND_DISPLAY=wayland-rf-kde XDG_CURRENT_DESKTOP=KDE \
 #     rubyfunk-host rubyfunk1-host --source virtual --seconds 14400   # zero-copy is on by default
 set -euo pipefail
 
@@ -28,7 +28,7 @@ export XDG_MENU_PREFIX=plasma-
 export KDE_FULL_SESSION=true
 export KDE_SESSION_VERSION=6
 export DESKTOP_SESSION=plasma
-export WAYLAND_DISPLAY=wayland-kde
+export WAYLAND_DISPLAY=wayland-rf-kde
 export KWIN_WAYLAND_NO_PERMISSION_CHECKS=1
 
 # The probe binary (gates readiness on KWin actually exposing zkde_screencast — not merely

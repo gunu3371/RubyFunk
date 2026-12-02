@@ -10,17 +10,12 @@
 > | `rubyfunk-gamescope` | ❌ wayland 1.22 | ✅ | ✅ | ❌ |
 > | `rubyfunk-client` | ❌ `libc6 >= 2.43` | ✅ | ❌ `libc6 >= 2.43` | ❌ |
 >
-> Debian 13 is a supported host target ([docs](https://docs.punktfunk.unom.io/docs/debian)); the
+> Debian 13 is a supported host target ([docs](https://github.com/gunu3371/RubyFunk/blob/main/docs-site/content/docs/(guide)/(install)/debian.mdx)); the
 > client is the one gap, since it is built on 26.04 and floors at that release's glibc.
 
-`rubyfunk-host` is published as a `.deb` to **Gitea's Debian package registry** in the public
-`unom` org, so the Ubuntu hosts update with plain `apt`. CI (`.gitea/workflows/deb.yml`) builds
-and publishes on every push to `main` (a rolling `<next-minor>~ciN.g<sha>` build — the base is
-derived from the latest stable tag by `scripts/ci/pf-version.sh` — to the **`canary`** apt
-distribution) and on `vX.Y.Z` tags (a clean `X.Y.Z` to the **`stable`** distribution, plus attached
-to the unified Gitea Release). The two are separate apt distributions, so a stable box never jumps
-to a canary build — see [Release Channels](https://punktfunk.unom.io/docs/channels). The repo line
-below subscribes to `stable`; swap `stable` → `canary` for the latest main builds.
+Set RUBYFUNK_APT_REPO_URL to the RubyFunk apt repository before running the guided installer.
+The stable and canary channels use separate apt distributions. CI builds canary packages
+from main and stable packages from version tags.
 
 The same workflow also publishes **`rubyfunk-web`** (the browser management console — pairing +
 status) and **`rubyfunk-client`** (the native GTK4/libadwaita Linux client). `rubyfunk-host` **Recommends**
@@ -84,8 +79,8 @@ Two things make the one package serve both Debian 13 and Ubuntu 26.04:
 
 ## Install, firewall, updates
 
-All three live on the docs pages ([Debian](https://docs.punktfunk.unom.io/docs/debian) /
-[Ubuntu](https://docs.punktfunk.unom.io/docs/ubuntu)), stated once so they cannot drift. Packager
+All three live on the docs pages ([Debian](https://github.com/gunu3371/RubyFunk/blob/main/docs-site/content/docs/(guide)/(install)/debian.mdx) /
+[Ubuntu](https://github.com/gunu3371/RubyFunk/blob/main/docs-site/content/docs/(guide)/(install)/ubuntu.mdx)), stated once so they cannot drift. Packager
 notes: the registry is public, so there is no apt auth beyond the signing key, and `stable` and
 `canary` are separate apt distributions, so a stable box never jumps to a canary build. The package
 ships ufw profiles and firewalld service definitions, neither auto-enabled — Debian ships no

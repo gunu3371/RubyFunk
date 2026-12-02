@@ -2,8 +2,7 @@
 # Build, sign, upload, and self-verify the host UPDATE MANIFEST for one channel
 # (planning: host-update-from-web-console.md §3 — the check truth the console trusts).
 #
-#   https://git.unom.io/api/packages/unom/generic/rubyfunk-update/<channel>/manifest.json
-#   https://git.unom.io/api/packages/unom/generic/rubyfunk-update/<channel>/manifest.json.sig
+# The channel's GitHub release carries manifest.json and manifest.json.sig.
 #
 # The signature is a raw 64-byte Ed25519 over the EXACT manifest bytes, base64 in the .sig —
 # the same format the plugin index uses and `pf_update_check::sig::verify_signature` checks. The
@@ -28,19 +27,15 @@
 #   AUTHENTICODE_SHA256  comma-separated signing-leaf sha256s              (required for stable)
 #   AUTHENTICODE_SUBJECT expected signing-cert subject CN — the host then  (required for stable)
 #                        demands a trusted chain (S_OK) + this subject
-#   NOTES_URL            release-notes link (git.unom.io only)             (optional)
+#   NOTES_URL            release-notes link             (optional)
 #   UPDATE_MANIFEST_KEY  PKCS#8 PEM, the Ed25519 private key               (required to sign)
 #   REQUIRE_KEY=1        missing key is a hard failure (announce/stable)   (optional)
-#   REGISTRY_TOKEN       Gitea PAT with write:package                      (required)
-#   REGISTRY / OWNER     default git.unom.io / unom
+#   RUBYFUNK_RELEASE_TOKEN        GitHub token with release write access     (required)
+#   RUBYFUNK_UPDATE_MANIFEST_TAG  existing RubyFunk feed tag                 (default: $CHANNEL)
 set -euo pipefail
 
 CHANNEL="${CHANNEL:?set CHANNEL=stable|canary}"
 VERSION="${VERSION:?set VERSION}"
-REGISTRY="${REGISTRY:-git.unom.io}"
-OWNER="${OWNER:-unom}"
-BASE="https://${REGISTRY}/api/packages/${OWNER}/generic/rubyfunk-update/${CHANNEL}"
-
 case "$CHANNEL" in stable|canary) ;; *) echo "CHANNEL must be stable or canary" >&2; exit 1 ;; esac
 if [ "$CHANNEL" = canary ] && [ -z "${CI_RUN:-}" ]; then
   echo "canary manifests need CI_RUN (the definitive newer-than axis)" >&2; exit 1
@@ -157,18 +152,30 @@ openssl pkey -in "$KEY" -pubout -out "$PUBPEM"
 openssl pkeyutl -verify -pubin -inkey "$PUBPEM" -rawin -in "$MANIFEST" -sigfile "$SIG_BIN" >/dev/null
 
 # ---- upload (manifest first, then signature) ------------------------------------------------
-: "${REGISTRY_TOKEN:?set REGISTRY_TOKEN}"
-upload() { # file url
-  curl -fsS -o /dev/null --user "enricobuehler:${REGISTRY_TOKEN}" -X DELETE "$2" 2>/dev/null || true
-  curl -fsS -o /dev/null --user "enricobuehler:${REGISTRY_TOKEN}" --upload-file "$1" "$2"
-  echo "published: $2"
+# The default tag matches pf_update_check::feed. The installer may live on another release.
+TAG="${RUBYFUNK_UPDATE_MANIFEST_TAG:-$CHANNEL}"
+[[ "$TAG" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || { echo "Invalid RubyFunk update release tag." >&2; exit 1; }
+API=https://api.github.com/repos/gunu3371/RubyFunk
+BASE="https://github.com/gunu3371/RubyFunk/releases/download/$TAG"
+AUTH=(-H "Authorization: Bearer ${RUBYFUNK_RELEASE_TOKEN:?Set RUBYFUNK_RELEASE_TOKEN}" -H "Accept: application/vnd.github+json")
+release="$(curl -q -fsS "${AUTH[@]}" "$API/releases/tags/$TAG")"
+release_id="$(jq -er '.id | numbers' <<< "$release")"
+upload() {
+  local file="$1" name="$2" asset_id
+  asset_id="$(jq -r --arg name "$name" '.assets[] | select(.name == $name) | .id' <<< "$release")"
+  if [ -n "$asset_id" ]; then
+    curl -q -fsS "${AUTH[@]}" -X DELETE "$API/releases/assets/$asset_id"
+  fi
+  curl -q -fsS "${AUTH[@]}" -H 'Content-Type: application/octet-stream' \
+    --data-binary "@$file" -o /dev/null \
+    "https://uploads.github.com/repos/gunu3371/RubyFunk/releases/$release_id/assets?name=$name"
 }
-upload "$MANIFEST" "$BASE/manifest.json"
-upload "$SIG"      "$BASE/manifest.json.sig"
 
-# ---- self-verify the LIVE feed (bytes must round-trip; -L follows the 303) ------------------
-curl -fsSL "$BASE/manifest.json" -o "$WORK/live.json"
-curl -fsSL "$BASE/manifest.json.sig" -o "$WORK/live.sig"
+upload "$MANIFEST" manifest.json
+upload "$SIG" manifest.json.sig
+
+curl -q -fsSL "$BASE/manifest.json" -o "$WORK/live.json"
+curl -q -fsSL "$BASE/manifest.json.sig" -o "$WORK/live.sig"
 cmp -s "$MANIFEST" "$WORK/live.json" || { echo "ERROR: live manifest differs from what was uploaded" >&2; exit 1; }
 cmp -s "$SIG" "$WORK/live.sig" || { echo "ERROR: live signature differs from what was uploaded" >&2; exit 1; }
 openssl pkeyutl -verify -pubin -inkey "$PUBPEM" -rawin -in "$WORK/live.json" -sigfile "$SIG_BIN" >/dev/null

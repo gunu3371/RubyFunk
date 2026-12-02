@@ -22,22 +22,15 @@
 # (not merged broken); rubyfunk-sysext-rebase.service, which the image's post-install leaves in
 # /etc with a copy of this script, then runs `update` against the new release at boot.
 #
-# Trust: SHA256SUMS carries a detached OpenPGP signature (SHA256SUMS.asc) from packages@unom.io —
-# the same key that signs our RPMs — and this script verifies it before believing a word of the
-# manifest. The checksums alone could never have done that: they live on the same registry as the
-# images they describe, so anything able to replace an image could replace its checksum too. The
-# public key is baked in below rather than fetched, because a key fetched from the thing you are
-# authenticating authenticates nothing.
-#   A signature alone still only says "we signed these bytes, once" — not which feed they were
-# signed for, nor whether they are the current ones. So the manifest also carries a `# FEED` and a
-# `# SERIAL` header INSIDE the signed bytes, and fetch_manifest refuses one whose FEED is not the
-# feed it fetched, or whose SERIAL is below the highest this box has accepted. Without both, anyone
-# who can write the registry WITHOUT the key (a leaked write:package token) copies the canary
-# manifest + images into the stable path, or puts last month's back, and every box verifies it
-# happily. The Rust updater enforces the same two rules (pf-update-check: manifest.rs, floor.rs).
+# Configure the feed in /etc/rubyfunk/sysext-feed.url and pin its public key at
+# /etc/rubyfunk/sysext-feed.gpg. The signed manifest binds each image to a feed and serial.
 set -euo pipefail
 
-REGISTRY="${RUBYFUNK_SYSEXT_REGISTRY:-https://git.unom.io/api/packages/unom/generic/rubyfunk-sysext}"
+FEED_URL="${RUBYFUNK_SYSEXT_FEED_URL:-}"
+if [ -z "$FEED_URL" ] && [ -r /etc/rubyfunk/sysext-feed.url ]; then
+  FEED_URL="$(cat /etc/rubyfunk/sysext-feed.url)"
+fi
+FEED_KEY_FILE="${RUBYFUNK_SYSEXT_PUBLIC_KEY_FILE:-/etc/rubyfunk/sysext-feed.gpg}"
 CONF=/etc/rubyfunk-sysext.conf
 EXT_DIR=/var/lib/extensions
 IMG="$EXT_DIR/rubyfunk.raw"
@@ -49,20 +42,6 @@ KEEP=/etc/rubyfunk/rubyfunk-sysext
 REBASE_UNIT=/etc/systemd/system/rubyfunk-sysext-rebase.service
 ETC_SRC=/usr/share/rubyfunk/etc
 PF_TMP="$(mktemp -d)"; trap 'rm -rf "$PF_TMP"' EXIT
-
-# The feed's signing key: rubyfunk packages <packages@unom.io>, AF245C506F4E4763. Identical to
-# packaging/rpm/RPM-GPG-KEY-rubyfunk — ONE key signs both the RPMs and this feed, so rotating it
-# means updating both copies (the rotation runbook in packaging/rpm/README.md says so, and
-# publish-sysext-feed.sh refuses to sign with any other key).
-FEED_KEY='-----BEGIN PGP PUBLIC KEY BLOCK-----
-
-mDMEai/2eRYJKwYBBAHaRw8BAQdAFxLGvh8wvzES9ylmxT4gy1i58EituotPyZwt
-z+y9rbC0JXB1bmt0ZnVuayBwYWNrYWdlcyA8cGFja2FnZXNAdW5vbS5pbz6IkAQT
-FgoAOBYhBDG6uOY81eoQ6beahK8kXFBvTkdjBQJqL/Z5AhsjBQsJCAcCBhUKCQgL
-AgQWAgMBAh4BAheAAAoJEK8kXFBvTkdj1QsBAM0sI/qUzGEbuC2Zrk36QQBrUu/9
-sy5uhYGZD6lMJ4uZAQC7W81H2gHlTDTA2Nq35HKW9IOU+Ll2c9fqa7fAIKf9Bg==
-=e4Az
------END PGP PUBLIC KEY BLOCK-----'
 
 usage() {
   sed -n 's/^#\( \|$\)//p' "$0" | sed -n '1,20p'
@@ -84,7 +63,7 @@ feed_name() {
   [ "$(channel)" = canary ] && suffix="-canary"
   echo "f$(os_version_id)$suffix"
 }
-feed_url() { echo "$REGISTRY/$(feed_name)"; }
+feed_url() { printf '%s/%s\n' "${FEED_URL%/}" "$(feed_name)"; }
 
 # The highest manifest serial ever accepted for a feed — the anti-rollback floor, kept like the
 # Rust updater's per-channel `serial_floor` (crates/core/pf-update-check/src/floor.rs).
@@ -110,26 +89,27 @@ raise_serial_floor() {
 # established forever, and the rebase unit with it.
 fetch() { curl --connect-timeout 30 --speed-limit 1024 --speed-time 60 "$@"; }
 
-# verify_manifest SUMS SIG -> 0 iff SIG is a good detached signature over SUMS by FEED_KEY.
-#   A throwaway keyring holding exactly our one key, so "good signature" and "signed by us" are the
-#   same statement — any other signer comes back NO_PUBKEY, and gpg exits non-zero.
-#   Spelled out with plain `if`s rather than `cond && action`: under `set -e` a failing test at the
-#   end of an && list is a trap that only bites on the path nobody exercises (here: a corrupt
-#   FEED_KEY), and this function must never abort the script — its whole job is to return a verdict.
+# A fresh keyring limits signature verification to the configured public keys.
 verify_manifest() {
   local home rc=1
   home="$(mktemp -d)"; chmod 700 "$home"
-  if printf '%s\n' "$FEED_KEY" | GNUPGHOME="$home" gpg --batch --quiet --import 2>/dev/null; then
+  if GNUPGHOME="$home" gpg --batch --quiet --import "$FEED_KEY_FILE" 2>/dev/null; then
     if GNUPGHOME="$home" gpg --batch --quiet --verify "$2" "$1" 2>/dev/null; then rc=0; fi
   fi
   rm -rf "$home"
   return "$rc"
 }
 
-# fetch_manifest -> download the feed's SHA256SUMS into $PF_TMP and verify its signature.
-#   Returns non-zero (having said why) rather than exiting, so `status` can report a bad feed
-#   instead of dying on it; install/update turn that into a hard stop.
+# Verify the feed signature and rollback floor before using any image in the manifest.
 fetch_manifest() {
+  case "$FEED_URL" in
+    https://*/rubyfunk-sysext|https://*/rubyfunk-sysext/) ;;
+    *) echo "Set RUBYFUNK_SYSEXT_FEED_URL to the HTTPS rubyfunk-sysext feed." >&2; return 1 ;;
+  esac
+  if [ ! -r "$FEED_KEY_FILE" ] && [ "${RUBYFUNK_SYSEXT_ALLOW_UNSIGNED:-0}" != 1 ]; then
+    echo "Install the RubyFunk feed public key at $FEED_KEY_FILE." >&2
+    return 1
+  fi
   local feed sums sig want got serial floor
   feed="$(feed_url)"
   sums="$PF_TMP/SHA256SUMS"; sig="$PF_TMP/SHA256SUMS.asc"

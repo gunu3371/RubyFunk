@@ -28,6 +28,7 @@ pub(crate) fn fresh_facts(id: &str, family: Family) -> Facts {
         desktop_sessions: true,
         sunshine_active: false,
         current_channel: None,
+        legacy_repo: false,
         installed_pf: vec![],
         missing: vec!["host".into(), "web-console".into(), "plugin-runner".into()],
         host_version: None,

@@ -97,6 +97,38 @@ pub(crate) fn prior_value(existing: &str, block: Block<'_>, key: &str) -> Option
     Some((raw != PRIOR_NONE).then_some(raw))
 }
 
+fn held_by_punktfunk(existing: &str, block: Block<'_>, key: &str) -> bool {
+    let lines: Vec<_> = existing.lines().collect();
+    let Some((start, end)) = block_span(&lines, block) else {
+        return false;
+    };
+    lines[start + 1..end].iter().any(|line| {
+        line.trim()
+            .strip_prefix("# punktfunk: previous ")
+            .is_some_and(|marker| assigns(marker, key))
+    }) || current_value(existing, block, key).is_some_and(|value| {
+        value.contains("/punktfunk-xdph-picker.sh") || value.contains("/punktfunk-xdpw-output")
+    })
+}
+
+/// Check all settings before taking a portal slot shared with Punktfunk.
+pub(crate) fn check_available(path: &Path, block: Block<'_>, keys: &[&str]) -> Result<()> {
+    if let Some(existing) = read_config(path)? {
+        for key in keys {
+            check_key(&existing, block, key)?;
+        }
+    }
+    Ok(())
+}
+
+fn check_key(existing: &str, block: Block<'_>, key: &str) -> Result<()> {
+    anyhow::ensure!(
+        !held_by_punktfunk(existing, block, key),
+        "portal setting {key} is managed by Punktfunk"
+    );
+    Ok(())
+}
+
 /// Put the recorded prior value back, or drop the key if there was none.
 /// `None` when no marker — the file is not ours.
 ///
@@ -195,13 +227,8 @@ pub(crate) fn upsert(existing: &str, block: Block<'_>, key: &str, value: &str) -
     joined
 }
 
-/// Backup the original once, the first time we touch a file we did not write.
-/// `true` means the file changed — the caller restarts the portal only then.
-///
-/// Only [`std::io::ErrorKind::NotFound`] means empty. Any other read failure (non-UTF-8
-/// included) is a refuse-to-rewrite: `upsert("")` would replace the user's file
-/// with only our block, and the backup is skipped because there is nothing to
-/// back up.
+/// Keep one original backup and report whether the portal needs to reload.
+/// Only a missing file is safe to replace with a new config.
 pub(crate) fn ensure_key(path: &Path, block: Block<'_>, key: &str, value: &str) -> Result<bool> {
     // Backup is owed on the bytes on disk, not on what decoded.
     let raw = match std::fs::read(path) {
@@ -228,6 +255,7 @@ pub(crate) fn ensure_key(path: &Path, block: Block<'_>, key: &str, value: &str) 
             .to_string(),
         None => String::new(),
     };
+    check_key(&existing, block, key)?;
     let updated = upsert(&existing, block, key, value);
     if updated == existing {
         return Ok(false);
@@ -295,12 +323,14 @@ pub(crate) fn peek(
     )
 }
 
-/// No marker → leave the file alone and report `false`. Safe to call
-/// unconditionally at teardown, including on a box we never touched.
+/// Restore a RubyFunk setting only while Punktfunk leaves its slot available.
 pub(crate) fn restore_key(path: &Path, block: Block<'_>, key: &str) -> Result<bool> {
     let Some(existing) = read_config(path)? else {
         return Ok(false);
     };
+    if held_by_punktfunk(&existing, block, key) {
+        return Ok(false);
+    }
     let Some(updated) = restore(&existing, block, key) else {
         return Ok(false);
     };
@@ -845,5 +875,18 @@ mod io_tests {
             std::fs::read_to_string(&real).expect("target created"),
             "[screencast]\n# rubyfunk: previous chooser_cmd = (none)\nchooser_cmd=cat x\n"
         );
+    }
+
+    #[test]
+    fn punktfunk_picker_is_left_in_place() {
+        let dir = Scratch::new("punktfunk");
+        let path = dir.path("config");
+        let block = Block::Ini("screencast");
+        let existing = "[screencast]\n# rubyfunk: previous chooser_type = dmenu\n# punktfunk: previous chooser_type = simple\nchooser_type=simple\nchooser_cmd=cat /run/user/1000/punktfunk-xdpw-output\n";
+        std::fs::write(&path, existing).unwrap();
+        assert!(check_available(&path, block, &["chooser_type", "chooser_cmd"]).is_err());
+        assert!(ensure_key(&path, block, "chooser_cmd", "rubyfunk-picker").is_err());
+        assert!(!restore_key(&path, block, "chooser_type").unwrap());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), existing);
     }
 }

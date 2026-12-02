@@ -17,7 +17,7 @@ use pf_l10n::tools as t;
 
 use crate::choices::{Action, Choices, Why, LAN_BIND, LOOPBACK_BIND};
 use crate::exec::{Opts, Outcome};
-use crate::facts::{Facts, Family, Nvidia, DOCS};
+use crate::facts::{docs_url, Facts, Family, Nvidia};
 use crate::seam::CommandRunner;
 use crate::ui::{columns, Reporter};
 
@@ -40,7 +40,8 @@ pub fn banner(ui: &dyn Reporter) {
     ui.blank();
     ui.line("  rubyfunk guided host installer — PREVIEW");
     ui.line(&format!(
-        "  The per-distro pages stay the documented path; this automates them. Docs: {DOCS}/install"
+        "  The per-distro pages stay the documented path; this automates them. Docs: {}",
+        docs_url("install")
     ));
     ui.line("  Re-running is safe. Ctrl-C stops between steps.");
     ui.blank();
@@ -120,7 +121,7 @@ pub fn uninstall_outro(ui: &dyn Reporter) {
     }
     ui.line(&format!(
         "{INDENT}{}",
-        t::setup_uninstall_cleanups(format!("{DOCS}/uninstall#linux-hosts"))
+        t::setup_uninstall_cleanups(docs_url("uninstall#linux-hosts"))
     ));
 }
 
@@ -150,8 +151,8 @@ pub fn verify(
         {
             ui.ok(t::setup_verify_running());
         } else {
-            ui.warn(&t::setup_verify_not_active(format!(
-                "{DOCS}/troubleshooting#the-linux-host-service-wont-start"
+            ui.warn(&t::setup_verify_not_active(docs_url(
+                "troubleshooting#the-linux-host-service-wont-start",
             )));
         }
         let listening = run
@@ -172,8 +173,8 @@ fn nvidia_warnings(ui: &dyn Reporter, facts: &Facts) {
     match facts.nvidia {
         Nvidia::Absent => {}
         Nvidia::NoDriver => ui.warn(&t::setup_nvidia_no_driver(&facts.docs_page)),
-        Nvidia::ModuleNotLoaded => ui.warn(&t::setup_nvidia_no_module(format!(
-            "{DOCS}/troubleshooting#nvidia-smi-says-it-cant-communicate-with-the-driver"
+        Nvidia::ModuleNotLoaded => ui.warn(&t::setup_nvidia_no_module(docs_url(
+            "troubleshooting#nvidia-smi-says-it-cant-communicate-with-the-driver",
         ))),
         Nvidia::Ok => {}
     }
@@ -194,7 +195,11 @@ fn next_steps(
     // This box serves nothing. Console URL and pairing belong on the host, not localhost.
     if !choices.components.host {
         ui.line(&format!("{INDENT}{}", t::setup_outro_client()));
-        ui.line(&format!("  {DOCS}/install-client · {DOCS}/pairing"));
+        ui.line(&format!(
+            "  {} · {}",
+            docs_url("install-client"),
+            docs_url("pairing")
+        ));
         ui.blank();
         return;
     }
@@ -228,9 +233,13 @@ fn next_steps(
     if choices.move_mgmt_port || facts.sunshine_active {
         ui.line(&format!(
             "{INDENT}{}",
-            t::setup_outro_sunshine(format!("{DOCS}/switching-from-sunshine"))
+            t::setup_outro_sunshine(docs_url("switching-from-sunshine"))
         ));
     }
-    ui.line(&format!("  {DOCS}/troubleshooting · {}", facts.docs_page));
+    ui.line(&format!(
+        "  {} · {}",
+        docs_url("troubleshooting"),
+        facts.docs_page
+    ));
     ui.blank();
 }

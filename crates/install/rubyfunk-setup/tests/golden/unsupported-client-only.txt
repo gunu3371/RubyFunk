@@ -1,11 +1,11 @@
-==> Detected voidlinux → flatpak (guide: https://docs.punktfunk.unom.io/docs/install)
+==> Detected voidlinux → flatpak (guide: https://github.com/gunu3371/RubyFunk/blob/main/docs-site/content/docs/(guide)/(install)/install.mdx)
 ==> Choices (nothing below has run yet)
   Channel: stable
 ==> Installing: client (stable channel)
-  + flatpak install --user -y https://flatpak.unom.io/io.github.gunu3371.rubyfunk.flatpakref
+  + flatpak install --user -y "${RUBYFUNK_FLATPAK_REPO_URL:?Set RUBYFUNK_FLATPAK_REPO_URL to the RubyFunk Flatpak repository}/io.github.gunu3371.rubyfunk.flatpakref"
 ==> Checking
 
   Done. Next: let a device in.
   Open RubyFunk on this device and pick your host — then approve this device in that host's web console.
-  https://docs.punktfunk.unom.io/docs/install-client · https://docs.punktfunk.unom.io/docs/pairing
+  https://github.com/gunu3371/RubyFunk/blob/main/docs-site/content/docs/(guide)/(clients)/install-client.md · https://github.com/gunu3371/RubyFunk/blob/main/docs-site/content/docs/(guide)/(clients)/pairing.md
 

@@ -5,7 +5,7 @@ A [Decky Loader](https://decky.xyz/) plugin that adds a RubyFunk panel to the Qu
 **It is a launcher, not a client.** It decodes nothing, browses no library and holds no settings —
 the Rust client does all of that. The plugin's whole job is to start it *the right way* so gamescope
 fullscreens and focuses it. Setup and use are
-[the docs site](https://docs.punktfunk.unom.io/docs/steam-deck)'s; this file is the mechanisms,
+[the docs site](https://github.com/gunu3371/RubyFunk/tree/main/clients/decky)'s; this file is the mechanisms,
 because none of them are obvious and all of them were expensive.
 
 ## Why the launch goes through Steam

@@ -1065,10 +1065,9 @@ fn ensure_xdpw_config() -> Result<()> {
     Ok(())
 }
 
-/// Only the two keys we own, in place. A full-file write would wipe the user's
-/// other xdpw settings. `true` when the file changed.
+/// Check both settings before borrowing the shared chooser slot.
 fn take_chooser(path: &std::path::Path) -> Result<bool> {
-    // Read before the edit: once taken, the file holds ours and marks theirs as prior.
+    crate::portal_config::check_available(path, XDPW_BLOCK, &["chooser_type", "chooser_cmd"])?;
     let cmd = chooser_cmd(&chooser_fallback(path));
     let mut changed = crate::portal_config::ensure_key(path, XDPW_BLOCK, "chooser_type", "simple")?;
     changed |= crate::portal_config::ensure_key(path, XDPW_BLOCK, "chooser_cmd", &cmd)?;
@@ -1092,10 +1091,15 @@ pub(crate) fn restore_chooser_on_shutdown() {
     restart_xdpw();
 }
 
-/// Undo [`take_chooser`]. `true` when the file changed.
+/// Restore both settings only while the shared chooser slot is available.
 fn give_back_chooser(path: &std::path::Path) -> bool {
+    let keys = ["chooser_type", "chooser_cmd"];
+    if let Err(error) = crate::portal_config::check_available(path, XDPW_BLOCK, &keys) {
+        tracing::warn!(path = %path.display(), %error, "previous xdpw chooser not restored");
+        return false;
+    }
     let mut changed = false;
-    for key in ["chooser_type", "chooser_cmd"] {
+    for key in keys {
         match crate::portal_config::restore_key(path, XDPW_BLOCK, key) {
             Ok(c) => changed |= c,
             Err(e) => tracing::warn!(path = %path.display(), key, error = %format!("{e:#}"),

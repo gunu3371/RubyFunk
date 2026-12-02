@@ -42,7 +42,7 @@ fn fresh(id: &str, family: Family) -> Facts {
         },
         family,
         omarchy: id == "omarchy",
-        docs_page: format!("https://docs.punktfunk.unom.io/docs/{docs}"),
+        docs_page: rubyfunk_setup::facts::docs_url(docs),
         host_punt: None,
         has_flatpak_client: false,
         legacy_flatpak_client: false,
@@ -53,6 +53,7 @@ fn fresh(id: &str, family: Family) -> Facts {
         desktop_sessions: true,
         sunshine_active: false,
         current_channel: None,
+        legacy_repo: false,
         installed_pf: vec![],
         missing: vec!["host".into(), "web-console".into(), "plugin-runner".into()],
         host_version: None,
@@ -248,7 +249,8 @@ fn trap_a_deck_switch_moves_the_branch_before_the_build() {
     assert!(
         !rerun
             .iter()
-            .any(|c| c.contains("checkout") || c.contains("merge")),
+            .any(|c| c.starts_with("git -C ~/rubyfunk checkout ")
+                || c.starts_with("git -C ~/rubyfunk merge ")),
         "a bare re-run moved a canary Deck: {rerun:?}"
     );
     for (from, to, branch) in [
@@ -265,6 +267,7 @@ fn trap_a_deck_switch_moves_the_branch_before_the_build() {
                 .position(|c| c.contains(needle))
                 .unwrap_or_else(|| panic!("{needle} missing: {cmds:?}"))
         };
+        assert!(at("remote get-url origin") < at("fetch origin"));
         assert!(at("fetch origin") < at(&format!("checkout {branch}")));
         assert!(
             at(&format!("checkout {branch}")) < at(&format!("merge --ff-only origin/{branch}"))
@@ -829,15 +832,37 @@ fn trap_a_hand_off_never_skips_the_mgmt_port_move() {
     }
 }
 
-/// A re-run is documented as safe, and `git clone` into an existing tree is a hard failure.
 #[test]
-fn trap_the_steamos_clone_tolerates_a_tree_that_is_already_there() {
+fn a_rerun_migrates_the_legacy_debian_repo_before_updating() {
+    let mut facts = installed("debian", Family::Apt, Channel::Stable);
+    facts.legacy_repo = true;
+    let commands = plan_for(&facts, &pins()).commands();
+    let position = |needle: &str| commands.iter().position(|c| c.contains(needle)).unwrap();
+    assert!(position("RUBYFUNK_APT_REPO_URL") < position("sudo apt update"));
+    assert!(position("sudo apt update") < position("sudo apt install"));
+}
+
+/// Reuse an existing checkout only after validating its origin.
+#[test]
+fn trap_the_steamos_clone_validates_an_existing_tree() {
     let cmds = plan_for(&fresh("steamos", Family::Steamos), &pins()).commands();
     let clone = cmds
         .iter()
         .find(|c| c.contains("git clone"))
         .expect("the clone command");
-    assert!(clone.starts_with("[ -d ~/rubyfunk/.git ] ||"), "{clone}");
+    assert!(
+        clone.starts_with("if [ -e ~/rubyfunk/.git ]; then "),
+        "{clone}"
+    );
+    assert!(clone.contains("remote get-url origin"), "{clone}");
+    assert!(
+        clone.contains("https://github.com/gunu3371/RubyFunk.git"),
+        "{clone}"
+    );
+    assert!(
+        clone.contains("; else git clone --branch stable "),
+        "{clone}"
+    );
 }
 
 /// The progress line captures the build's output, so the wait is announced before the script

@@ -379,10 +379,10 @@ install -Dm0644 scripts/60-rubyfunk-dualsense.conf %{buildroot}%{_datadir}/wirep
 # redefine which profile the DualSense resolves to. Complements the WirePlumber policy above
 # rather than overlapping it — that one governs how the card's nodes BEHAVE, this one governs
 # which nodes exist. See scripts/alsa-ucm2/ for the mechanism.
-install -Dm0644 scripts/alsa-ucm2/USB-Audio/conf.d/054c-0ce6.conf \
-  %{buildroot}%{_datadir}/alsa/ucm2/USB-Audio/conf.d/054c-0ce6.conf
-install -Dm0644 scripts/alsa-ucm2/USB-Audio/conf.d/054c-0df2.conf \
-  %{buildroot}%{_datadir}/alsa/ucm2/USB-Audio/conf.d/054c-0df2.conf
+install -Dm0644 packaging/linux/alsa-ucm2/USB-Audio/conf.d/054c-0ce6-rubyfunk.conf \
+  %{buildroot}%{_datadir}/alsa/ucm2/USB-Audio/conf.d/054c-0ce6-rubyfunk.conf
+install -Dm0644 packaging/linux/alsa-ucm2/USB-Audio/conf.d/054c-0df2-rubyfunk.conf \
+  %{buildroot}%{_datadir}/alsa/ucm2/USB-Audio/conf.d/054c-0df2-rubyfunk.conf
 install -Dm0644 scripts/alsa-ucm2/USB-Audio/RubyFunk/DualSense-PS5-Haptic.conf \
   %{buildroot}%{_datadir}/alsa/ucm2/USB-Audio/RubyFunk/DualSense-PS5-Haptic.conf
 install -Dm0644 scripts/alsa-ucm2/USB-Audio/RubyFunk/DualSense-PS5-Haptic-HiFi.conf \
@@ -699,8 +699,8 @@ install -Dm0755 "$(command -v bun)" %{buildroot}%{_libexecdir}/rubyfunk-bun/bun
 # USB-Audio/conf.d nor USB-Audio/RubyFunk, so owning them collides with nothing.
 %dir %{_datadir}/alsa/ucm2/USB-Audio/conf.d
 %dir %{_datadir}/alsa/ucm2/USB-Audio/RubyFunk
-%{_datadir}/alsa/ucm2/USB-Audio/conf.d/054c-0ce6.conf
-%{_datadir}/alsa/ucm2/USB-Audio/conf.d/054c-0df2.conf
+%{_datadir}/alsa/ucm2/USB-Audio/conf.d/054c-0ce6-rubyfunk.conf
+%{_datadir}/alsa/ucm2/USB-Audio/conf.d/054c-0df2-rubyfunk.conf
 %{_datadir}/alsa/ucm2/USB-Audio/RubyFunk/DualSense-PS5-Haptic.conf
 %{_datadir}/alsa/ucm2/USB-Audio/RubyFunk/DualSense-PS5-Haptic-HiFi.conf
 %dir %{_libexecdir}/rubyfunk

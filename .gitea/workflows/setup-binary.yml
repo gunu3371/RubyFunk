@@ -22,6 +22,7 @@ on:
       - crates/host/pf-host-config/**
       - crates/host/pf-paths/**
       - packaging/platforms.json
+      - scripts/install.sh
       - Cargo.lock
       - .gitea/workflows/setup-binary.yml
   pull_request:
@@ -31,14 +32,13 @@ on:
       - crates/host/pf-host-config/**
       - crates/host/pf-paths/**
       - packaging/platforms.json
+      - scripts/install.sh
       - Cargo.lock
       - .gitea/workflows/setup-binary.yml
   workflow_dispatch:
 
 env:
-  REGISTRY: git.unom.io
-  OWNER: unom
-  PKG: rubyfunk-setup
+  RUBYFUNK_REPO_URL: ${{ vars.RUBYFUNK_REPO_URL }}
 
 jobs:
   build:
@@ -160,14 +160,16 @@ jobs:
             | grep -q 'sudo apt install -y rubyfunk-host rubyfunk-web rubyfunk-scripting'
 
   publish:
-    name: publish to the generic registry
+    name: publish to GitHub Releases
     needs: build
-    if: github.event_name != 'pull_request'
+    if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-24.04
     container:
-      image: 192.168.1.58:5010/rubyfunk-rust-ci:latest
+      image: debian:trixie
     timeout-minutes: 15
     steps:
+      - name: Install the GitHub CLI
+        run: apt-get update -qq && apt-get install -y -qq --no-install-recommends ca-certificates gh nodejs
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -185,30 +187,27 @@ jobs:
           fail-on-cache-miss: true
       - name: Publish
         env:
-          REGISTRY_TOKEN: ${{ secrets.REGISTRY_TOKEN }}
+          GH_PROMPT_DISABLED: "1"
+          GH_TOKEN: ${{ secrets.RUBYFUNK_RELEASE_TOKEN }}
         run: |
           set -eu
-          VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
-          BASE="https://${REGISTRY}/api/packages/${OWNER}/generic/${PKG}"
-          # The versioned path is immutable (409 on a repeat is fine); the `latest` alias is
-          # what the stub fetches, so it is deleted and re-uploaded.
-          for f in rubyfunk-setup_x86_64 rubyfunk-setup_x86_64.sha256 \
-                   rubyfunk-setup_aarch64 rubyfunk-setup_aarch64.sha256; do
-            code=$(curl -sS -o /dev/null -w '%{http_code}' \
-              --user "enricobuehler:${REGISTRY_TOKEN}" \
-              --upload-file "$f" "$BASE/$VERSION/$f")
-            case "$code" in
-              2*) echo "published ($code): $VERSION/$f" ;;
-              409) echo "already published (409, immutable): $VERSION/$f" ;;
-              *) echo "::error::upload failed (HTTP $code): $VERSION/$f"; exit 1 ;;
-            esac
-            curl -fsS -o /dev/null --user "enricobuehler:${REGISTRY_TOKEN}" \
-              -X DELETE "$BASE/latest/$f" 2>/dev/null || true
-            code=$(curl -sS -o /dev/null -w '%{http_code}' \
-              --user "enricobuehler:${REGISTRY_TOKEN}" \
-              --upload-file "$f" "$BASE/latest/$f")
-            case "$code" in
-              2*) echo "published ($code): latest/$f" ;;
-              *) echo "::error::alias upload failed (HTTP $code): latest/$f"; exit 1 ;;
-            esac
-          done
+          : "${GH_TOKEN:?Set RUBYFUNK_RELEASE_TOKEN}"
+          REPO_URL="${RUBYFUNK_REPO_URL:-https://github.com/gunu3371/RubyFunk}"
+          REPO_URL="${REPO_URL%/}"
+          REPO_URL="${REPO_URL%.git}"
+          case "$REPO_URL" in
+            https://github.com/*/*) REPO="${REPO_URL#https://}" ;;
+            *) echo "Set RUBYFUNK_REPO_URL to a GitHub repository." >&2; exit 1 ;;
+          esac
+          case "$GITHUB_REF" in
+            refs/tags/v*) TAG="setup-${GITHUB_REF_NAME#v}"; TARGET="$GITHUB_SHA" ;;
+            *) TAG=setup-latest; TARGET=main ;;
+          esac
+          if ! gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
+            gh release create "$TAG" --repo "$REPO" --target "$TARGET" \
+              --title "RubyFunk installer ($TAG)" --notes "Linux installer binaries and SHA-256 checksums." \
+              --prerelease --latest=false
+          fi
+          gh release upload "$TAG" --repo "$REPO" --clobber \
+            rubyfunk-setup_x86_64 rubyfunk-setup_x86_64.sha256 \
+            rubyfunk-setup_aarch64 rubyfunk-setup_aarch64.sha256

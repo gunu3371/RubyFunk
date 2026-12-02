@@ -18,11 +18,11 @@
 #              set by a stream started from a Steam game's page          (optional)
 #   PF_AS      profile id to play as, for this stream only               (optional)
 #   PF_BROWSE  non-empty = open the client's console home instead of streaming
-#   PF_APPID   flatpak app id                        (default io.github.gunu3371.rubyfunk)
+#   RUBYFUNK_APPID   flatpak app id                        (default io.github.gunu3371.rubyfunk)
 #   PF_FLATPAK override the flatpak binary path      (default: `flatpak` on PATH)
 #   PF_CLIENT_BIN  absolute path of a NATIVE client  (optional; set by the plugin when it
 #                  resolved a non-flatpak install — then the client is run directly and
-#                  PF_APPID/PF_FLATPAK are unused)
+#                  RUBYFUNK_APPID/PF_FLATPAK are unused)
 #   PF_LOCAL   non-empty = a title of this device's own library: exec `$PF_HOST_BIN play`,
 #              which asks the host what to run from Steam's SteamGameId
 #   PF_HOST_BIN    absolute path of this device's rubyfunk-host  (required with PF_LOCAL)
@@ -49,10 +49,10 @@ if [ -n "${PF_LOCAL:-}" ]; then
     [ -n "${LD_PRELOAD+x}" ] && export PF_STEAM_LD_PRELOAD="$LD_PRELOAD"
 fi
 
-APPID="${PF_APPID:-io.github.gunu3371.rubyfunk}"
+APPID="${RUBYFUNK_APPID:-io.github.gunu3371.rubyfunk}"
 FLATPAK="${PF_FLATPAK:-flatpak}"
 # A Deck still on the CamelCase id runs that until its next client update rebases it.
-if [ -z "${PF_LOCAL:-}" ] && [ -z "${PF_APPID:-}" ] && [ -z "${PF_CLIENT_BIN:-}" ] \
+if [ -z "${PF_LOCAL:-}" ] && [ -z "${RUBYFUNK_APPID:-}" ] && [ -z "${PF_CLIENT_BIN:-}" ] \
     && ! "$FLATPAK" info "$APPID" >/dev/null 2>&1 \
     && "$FLATPAK" info io.github.gunu3371.RubyFunk >/dev/null 2>&1; then
     APPID=io.github.gunu3371.RubyFunk

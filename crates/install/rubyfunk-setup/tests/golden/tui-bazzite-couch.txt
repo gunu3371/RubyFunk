@@ -1,6 +1,6 @@
 │
 ◆  RubyFunk setup  ·  Bazzite 43 · sysext
-│  https://docs.punktfunk.unom.io/docs/bazzite
+│  https://github.com/gunu3371/RubyFunk/blob/main/docs-site/content/docs/(guide)/(install)/bazzite.m
 │
 │  ▸ Install now with these settings
 │  ──────────────────────────────────────────────────────────

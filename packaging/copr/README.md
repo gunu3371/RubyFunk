@@ -1,6 +1,6 @@
 # COPR build-from-SCM settings
 
-COPR builds the RPM from this git repo (no manual SRPM upload). Configure the project
+COPR builds the RPM from the [RubyFunk repository](https://github.com/gunu3371/RubyFunk). Configure the project
 once in the COPR web UI (or with `copr-cli`):
 
 **Project → New Build → SCM**

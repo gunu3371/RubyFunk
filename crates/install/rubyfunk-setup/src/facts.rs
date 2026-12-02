@@ -11,7 +11,28 @@ use serde::{Deserialize, Serialize};
 
 use crate::seam::{BasePaths, CommandRunner, Env};
 
+// The Windows installer uses the hosted guide.
 pub const DOCS: &str = "https://docs.punktfunk.unom.io/docs";
+
+/// Link to a guide in the RubyFunk source tree.
+pub fn docs_url(page: &str) -> String {
+    let root = "https://github.com/gunu3371/RubyFunk/blob/main/docs-site/content/docs";
+    let (name, anchor) = page.split_once('#').unwrap_or((page, ""));
+    let file = match name {
+        "install-client" | "pairing" => format!("(guide)/(clients)/{name}.md"),
+        "channels" | "uninstall" => format!("(guide)/(maintain)/{name}.md"),
+        "troubleshooting" => format!("(guide)/(troubleshooting)/{name}.md"),
+        "ports" => format!("(reference)/{name}.mdx"),
+        "developers/build-from-source" => format!("{name}.md"),
+        "requirements" | "switching-from-sunshine" => format!("(guide)/(install)/{name}.md"),
+        _ => format!("(guide)/(install)/{name}.mdx"),
+    };
+    if anchor.is_empty() {
+        format!("{root}/{file}")
+    } else {
+        format!("{root}/{file}#{anchor}")
+    }
+}
 
 /// User-scope client id when the family has no native package.
 pub const FLATPAK_APP: &str = "io.github.gunu3371.rubyfunk";
@@ -128,11 +149,11 @@ impl Punt {
     pub fn message(&self) -> String {
         use pf_l10n::tools as t;
         match self {
-            Punt::NotLinux => t::setup_punt_not_linux(format!("{DOCS}/windows-host")),
-            Punt::NoOsRelease => t::setup_punt_no_os_release(format!("{DOCS}/install")),
-            Punt::NixOs => t::setup_punt_nixos(format!("{DOCS}/nixos")),
+            Punt::NotLinux => t::setup_punt_not_linux(docs_url("windows-host")),
+            Punt::NoOsRelease => t::setup_punt_no_os_release(docs_url("install")),
+            Punt::NixOs => t::setup_punt_nixos(docs_url("nixos")),
             Punt::Unsupported(pretty) => {
-                t::setup_punt_unsupported(pretty, format!("{DOCS}/developers/build-from-source"))
+                t::setup_punt_unsupported(pretty, docs_url("developers/build-from-source"))
             }
         }
     }
@@ -166,19 +187,19 @@ impl Floor {
             FloorCause::DebianOld(version) => t::setup_floor_debian(
                 version,
                 crate::platform::floor("debian"),
-                format!("{DOCS}/developers/build-from-source"),
+                docs_url("developers/build-from-source"),
             ),
             FloorCause::UbuntuOld(version) => t::setup_floor_ubuntu(
                 version,
-                format!("{DOCS}/requirements#the-floor-for-a-working-host"),
+                docs_url("requirements#the-floor-for-a-working-host"),
                 crate::platform::floor("debian"),
             ),
             FloorCause::MintOld(version) => t::setup_floor_mint(
                 version,
-                format!("{DOCS}/requirements#cinnamon-linux-mint-and-lmde"),
+                docs_url("requirements#cinnamon-linux-mint-and-lmde"),
             ),
             FloorCause::FedoraNoGroup(version) => {
-                t::setup_floor_fedora(version, format!("{DOCS}/developers/build-from-source"))
+                t::setup_floor_fedora(version, docs_url("developers/build-from-source"))
             }
         }
     }
@@ -253,6 +274,7 @@ pub struct Facts {
     pub desktop_sessions: bool,
     pub sunshine_active: bool,
     pub current_channel: Option<Channel>,
+    pub legacy_repo: bool,
     pub installed_pf: Vec<String>,
     /// Labels from `BINARIES` that are not on `PATH`.
     pub missing: Vec<String>,
@@ -315,7 +337,7 @@ impl Facts {
         Ok(Facts {
             family,
             omarchy,
-            docs_page: format!("{DOCS}/{page}"),
+            docs_page: docs_url(page),
             host_punt,
             rpm_group,
             floor,
@@ -330,6 +352,7 @@ impl Facts {
             desktop_sessions: desktop_sessions(paths),
             sunshine_active: sunshine_active(run),
             current_channel: crate::platform::backend(family).current_channel(paths, run),
+            legacy_repo: crate::platform::legacy_repo(family, paths),
             installed_pf: crate::platform::backend(family).installed_pf(run),
             missing,
             host_version: run.first_line("rubyfunk-host", &["--version"]),

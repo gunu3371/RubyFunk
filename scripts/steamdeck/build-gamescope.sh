@@ -27,7 +27,7 @@ ok()   { printf '\033[1;32m  ok\033[0m %s\n' "$*"; }
 warn() { printf '\033[1;33m  !!\033[0m %s\n' "$*" >&2; }
 
 SRC="${RUBYFUNK_SRC:-$HOME/rubyfunk}"
-BOX="${RUBYFUNK_BOX:-pf2}"
+BOX="${RUBYFUNK_BOX:-rf2}"
 GS_BIN="$HOME/.local/bin/rubyfunk-gamescope"
 STAMP="$HOME/.local/share/rubyfunk/gamescope.stamp"
 HOST_ENV="$HOME/.config/rubyfunk/host.env"

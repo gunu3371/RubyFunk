@@ -214,8 +214,10 @@ package_rubyfunk-host() {
   # is replaced — no `conflicts=`, no `backup=`. Complements the WirePlumber rules above rather
   # than overlapping them: those hold the device open and keep it off the graph-driver election,
   # this decides which sinks the card offers at all. See scripts/alsa-ucm2/.
-  for f in USB-Audio/conf.d/054c-0ce6.conf USB-Audio/conf.d/054c-0df2.conf \
-           USB-Audio/RubyFunk/DualSense-PS5-Haptic.conf \
+  for f in USB-Audio/conf.d/054c-0ce6-rubyfunk.conf USB-Audio/conf.d/054c-0df2-rubyfunk.conf; do
+    install -Dm0644 "$R/packaging/linux/alsa-ucm2/$f" "$pkgdir/usr/share/alsa/ucm2/$f"
+  done
+  for f in USB-Audio/RubyFunk/DualSense-PS5-Haptic.conf \
            USB-Audio/RubyFunk/DualSense-PS5-Haptic-HiFi.conf; do
     install -Dm0644 "$R/scripts/alsa-ucm2/$f" "$pkgdir/usr/share/alsa/ucm2/$f"
   done

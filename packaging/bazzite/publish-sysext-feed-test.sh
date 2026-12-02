@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 # Runs publish-sysext-feed.sh against a fake registry (a curl shim on PATH) with throwaway keys
-# as FEED_KEY, and checks that only a live manifest those keys signed for the feed is carried or
+# as the trusted keyring, and checks that only a live manifest those keys signed for the feed is carried or
 # re-signed. Needs gpg and GNU sed/coreutils: bash packaging/bazzite/publish-sysext-feed-test.sh
 set -euo pipefail
 SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 T="$(mktemp -d)"; trap 'gpgconf --kill gpg-agent 2>/dev/null; rm -rf "$T"' EXIT
 export GNUPGHOME="$T/gnupg"; mkdir -m 700 "$GNUPGHOME"
-mkdir "$T/pkg" "$T/bin" "$T/reg"
+mkdir "$T/bin" "$T/reg"
 REG="$T/reg"
 
 gen() { # gen <name>: a new signing key's fingerprint
@@ -16,10 +16,10 @@ gen() { # gen <name>: a new signing key's fingerprint
 }
 K1="$(gen signing)"
 PRIV="$(gpg --batch --pinentry-mode loopback --passphrase '' --armor --export-secret-keys)"
-# The key before a rotation: still listed in FEED_KEY, after the signing key.
+# The key before a rotation: still listed in the keyring, after the signing key.
 K0="$(gen retired)"
-cp "$SRC/publish-sysext-feed.sh" "$T/pkg/"
-printf "FEED_KEY='%s'\n" "$(gpg --batch --armor --export)" > "$T/pkg/rubyfunk-sysext.sh"
+gpg --batch --armor --export "$K1" > "$T/feed.gpg"
+gpg --batch --armor --export "$K0" >> "$T/feed.gpg"
 printf 'image' > "$T/rubyfunk-2.0.0-x86-64.raw"
 
 # GET serves $REG/<name>, 404 when absent; DELETE and uploads are logged to $REG/calls.
@@ -59,8 +59,10 @@ serve() { # serve <feed> <lines…>: a live manifest bound to <feed>, signed by 
 run() { # run <publisher args…>: exit code in $rc, output in $T/out
   rm -f "$REG/calls" "$REG"/put-*
   rc=0
-  PATH="$T/bin:$PATH" REG="$REG" TOKEN=t RPM_GPG_PRIVATE_KEY="$PRIV" \
-    bash "$T/pkg/publish-sysext-feed.sh" "$@" > "$T/out" 2>&1 || rc=$?
+  PATH="$T/bin:$PATH" REG="$REG" RUBYFUNK_SYSEXT_FEED_URL=https://feed.example/rubyfunk-sysext \
+    RUBYFUNK_SYSEXT_FEED_USER=test RUBYFUNK_SYSEXT_FEED_TOKEN=t \
+    RUBYFUNK_SYSEXT_PUBLIC_KEY_FILE="$T/feed.gpg" RUBYFUNK_SYSEXT_SIGNING_KEY="$PRIV" \
+    bash "$SRC/publish-sysext-feed.sh" "$@" > "$T/out" 2>&1 || rc=$?
 }
 fail() { echo "FAIL: $*" >&2; cat "$T/out" >&2; exit 1; }
 refused() { if [ "$rc" = 0 ] || [ -e "$REG/calls" ]; then fail "$1 was not refused before any upload"; fi; }

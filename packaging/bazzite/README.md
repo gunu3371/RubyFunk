@@ -3,16 +3,17 @@
 The packager/ops view of the Bazzite (Fedora Atomic) target: which install path to ship, how each
 one is built and updated, and the gotchas of layered/bootc hosts. **Setting a host up** — udev and
 the `input` group, `host.env`, the service, the firewall, streaming the KDE desktop, verifying —
-is the docs' job: follow **[docs.rubyfunk.unom.io/docs/bazzite](https://docs.punktfunk.unom.io/docs/bazzite)**
-(firewall specifics are on [Fedora §4](https://docs.punktfunk.unom.io/docs/fedora), same firewalld
+is the docs' job: follow **[RubyFunk Bazzite guide](https://github.com/gunu3371/RubyFunk/blob/main/docs-site/content/docs/(guide)/(install)/bazzite.mdx)**
+(firewall specifics are on [Fedora §4](https://github.com/gunu3371/RubyFunk/blob/main/docs-site/content/docs/(guide)/(install)/fedora.mdx), same firewalld
 service definitions). Nothing here duplicates those pages. For the higher-level packaging
 rationale ("why not Flatpak", the build), see [`../README.md`](../README.md).
 
-> ⚠️ **COPR note (Path C only).** The legacy layering path's commands reference a COPR project
-> named `enricobuehler/rubyfunk` that is operator-run and may not be published (see
-> `packaging/copr/README.md`); layer from the **Gitea RPM registry** instead (`../rpm/README.md`,
-> the repo file `https://git.unom.io/api/packages/unom/rpm/bazzite.repo`) — it's what CI
-> actually publishes to. Paths A (sysext) and B (bootc) don't involve the COPR at all.
+For signed image installs, put the RubyFunk HTTPS feed URL ending in /rubyfunk-sysext in
+/etc/rubyfunk/sysext-feed.url and install its independently distributed public key at
+/etc/rubyfunk/sysext-feed.gpg. These files also serve automatic updates after an OS rebase.
+RUBYFUNK_SYSEXT_FEED_URL and RUBYFUNK_SYSEXT_PUBLIC_KEY_FILE override them for one invocation.
+The publisher uses that feed URL and public key file together with RUBYFUNK_SYSEXT_SIGNING_KEY,
+RUBYFUNK_SYSEXT_FEED_USER, and RUBYFUNK_SYSEXT_FEED_TOKEN.
 
 ## 1. Choose an install path
 
@@ -33,14 +34,11 @@ Atomic maintainers ship via [fedora-sysexts](https://fedora-sysexts.github.io/).
 ### Path A — systemd-sysext (recommended)
 
 Install, day-2 commands, channel switching, rollback, feed-signature refusals and the
-major-rebase behavior are all on the [docs page](https://docs.punktfunk.unom.io/docs/bazzite) —
+major-rebase behavior are all on the [docs page](https://github.com/gunu3371/RubyFunk/blob/main/docs-site/content/docs/(guide)/(install)/bazzite.mdx) —
 that's the walkthrough to hand a user. Packager-side facts:
 
-- CI (`.gitea/workflows/rpm.yml`) builds the image per Fedora major and publishes it to the feed
-  `…/packages/unom/generic/rubyfunk-sysext/f<ver>[-canary]/` — `SHA256SUMS` plus a detached
-  OpenPGP signature from `packages@unom.io` (`AF245C506F4E4763`, the RPM signing key). The public
-  key is baked into `rubyfunk-sysext.sh`; the script refuses a feed it can't verify
-  (`RUBYFUNK_SYSEXT_ALLOW_UNSIGNED=1` is the documented escape hatch for pre-signing feeds).
+- CI builds an image for each supported Fedora major. The RubyFunk feed serves those images,
+  SHA256SUMS, and its detached OpenPGP signature under f<ver> or f<ver>-canary.
 - `SHA256SUMS` opens with `# FEED <name>` and `# SERIAL <unix-ts>` **inside the signed bytes**, so
   the signature says which feed and which publish it covers — a write:package token without the
   signing key can otherwise copy a canary manifest into the stable path, or put last month's back,
@@ -48,7 +46,7 @@ that's the walkthrough to hand a user. Packager-side facts:
   bound to a different feed, or whose serial is below the highest it has accepted (persisted per
   feed in `/var/lib/extensions/.rubyfunk.serial-floor`, which survives `remove` on purpose).
   `publish-sysext-feed.sh` stamps both on every publish. It carries image lines and the serial
-  only from a live manifest that verifies against `FEED_KEY` and names the same feed, and stops
+  only from a live manifest that verifies against the configured key and names the same feed, and stops
   on any other, so a registry token alone can't get a line signed.
 - The image embeds `ID=fedora` + `VERSION_ID` (matched through Bazzite's `ID_LIKE`), so after a
   major rebase the old image is refused instead of merging soname-broken binaries; feeds exist
@@ -96,9 +94,8 @@ rpm-ostree install \
   https://mirrors.rpmfusion.org/free/fedora/rpmfusion-free-release-$(rpm -E %fedora).noarch.rpm \
   https://mirrors.rpmfusion.org/nonfree/fedora/rpmfusion-nonfree-release-$(rpm -E %fedora).noarch.rpm
 
-# 2. Enable the rubyfunk COPR repo  ⚠️ requires the COPR to be published (see callout above)
-sudo wget -O /etc/yum.repos.d/_copr_rubyfunk.repo \
-  https://copr.fedorainfracloud.org/coprs/enricobuehler/punktfunk/repo/fedora-$(rpm -E %fedora)/
+# 2. Install the .repo file from your RubyFunk RPM repository.
+sudo install -m 0644 "$RUBYFUNK_RPM_REPO_FILE" /etc/yum.repos.d/rubyfunk.repo
 
 # 3. Layer rubyfunk and reboot to activate the new deployment.
 rpm-ostree install rubyfunk
@@ -152,7 +149,7 @@ sudo bash packaging/bazzite/update-rubyfunk.sh --reboot
 ## First-run setup and gotchas
 
 The walkthrough — udev and group, `host.env`, the service, the firewall, verifying — is on the
-[Bazzite docs page](https://docs.punktfunk.unom.io/docs/bazzite). Two things that bite here and
+[Bazzite docs page](https://github.com/gunu3371/RubyFunk/blob/main/docs-site/content/docs/(guide)/(install)/bazzite.mdx). Two things that bite here and
 nowhere else:
 
 - **Use `ujust add-user-to-input-group`, not `usermod -aG input`.** Bazzite is atomic; the plain

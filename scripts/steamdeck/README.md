@@ -17,7 +17,7 @@ SteamOS 3 is an **immutable, read-only Arch** base:
 - The host needs **unsandboxed** `/dev/uinput` + `/dev/uhid`, PipeWire, the compositor, and VAAPI — so
   Flatpak (the normal Deck app channel) doesn't fit. Flatpak/Decky are for the *client*.
 
-So the host is built **natively inside a Debian-trixie distrobox** (`pf2`), chosen because its
+So the host is built **natively inside a Debian-trixie distrobox** (`rf2`), chosen because its
 glibc ABI matches SteamOS's — the resulting binary runs **natively on SteamOS** (the container
 is only the build environment; `rubyfunk-host` is launched directly, not via `distrobox enter`). A
 rebuild always matches the running OS. Encode is **VAAPI** on the Deck's AMD GPU (NVENC on NVIDIA),
@@ -35,13 +35,13 @@ per-release artifact signing/hosting; the from-source path would stay as the dev
 The web console is the one part that stays in the container at runtime: it's a Nitro **`bun`**
 build (`bun` both builds **and runs** it — the bun-preset output uses `Bun.serve` with TLS,
 serving HTTPS (HTTP/1.1 over TLS) with the host's identity cert), so its service does
-`distrobox enter pf2 -- … bun .output/server/index.mjs`. `bun` is provisioned in the container.
+`distrobox enter rf2 -- … bun .output/server/index.mjs`. `bun` is provisioned in the container.
 
 ## Scripts
 
 | Script | What it does |
 |--------|--------------|
-| `install.sh` | Idempotent installer: ensure the `pf2` distrobox + toolchain → build host + web + **plugin runner** → write config → build the **HDR gamescope** below → tune sysctl + udev + `vhci-hcd` + `input` group and **register it on SteamOS's atomic-update keep list** (sudo) → install + start `rubyfunk-host` / `rubyfunk-web` systemd **user** services with linger, plus the **rebuild check** below. |
+| `install.sh` | Idempotent installer: ensure the `rf2` distrobox + toolchain → build host + web + **plugin runner** → write config → build the **HDR gamescope** below → tune sysctl + udev + `vhci-hcd` + `input` group and **register it on SteamOS's atomic-update keep list** (sudo) → install + start `rubyfunk-host` / `rubyfunk-web` systemd **user** services with linger, plus the **rebuild check** below. |
 | `update.sh` | Rebuild everything from the current source and restart the services (config + pairings persist). `--pull` does `git pull` first, on the branch the checkout follows: `stable` (releases, the default) or `main` (canary). Also retrofits anything a newer install.sh writes (runner, HDR gamescope, keep-list registration, rebuild check) onto older installs, and re-applies the system tuning and the host unit from the checkout. It asks for your password before the build. With **Reachable without logging in** on, a new version needs that password: without it `update.sh` stops before pulling or building, because the seats run a copy only `sudo` moves. |
 | `lib.sh` | Sourced by `install.sh`, `update.sh` and `rebuild-check.sh`: the build paths, the log helpers, `apply_system_tuning` (the repo's `/etc` files, groups and capabilities, every run) and `write_host_unit`. |
 | `door.sh` | Sourced by `lib.sh`: **Reachable without logging in**. `door_install` (sudo, every `install.sh` and `update.sh` that has it) lays out the files the `rubyfunk-seats` package ships; `door_refresh` (no sudo) copies a same-version rebuild into the door's copy of the host and console. The copy records its commit in `source-commit`, which the door compares with its branch on the forge, so its console offers the update command. |
@@ -52,7 +52,7 @@ serving HTTPS (HTTP/1.1 over TLS) with the host's identity cert), so its service
 | `rebuild-check.sh` | The post-OS-update self-heal (run by `rubyfunk-rebuild-check.service` before the host at session start): `ldd`-probes the host binary **and the HDR gamescope** — milliseconds when healthy, a full `update.sh` rebuild only when a SteamOS update actually broke library links. |
 
 ```sh
-git clone --branch stable https://github.com/gunu3371/RubyFunk ~/rubyfunk   # --branch main: canary
+git clone --branch stable https://github.com/gunu3371/RubyFunk.git ~/rubyfunk   # --branch main: canary
 bash ~/rubyfunk/scripts/steamdeck/install.sh            # PIN pairing required (secure default)
 bash ~/rubyfunk/scripts/steamdeck/install.sh --open     # trusted LAN: accept unpaired clients
 bash ~/rubyfunk/scripts/steamdeck/install.sh --no-web   # host only, no web console
@@ -63,13 +63,15 @@ bash ~/rubyfunk/scripts/steamdeck/update.sh --pull      # pull the followed bran
 Note: the Deck install matches a bare `serve` — native-only, PIN pairing required. `--gamestream` and
 `--no-gamestream` set the console's **GameStream** setting; change it later under Host → Settings.
 
+Set RUBYFUNK_REPO_URL if your checkout uses a different origin.
+
 Env overrides: `RUBYFUNK_SRC` (source dir, default `~/rubyfunk`), `RUBYFUNK_BOX` (container name,
-default `pf2`), `RUBYFUNK_MGMT_PORT` (writes `RUBYFUNK_MGMT_BIND` to `host.env`; default 47990),
+default `rf2`), `RUBYFUNK_MGMT_PORT` (writes `RUBYFUNK_MGMT_BIND` to `host.env`; default 47990),
 `RUBYFUNK_WEB_PORT` (47992).
 
 ## What gets installed
 
-- **Binary:** `~/rubyfunk/target-steamos/release/rubyfunk-host` (built in `pf2`, run natively).
+- **Binary:** `~/rubyfunk/target-steamos/release/rubyfunk-host` (built in `rf2`, run natively).
 - **Config:** `~/.config/rubyfunk/host.env` (encoder/compositor) and `web.env` (generated web login
   password + session secret). Trust material (`cert.pem`, `mgmt-token`, `rubyfunk1-paired.json`) lives
   here too and persists across updates.
@@ -90,7 +92,7 @@ default `pf2`), `RUBYFUNK_MGMT_PORT` (writes `RUBYFUNK_MGMT_BIND` to `host.env`;
   autostart** setting; the **RubyFunk Host** launcher in
   `~/.local/share/applications/`, and its icons under `~/.local/share/icons/hicolor/`.
 - **HDR gamescope:** `~/.local/bin/rubyfunk-gamescope` (gamescope + the `pipewire-hdr` patches,
-  built in `pf2`, run natively — it does **not** replace the system gamescope; only the sessions
+  built in `rf2`, run natively — it does **not** replace the system gamescope; only the sessions
   the host spawns use it). `host.env` gains `RUBYFUNK_GAMESCOPE_BIN=` pointing at it — a line
   `build-gamescope.sh` maintains and removes again if the binary ever stops working, because a
   stale absolute override would break session spawning, not just HDR. HDR is attempted by

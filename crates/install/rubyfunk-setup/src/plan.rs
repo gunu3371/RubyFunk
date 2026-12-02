@@ -12,7 +12,7 @@ use pf_l10n::tools as t;
 use serde::{Deserialize, Serialize};
 
 use crate::choices::{Action, Choices, Components};
-use crate::facts::{Channel, Facts, Family, Firewall, DOCS};
+use crate::facts::{docs_url, Channel, Facts, Family, Firewall};
 use crate::platform;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -175,7 +175,7 @@ pub fn build(facts: &Facts, choices: &Choices) -> Plan {
         }
         plan.push(
             Phase::Uninstall,
-            t::setup_phase_uninstall(format!("{DOCS}/uninstall")),
+            t::setup_phase_uninstall(docs_url("uninstall")),
             steps,
         );
         return plan;
@@ -202,7 +202,7 @@ pub fn build(facts: &Facts, choices: &Choices) -> Plan {
                 t::setup_phase_switch(
                     from.as_str(),
                     choices.channel.as_str(),
-                    format!("{DOCS}/channels"),
+                    docs_url("channels"),
                 ),
                 backend.switch(facts, choices),
             );
@@ -267,7 +267,7 @@ pub fn build(facts: &Facts, choices: &Choices) -> Plan {
     plan
 }
 
-/// Whether this run puts the web console on the box.
+/// Plan package changes and report whether they install the web console.
 fn install_phase(
     plan: &mut Plan,
     facts: &Facts,
@@ -286,14 +286,12 @@ fn install_phase(
                 t::setup_phase_installed_no_repo(&version),
                 vec![Step::note(
                     Level::Warn,
-                    t::setup_channel_no_repo(choices.channel.as_str(), format!("{DOCS}/channels")),
+                    t::setup_channel_no_repo(choices.channel.as_str(), docs_url("channels")),
                 )],
             );
             return false;
         };
-        // The install line is the only step that moves an installed box onto the channel's
-        // current build, so a re-run keeps it. Minus the repo write: having a channel is how
-        // we got here, so re-importing the signing key every time buys nothing.
+        // Refresh package lists on reruns. Rewrite the repo only when it uses the former host.
         let repo = backend.write_repo(facts, choices);
         let mut steps = flatpak_client(facts, choices);
         steps.extend(
@@ -303,7 +301,8 @@ fn install_phase(
                 // Not `apt update`: `apt install` reads the lists from the last refresh, which
                 // can predate the build this run exists to deliver.
                 .filter(|step| {
-                    !repo.contains(step)
+                    facts.legacy_repo
+                        || !repo.contains(step)
                         || matches!(&step.action, StepAction::Run(c) if c == "sudo apt update")
                 }),
         );
@@ -366,7 +365,7 @@ fn omarchy_steps(_facts: &Facts, choices: &Choices) -> Vec<Step> {
     if !choices.omarchy_setup {
         return vec![Step::note(
             Level::Ok,
-            t::setup_omarchy_later(format!("{DOCS}/omarchy")),
+            t::setup_omarchy_later(docs_url("omarchy")),
         )];
     }
     let cmd = format!(
@@ -381,7 +380,7 @@ fn omarchy_steps(_facts: &Facts, choices: &Choices) -> Vec<Step> {
         action: StepAction::RunIfPresent {
             program: "rubyfunk-omarchy".into(),
             cmd,
-            warn_if_missing: Some(t::setup_omarchy_missing(format!("{DOCS}/omarchy"))),
+            warn_if_missing: Some(t::setup_omarchy_missing(docs_url("omarchy"))),
         },
         ends_run: true,
     }]
@@ -409,12 +408,12 @@ fn conflict_steps(facts: &Facts, choices: &Choices) -> Vec<Step> {
         ));
         steps.push(Step::note(
             Level::Ok,
-            t::setup_conflict_port_moved(format!("{DOCS}/switching-from-sunshine")),
+            t::setup_conflict_port_moved(docs_url("switching-from-sunshine")),
         ));
     } else {
         steps.push(Step::note(
             Level::Warn,
-            t::setup_conflict_stop_first(format!("{DOCS}/switching-from-sunshine")),
+            t::setup_conflict_stop_first(docs_url("switching-from-sunshine")),
         ));
     }
     steps
@@ -506,7 +505,7 @@ fn firewall_steps(facts: &Facts, choices: &Choices) -> Vec<Step> {
         }
         Firewall::None => vec![Step::note(
             Level::Ok,
-            t::setup_firewall_none(format!("{DOCS}/ports")),
+            t::setup_firewall_none(docs_url("ports")),
         )],
     }
 }

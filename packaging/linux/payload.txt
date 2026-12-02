@@ -28,8 +28,8 @@ host usr/share/polkit-1/rules.d/49-rubyfunk-update.rules
 host usr/share/polkit-1/rules.d/49-rubyfunk-power.rules
 host usr/share/polkit-1/actions/io.github.gunu3371.rubyfunk.dm-helper.policy
 host usr/share/wireplumber/wireplumber.conf.d/60-rubyfunk-dualsense.conf
-host usr/share/alsa/ucm2/USB-Audio/conf.d/054c-0ce6.conf
-host usr/share/alsa/ucm2/USB-Audio/conf.d/054c-0df2.conf
+host usr/share/alsa/ucm2/USB-Audio/conf.d/054c-0ce6-rubyfunk.conf
+host usr/share/alsa/ucm2/USB-Audio/conf.d/054c-0df2-rubyfunk.conf
 host usr/share/alsa/ucm2/USB-Audio/RubyFunk/DualSense-PS5-Haptic.conf
 host usr/share/alsa/ucm2/USB-Audio/RubyFunk/DualSense-PS5-Haptic-HiFi.conf
 host usr/share/applications/io.github.gunu3371.rubyfunk.host.desktop

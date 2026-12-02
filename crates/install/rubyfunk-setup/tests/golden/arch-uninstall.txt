@@ -1,9 +1,9 @@
-==> Detected arch → pacman (guide: https://docs.punktfunk.unom.io/docs/arch)
-==> Uninstalling the host (https://docs.punktfunk.unom.io/docs/uninstall)
+==> Detected arch → pacman (guide: https://github.com/gunu3371/RubyFunk/blob/main/docs-site/content/docs/(guide)/(install)/arch.mdx)
+==> Uninstalling the host (https://github.com/gunu3371/RubyFunk/blob/main/docs-site/content/docs/(guide)/(maintain)/uninstall.md)
   + systemctl --user disable --now rubyfunk-host rubyfunk-web rubyfunk-scripting 2>/dev/null || true
   + sudo pacman -Rns --noconfirm rubyfunk-host rubyfunk-web rubyfunk-scripting
   + sudo sed -i '/^\[rubyfunk\(-canary\)\{0,1\}\]$/,/^Server = /d' /etc/pacman.conf
 
   Removed. Kept for a reinstall: ~/.config/rubyfunk, the rubyfunk, rubyfunk-door and rubyfunk-update
   groups, and your firewall rules.
-  The one-command cleanups for each are on https://docs.punktfunk.unom.io/docs/uninstall#linux-hosts
+  The one-command cleanups for each are on https://github.com/gunu3371/RubyFunk/blob/main/docs-site/content/docs/(guide)/(maintain)/uninstall.md#linux-hosts

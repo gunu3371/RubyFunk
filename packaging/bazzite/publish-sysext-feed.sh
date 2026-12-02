@@ -1,27 +1,9 @@
 #!/usr/bin/env bash
-# Publish a rubyfunk sysext image into its feed on the Gitea generic package registry —
-# called by .gitea/workflows/rpm.yml after the RPM publish. A feed is one fixed URL
-# (…/rubyfunk-sysext/<feed>/) holding versioned .raw files plus a SHA256SUMS manifest and its
-# detached OpenPGP signature SHA256SUMS.asc; rubyfunk-sysext(8) on the boxes verifies that
-# signature, then uses the manifest to find + check the newest image (the layout is also exactly
-# what systemd-sysupdate's url-file source expects, so a .transfer feed can be added later
-# without re-publishing anything).
-#
-# Signing uses RPM_GPG_PRIVATE_KEY — the SAME packages@unom.io key that signs the RPMs, so boxes
-# have one key to trust and we have one key to rotate. Checksums alone certify themselves:
-# SHA256SUMS sits on the same registry as the images it describes, so whoever can swap an image
-# can swap its checksum in the same breath.
-#
-# Usage: TOKEN=… [KEEP=6] bash publish-sysext-feed.sh <feed> <image.raw>
-#        TOKEN=… bash publish-sysext-feed.sh --seal <feed>
-#   <feed>   e.g. f43, f43-canary, f44 (Fedora major x channel)
-#   KEEP     newest images to keep in the feed; 0/unset-for-stable = keep all
-#   --seal   re-sign a feed's EXISTING manifest under a new serial without publishing an image,
-#            when the current key didn't sign it. Both modes carry lines only from a live manifest
-#            that verifies against FEED_KEY in rubyfunk-sysext.sh and names this feed. A publish
-#            over any other starts the feed over; a seal leaves it as it is.
-# Env: REGISTRY (git.unom.io), OWNER (unom), TOKEN (write:package PAT), CURL_USER (login name),
-#      RPM_GPG_PRIVATE_KEY (armored private key; absent => unsigned, fatal on a v* tag)
+# Publish a RubyFunk sysext image or re-sign a verified feed with --seal.
+# RUBYFUNK_SYSEXT_FEED_URL ends in /rubyfunk-sysext. Set RUBYFUNK_SYSEXT_FEED_USER and
+# RUBYFUNK_SYSEXT_FEED_TOKEN for registry write access. Supply the armored private key in
+# RUBYFUNK_SYSEXT_SIGNING_KEY and the public keyring in RUBYFUNK_SYSEXT_PUBLIC_KEY_FILE.
+# KEEP controls how many images to retain. Zero retains all images.
 set -euo pipefail
 
 SEAL=0
@@ -32,49 +14,32 @@ else
   RAW="${2:?usage: publish-sysext-feed.sh <feed> <image.raw>}"
   [ -f "$RAW" ] || { echo "no such image: $RAW" >&2; exit 1; }
 fi
-REGISTRY="${REGISTRY:-git.unom.io}"
-OWNER="${OWNER:-unom}"
+FEED_URL="${RUBYFUNK_SYSEXT_FEED_URL:?Set RUBYFUNK_SYSEXT_FEED_URL}"
+FEED_URL="${FEED_URL%/}"
+case "$FEED_URL" in
+  https://git.unom.io/*|https://*.unom.io/*) echo "Set a RubyFunk feed URL." >&2; exit 1 ;;
+  https://*/rubyfunk-sysext) ;;
+  *) echo "Set an HTTPS feed URL ending in /rubyfunk-sysext." >&2; exit 1 ;;
+esac
+[[ "$FEED" =~ ^f[0-9]+(-canary)?$ ]] || { echo "Invalid sysext feed: $FEED" >&2; exit 1; }
 KEEP="${KEEP:-0}"
-AUTH=(--user "${CURL_USER:-enricobuehler}:${TOKEN:?TOKEN (write:package PAT) required}")
-BASE="https://$REGISTRY/api/packages/$OWNER/generic/rubyfunk-sysext/$FEED"
-HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+AUTH=(--user "${RUBYFUNK_SYSEXT_FEED_USER:?Set RUBYFUNK_SYSEXT_FEED_USER}:${RUBYFUNK_SYSEXT_FEED_TOKEN:?Set RUBYFUNK_SYSEXT_FEED_TOKEN}")
+BASE="$FEED_URL/$FEED"
+PUBLIC_KEY="${RUBYFUNK_SYSEXT_PUBLIC_KEY_FILE:?Set RUBYFUNK_SYSEXT_PUBLIC_KEY_FILE}"
+: "${RUBYFUNK_SYSEXT_SIGNING_KEY:?Set RUBYFUNK_SYSEXT_SIGNING_KEY}"
 
 WORK="$(mktemp -d)"; trap 'rm -rf "$WORK"' EXIT
 SUMS="$WORK/SHA256SUMS"
 SIG="$WORK/SHA256SUMS.asc"
 FETCHED="$WORK/SHA256SUMS.fetched"   # exactly what the registry served, before normalization
 
-# baked_key -> the armored public key block(s) of FEED_KEY in rubyfunk-sysext.sh, the key boxes
-# verify the feed with. The block is a single-quoted shell literal there, so the first and last
-# lines lose the `FEED_KEY='` prefix and the closing quote.
-baked_key() {
-  sed -n '/BEGIN PGP PUBLIC KEY BLOCK/,/END PGP PUBLIC KEY BLOCK/p' "$HERE/rubyfunk-sysext.sh" \
-    | sed "s/^FEED_KEY='//; s/'\$//"
-}
+mkdir -m 700 "$WORK/public"
+# The first trusted key signs new releases. Later keys verify older releases.
+SIGNER="$(GNUPGHOME="$WORK/public" gpg --batch --quiet --with-colons --import-options show-only \
+  --import "$PUBLIC_KEY" 2>/dev/null | awk -F: '/^fpr:/ && !seen++ {print $10}')"
+[ -n "$SIGNER" ] || { echo "Read the RubyFunk sysext public key." >&2; exit 1; }
 
-# first_baked_fpr -> the fingerprint of FEED_KEY's first key, the one the feed is signed with.
-first_baked_fpr() {
-  local home
-  home="$(mktemp -d)"; chmod 700 "$home"
-  baked_key | GNUPGHOME="$home" gpg --batch --quiet --with-colons --import-options show-only \
-    --import 2>/dev/null | awk -F: '/^fpr:/{print $10; exit}'
-  rm -rf "$home"
-}
-
-# read_manifest -> the feed's live manifest, normalized into $SUMS and kept verbatim in $FETCHED,
-# and the fingerprint of the key that signed it in $LIVE_SIGNER. Returns 1, with both empty, for
-# a new feed and for one whose pair doesn't verify against baked_key for this feed: a run
-# cancelled between its two uploads leaves one. Whoever holds a registry token without the key
-# never gets a line carried or signed. An answer that is neither 200 nor 404 stops the run.
-#
-# -L is not optional here. The registry answers a file GET with a 303 See Other pointing at
-# presigned object storage, and `curl -f` does NOT treat a 3xx as an error — so without -L the call
-# "succeeds" and hands back the redirect's HTML body ('<a href="…">See Other</a>.'), which both
-# callers would take for the manifest: a publish would then drop every prior image line.
-#
-# The line filter is the second layer, and the one that does not depend on getting curl's flags
-# right: whatever the transport hands back, only well-formed "<sha256>  <filename>" lines are ever
-# signed or re-published. It also scrubs a feed that already carries an injected page.
+# Carry forward only entries from a verified manifest bound to this feed.
 read_manifest() {
   local sums_code sig_code home status
   : > "$SUMS"; : > "$FETCHED"; LIVE_SIGNER=
@@ -90,14 +55,14 @@ read_manifest() {
   esac
   if [ "$sums_code $sig_code" = "200 200" ]; then
     home="$(mktemp -d)"; chmod 700 "$home"
-    baked_key | GNUPGHOME="$home" gpg --batch --quiet --import 2>/dev/null || :
+    GNUPGHOME="$home" gpg --batch --quiet --import "$PUBLIC_KEY" 2>/dev/null || :
     status="$(GNUPGHOME="$home" gpg --batch --quiet --status-fd 1 --verify "$WORK/live.asc" \
       "$FETCHED" 2>/dev/null || :)"
     rm -rf "$home"
     LIVE_SIGNER="$(printf '%s\n' "$status" | awk '$2 == "VALIDSIG" {print $NF; exit}')"
   fi
   if [ -z "$LIVE_SIGNER" ] || [ "$(sed -n 's/^# FEED //p' "$FETCHED" | head -n1)" != "$FEED" ]; then
-    echo "::warning::$BASE holds no manifest FEED_KEY signed for $FEED (an upload cut short, or not ours); nothing of it is carried or signed"
+    echo "::warning::$BASE holds no manifest signed by the configured key for $FEED (an upload cut short, or not ours); nothing of it is carried or signed"
     : > "$FETCHED"; LIVE_SIGNER=; return 1
   fi
   grep -E '^[0-9a-f]{64}  [^ ]+$' "$FETCHED" > "$SUMS" || :
@@ -128,49 +93,26 @@ bind_manifest() {
   echo "bound manifest to feed $FEED, serial $serial"
 }
 
-# sign_manifest — detached-sign $SUMS into $SIG with RPM_GPG_PRIVATE_KEY. Prints nothing and
-# returns 1 if no key is available; the caller decides whether that is survivable.
+# Check that the private key matches the current published key before signing.
 sign_manifest() {
-  [ -n "${RPM_GPG_PRIVATE_KEY:-}" ] || return 1
-  local home keyid baked
-  home="$(mktemp -d)"; chmod 700 "$home"
-  # Loopback pinentry for the same reason sign-rpms.sh needs it: no TTY in CI.
+  local home="$WORK/signing" keyid
+  mkdir -m 700 "$home"
   printf 'pinentry-mode loopback\n' > "$home/gpg.conf"
-  printf 'allow-loopback-pinentry\n' > "$home/gpg-agent.conf"
-  printf '%s' "$RPM_GPG_PRIVATE_KEY" | GNUPGHOME="$home" gpg --batch --quiet --import
-  keyid="$(GNUPGHOME="$home" gpg --list-secret-keys --with-colons | awk -F: '/^fpr:/{print $10; exit}')"
-  # The signing key must be the first key in FEED_KEY, the block boxes verify with: a feed signed
-  # by a key outside it is a feed nobody can install from.
-  baked="$(first_baked_fpr)"
-  if [ -z "$baked" ] || [ "$keyid" != "$baked" ]; then
-    echo "signing key $keyid does not match the key baked into rubyfunk-sysext.sh ($baked)" >&2
-    echo "-> rotate BOTH (packaging/rpm/README.md), or clients cannot verify this feed." >&2
-    rm -rf "$home"; return 1
+  printf '%s' "$RUBYFUNK_SYSEXT_SIGNING_KEY" | GNUPGHOME="$home" gpg --batch --quiet --import
+  keyid="$(GNUPGHOME="$home" gpg --list-secret-keys --with-colons | awk -F: '/^fpr:/ && !seen++ {print $10}')"
+  if [ "$keyid" != "$SIGNER" ]; then
+    echo "The sysext private key does not match the configured public key." >&2
+    return 1
   fi
   GNUPGHOME="$home" gpg --batch --yes --armor --detach-sign --local-user "$keyid" \
     --output "$SIG" "$SUMS"
-  rm -rf "$home"
-  echo "signed SHA256SUMS with $keyid"
-}
-
-# require_signature — on a v* tag an unsigned feed is a hard stop, exactly like sign-rpms.sh:
-# clients refuse unsigned feeds, so publishing one would strand every box on the stable channel.
-require_signature() {
-  case "${GITHUB_REF:-}" in
-    refs/tags/v*)
-      echo "release build (${GITHUB_REF}) but the sysext feed could not be signed — aborting." >&2
-      exit 1 ;;
-  esac
-  # Deliberately mode-neutral wording: in --seal mode nothing is published at all, and a log line
-  # claiming otherwise is the kind of thing that costs an hour six months from now.
-  echo "WARNING: $FEED left UNSIGNED (no usable RPM_GPG_PRIVATE_KEY); clients will refuse it." >&2
 }
 
 # --seal: re-sign the feed's verified manifest, no image, no pruning. A manifest the current key
 # signed stays as it is, so a canary run never rewrites the stable feed it can't publish to.
 if [ "$SEAL" = 1 ]; then
-  read_manifest || { echo "no manifest FEED_KEY signed at $BASE — nothing to seal" >&2; exit 1; }
-  if [ "$LIVE_SIGNER" = "$(first_baked_fpr)" ]; then
+  read_manifest || { echo "no manifest signed by the configured key at $BASE — nothing to seal" >&2; exit 1; }
+  if [ "$LIVE_SIGNER" = "$SIGNER" ]; then
     echo "$BASE is signed with the current key — nothing to seal"
     exit 0
   fi
@@ -184,10 +126,7 @@ if [ "$SEAL" = 1 ]; then
   cmp -s "$SUMS" "$FETCHED" \
     || echo "normalizing $BASE/SHA256SUMS: $(grep -c '' <"$FETCHED") line(s) served, $IMAGES kept"
   bind_manifest
-  if ! sign_manifest; then
-    require_signature   # non-release: warn and leave the live feed exactly as it was
-    exit 0
-  fi
+  sign_manifest
   # The signature must cover the bytes a client actually downloads, and bind_manifest has just
   # rewritten the header, so the manifest ALWAYS goes back up with its new signature — an .asc
   # describing a file the registry does not have is the very failure this mode repairs. Manifest
@@ -227,7 +166,7 @@ IMAGES="$(grep -c '' <"$SUMS")"
 # Sign the finished manifest BEFORE anything is uploaded — a signing failure on a release must
 # abort while the live feed is still whole, not halfway through being replaced.
 bind_manifest
-sign_manifest || require_signature
+sign_manifest
 
 # Upload order keeps consumers consistent: image first, then the manifest referencing it, then its
 # signature, then prune deletions (already absent from the manifest). A client that catches the

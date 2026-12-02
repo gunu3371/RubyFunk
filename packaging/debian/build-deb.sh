@@ -76,15 +76,11 @@ install -Dm0755 packaging/linux/post-install.sh    "$STAGE/usr/libexec/rubyfunk/
 install -Dm0644 packaging/linux/rubyfunk.sysusers "$STAGE/usr/lib/sysusers.d/rubyfunk.conf"
 install -Dm0644 scripts/60-rubyfunk.rules         "$STAGE/usr/lib/udev/rules.d/60-rubyfunk.rules"
 install -Dm0644 scripts/60-rubyfunk-dualsense.conf "$STAGE/usr/share/wireplumber/wireplumber.conf.d/60-rubyfunk-dualsense.conf"
-# ALSA UCM for the DualSense's own sound card — the `SpeakerHaptic` device alsa-ucm-conf has
-# never carried. Without it the card's only playback route is a 1-channel `Speaker` split and a
-# game that opens GE-Proton's "Sony controller speaker" endpoint overruns it. The conf.d files
-# are keyed by USB vid:pid and only redefine which profile the pad resolves to, so this REPLACES
-# NOTHING alsa-ucm-conf owns — no diversion, no Conflicts. Complements the WirePlumber rules
-# above rather than overlapping them: those hold the device open and keep it off the graph-driver
-# election, this decides which sinks the card offers in the first place. See scripts/alsa-ucm2/.
-for f in USB-Audio/conf.d/054c-0ce6.conf USB-Audio/conf.d/054c-0df2.conf \
-         USB-Audio/RubyFunk/DualSense-PS5-Haptic.conf \
+# ALSA looks up the USB ID. Post-install creates the alias if the slot is free.
+for selector in packaging/linux/alsa-ucm2/USB-Audio/conf.d/*.conf; do
+  install -Dm0644 "$selector" "$STAGE/usr/share/alsa/ucm2/USB-Audio/conf.d/${selector##*/}"
+done
+for f in USB-Audio/RubyFunk/DualSense-PS5-Haptic.conf \
          USB-Audio/RubyFunk/DualSense-PS5-Haptic-HiFi.conf; do
   install -Dm0644 "scripts/alsa-ucm2/$f" "$STAGE/usr/share/alsa/ucm2/$f"
 done
@@ -163,6 +159,8 @@ install -Dm0644 scripts/headless/rubyfunk-sink.conf   "$SHAREDIR/headless/rubyfu
 install -Dm0644 scripts/host.env.example           "$SHAREDIR/host.env.example"
 install -Dm0644 packaging/bazzite/host.env         "$SHAREDIR/host.env.bazzite"
 install -Dm0644 packaging/kde/host.env             "$SHAREDIR/host.env.kde"
+sed -i 's/wayland-kde/wayland-rf-kde/g' "$SHAREDIR/host.env.kde" \
+    "$STAGE/usr/lib/systemd/user/rubyfunk-kde-session.service"
 install -Dm0644 api/openapi.json              "$SHAREDIR/openapi.json"
 # Firewall openers (shared across all Linux packaging), NOT auto-enabled — the postinst prints the
 # enable command for whichever firewall is present. Debian ships none and Ubuntu's ufw is
@@ -357,6 +355,22 @@ case "$1" in configure|triggered) /usr/libexec/rubyfunk/restart-user-units ;; es
 exit 0
 EOF
 chmod 0755 "$STAGE/DEBIAN/postinst"
+cat > "$STAGE/DEBIAN/postrm" <<'EOF'
+#!/bin/sh
+set -e
+case "$1" in
+    remove|purge)
+        dir=/usr/share/alsa/ucm2/USB-Audio/conf.d
+        for id in 054c-0ce6 054c-0df2; do
+            alias="$dir/$id.conf"
+            if [ "$(readlink "$alias")" = "$id-rubyfunk.conf" ]; then
+                rm -f "$alias"
+            fi
+        done
+        ;;
+esac
+EOF
+chmod 0755 "$STAGE/DEBIAN/postrm"
 cat > "$STAGE/DEBIAN/triggers" <<'EOF'
 interest-noawait /usr/share/rubyfunk-web
 interest-noawait /usr/share/rubyfunk-scripting

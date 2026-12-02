@@ -16,6 +16,14 @@ if [ -f /usr/lib/tmpfiles.d/rubyfunk-seats.conf ]; then
     systemd-tmpfiles --create /usr/lib/tmpfiles.d/rubyfunk-seats.conf >/dev/null 2>&1 || true
 fi
 
+# ALSA uses the USB-ID alias. Leave a selector supplied by another package in place.
+UCM=/usr/share/alsa/ucm2/USB-Audio/conf.d
+for id in 054c-0ce6 054c-0df2; do
+    if [ -f "$UCM/$id-rubyfunk.conf" ]; then
+        ln -sT "$id-rubyfunk.conf" "$UCM/$id.conf" 2>/dev/null || true
+    fi
+done
+
 # steamos-manager boxes: Valve's ds_inhibit walks /proc on every open of our virtual DualSense's
 # hidraw, SELinux denies it at hundreds of AVCs a second and setroubleshootd turns that into a
 # box-wide stall. Keyed on the module name, so rename the .cil when its rules change.

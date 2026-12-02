@@ -11,7 +11,7 @@ ok()   { printf '\033[1;32m  ok\033[0m %s\n' "$*"; }
 warn() { printf '\033[1;33m  !!\033[0m %s\n' "$*" >&2; }
 
 SRC="${RUBYFUNK_SRC:-$HOME/rubyfunk}"
-BOX="${RUBYFUNK_BOX:-pf2}"
+BOX="${RUBYFUNK_BOX:-rf2}"
 TARGET_DIR="$SRC/target-steamos"
 BUILT="$TARGET_DIR/release/rubyfunk-tray"
 TRAY="$HOME/.local/bin/rubyfunk-tray"

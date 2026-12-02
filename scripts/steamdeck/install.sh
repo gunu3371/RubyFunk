@@ -56,6 +56,7 @@ case "${ID:-}${ID_LIKE:-}" in
     *) warn "This installer targets SteamOS; '${PRETTY_NAME:-unknown}' may differ — on a normal distro use the apt/rpm packages instead." ;;
 esac
 [ -d "$SRC/crates/host/rubyfunk-host" ] || die "no rubyfunk source at $SRC. Clone or rsync it there first, or pass --src=DIR (see scripts/steamdeck/README.md)."
+if [ -e "$SRC/.git" ]; then check_source_origin; fi
 ok "source: $SRC"
 if ! have distrobox; then
     die "distrobox not found. Install it once (no root needed):
@@ -139,7 +140,7 @@ cd '$SRC' && cargo build -r -p rubyfunk-host -p rubyfunk-encode-worker -p rubyfu
 MISSING="$({ ldd "$BIN" 2>/dev/null || true; } | awk '/not found/ {print $1}' | sort -u | tr '\n' ' ')"
 [ -z "$MISSING" ] || die "the host built, but SteamOS cannot load it. Missing: $MISSING
      That is a library the build box has and SteamOS does not. Nothing was installed — please
-     report it with 'cat /etc/os-release': https://punktfunk.unom.io/community#bugs"
+     report it with 'cat /etc/os-release': https://github.com/gunu3371/RubyFunk/issues"
 ok "host binary: $BIN"
 # Not fatal if it is missing — an absent worker just means the in-process encoder at default GPU
 # priority.

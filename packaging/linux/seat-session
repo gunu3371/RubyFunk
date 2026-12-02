@@ -299,11 +299,11 @@ start_desktop() {
 # box): with gamescope installed it returns 1 with its environment taken back, the private bus
 # kept for gamescope. A KWin that dies once ready ends the seat.
 start_kwin() {
-    # The row shares the user's runtime dir, where a headless KDE session holds wayland-kde.
+    # The row shares the user's runtime dir, where a headless KDE session holds wayland-rf-kde.
     # A taken name makes kwin exit.
     local kde=(XDG_CURRENT_DESKTOP=KDE XDG_MENU_PREFIX=plasma- KDE_FULL_SESSION=true
         KDE_SESSION_VERSION=6 DESKTOP_SESSION=plasma
-        WAYLAND_DISPLAY=wayland-pf-seat KWIN_WAYLAND_NO_PERMISSION_CHECKS=1
+        WAYLAND_DISPLAY=wayland-rf-seat KWIN_WAYLAND_NO_PERMISSION_CHECKS=1
         "RUBYFUNK_COMPOSITOR=${RUBYFUNK_COMPOSITOR:-kwin}"
         "RUBYFUNK_VIDEO_SOURCE=${RUBYFUNK_VIDEO_SOURCE:-virtual}"
         "RUBYFUNK_INPUT_BACKEND=${RUBYFUNK_INPUT_BACKEND:-libei}"

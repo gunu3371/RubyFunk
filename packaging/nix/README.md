@@ -4,7 +4,7 @@ The repo's `flake.nix` builds the host and the Linux client reproducibly, ships 
 wires up everything the RPM and deb do, and carries a dev shell with the pinned toolchain.
 
 Using it — adding the cache, importing the module, enabling the host — is
-[the docs site](https://docs.punktfunk.unom.io/docs/nixos)'s job, and every option is declared with
+[the docs site](https://github.com/gunu3371/RubyFunk/blob/main/docs-site/content/docs/(guide)/(install)/nixos.mdx)'s job, and every option is declared with
 its own `description` in [`nixos-module.nix`](nixos-module.nix). This file is what neither of those
 can hold: how the packages are built, and the traps.
 
@@ -29,10 +29,8 @@ host runs on NVIDIA, AMD/Intel or software.
 
 ## Binary cache
 
-CI publishes every rubyfunk package to `https://nix.unom.io`. Without it, `nix build` here compiles
-the whole Rust workspace *and* gamescope from source — about an hour. Only rubyfunk's own store
-paths are published; everything else is stock nixpkgs from `cache.nixos.org`, so adding the
-substituter costs nothing on unrelated builds.
+A RubyFunk binary cache can supply the project's own store paths. Without one, Nix builds
+RubyFunk and gamescope from source. Dependencies from nixpkgs can use cache.nixos.org.
 
 The version carries `+g<rev>`, so every commit is its own store path and the cache holds only the
 commits CI published. Each channel is a branch that CI moves only after a publish succeeds, so
@@ -46,8 +44,7 @@ commits CI published. Each channel is a branch that CI moves only after a publis
 
 A bare URL follows `main`, which is almost never the published commit.
 
-The cache serves its own public key at `https://nix.unom.io/punktfunk-cache.pub`, which is the
-source of truth to check any pinned copy against.
+Use the public signing key supplied by your RubyFunk cache operator.
 
 **The module builds the host, client and gamescope from your nixpkgs.** They dlopen Mesa from
 `/run/opengl-driver`, which loads only on the glibc it was built for or newer; a pinned nixpkgs
@@ -151,80 +148,11 @@ dispatch on `main` builds the Rust packages and `rubyfunk-gamescope` and publish
 cache. A `flake.lock` bump that breaks the gamescope patches therefore goes red within a day rather
 than in an operator's rebuild.
 
-## Cache infrastructure (maintainers)
+## Cache infrastructure
 
-`https://nix.unom.io` is a `caddy:2-alpine` container on unom-1 serving a static directory —
-[`server/`](server/) — exactly like the flatpak repo and the winget source. A Nix binary cache *is*
-just `nix-cache-info` + `<hash>.narinfo` + `nar/<hash>.nar.xz` behind a web server; there is no
-cache daemon.
-
-**Why not Gitea, and why not `storage.unom.io`.** Gitea has 23 package registry types and none is
-Nix — not a missing label, but a path problem: the protocol needs fixed anonymous paths at a URL
-*root*, and `/api/packages/{owner}/generic/{name}/{version}/{file}` cannot express them. The RustFS
-S3 would work mechanically, but it is a local box on the home uplink with no CDN, so every user
-download would compete with CI — and it answers **403** for a missing key unless the bucket policy
-grants anonymous `ListBucket`, while nix treats anything other than **404** as a hard error rather
-than a cache miss.
-
-### One-time setup, in this order
-
-The publish step ends by fetching `nix.unom.io` to prove the cache answers — and answers 404, not
-403, for a path it does not hold — so stand the service up *before* setting the secrets that switch
-publishing on. Until those exist the publish no-ops with a warning and `main` stays green.
-
-1. **Ingress — both halves live in `unom/infra` and must move together.**
-   `terraform/cloudflare/records.tf` owns the zone and `caddy/Caddyfile` owns the vhosts; that file
-   says so itself: *"a name here with no vhost 404s, a vhost with no name here never cuts over."*
-   Add `"nix"` to `local.hostnames` — it inherits `proxied = false`, which this service needs,
-   because a proxy masking the origin's 404s would fail users' builds for every package the cache
-   does not hold — and add a `reverse_proxy localhost:3250` block beside `docs.rubyfunk.unom.io`.
-
-   Apply with the **`dns-cutover.yml`** workflow (`action=plan` first — expect a single added
-   `cloudflare_record.a["nix"]`, stop if it shows anything else) and `deploy-all` for the Caddyfile.
-   **Neither by hand:** a dashboard record risks the duplicate-record round-robin `records.tf`
-   documents, and `~/caddy/Caddyfile` on unom-1 is a copy `deploy-all.sh` rsyncs from the repo with
-   no `.git` to warn you — a vhost added only on the box survives until the next deploy. This bit
-   the winget source on 2026-07-26.
-
-   Until both land the hostname fails the TLS handshake, because Caddy has no certificate for a name
-   it does not serve. Diagnose by SNI, not port 80 — Caddy 308s every Host to https, including names
-   it has never heard of, so a redirect proves nothing:
-
-   ```sh
-   openssl s_client -connect nix.unom.io:443 -servername nix.unom.io </dev/null 2>&1 \
-     | grep -E '^subject=|alert'
-   ```
-
-2. Dispatch `deploy-services.yml` to bring the container up. It serves an empty cache — every path
-   404s, which is what a healthy empty cache does.
-
-3. **Signing key — already installed.** `NIX_CACHE_SIGNING_KEY` is a repo Actions secret. Regenerate
-   only deliberately: a new key invalidates every signature already published, and every user
-   pinning the old one starts failing.
-
-4. **Deploy host key.** `DEPLOY_KNOWN_HOSTS` holds unom-1's SSH host key and the publish `ssh`es
-   with `StrictHostKeyChecking=yes`. Every run starts with an empty `known_hosts`, so `accept-new`
-   would make *every* run a first contact, handing `DEPLOY_SSH_KEY` and the signed publish to
-   whatever won the race for the address. Key it **port-agnostically** — `ssh` looks a key up by the
-   exact string it dialled, and `DEPLOY_PORT` is a secret nobody re-reads when re-keying:
-
-   ```
-   <DEPLOY_HOST>,[<DEPLOY_HOST>]:* ssh-ed25519 AAAA…
-   ```
-
-   Pin **ed25519 only**. Pinning every type `ssh-keyscan` prints lets a host offering just RSA
-   satisfy the check on an RSA line, so the weakest pinned key decides.
-
-   flatpak.yml, docker.yml, windows-host.yml and deploy-services.yml pin the same secret, the last
-   three through `scripts/ci/unom1-ssh.sh`. A rebuilt unom-1 has a new key: re-key the secret
-   before the next deploy, or each of them stops at host-key verification.
-
-5. Dispatch `nix.yml` on `main`. The publish also writes the public key to
-   `https://nix.unom.io/punktfunk-cache.pub` and creates `nix-canary`. The next `v*` tag creates
-   `nix-stable`; before that, create it by hand at a tag the cache holds. `REGISTRY_TOKEN` moves the
-   channel branches, so no branch protection rule may cover `nix-*`.
-
-`scripts/setup-nix-cache.sh` walks this interactively and each stage detects work already done.
+The Caddy container in [server/](server/) serves the Nix binary cache. Publish the signed
+store paths, their narinfo files, and nix-cache-info at the cache root. Route the RubyFunk
+HTTPS endpoint to Caddy. Missing store paths return HTTP 404 so Nix can build them locally.
 
 ### Operational notes
 

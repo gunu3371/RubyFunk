@@ -1,6 +1,6 @@
 │
 ◆  RubyFunk setup  ·  Arch Linux · pacman
-│  https://docs.punktfunk.unom.io/docs/arch
+│  https://github.com/gunu3371/RubyFunk/blob/main/docs-site/content/docs/(guide)/(install)/arch.mdx
 │
 │    Install now with these settings
 │  ──────────────────────────────────────────────────────────

@@ -1,22 +1,9 @@
 # rubyfunk client — Flatpak (Steam Deck / SteamOS, and any flatpak distro)
 
-The native Linux **client** — the shell (crate `rubyfunk-client-linux`, binary
-`rubyfunk-client`) plus the Vulkan session binary it execs for streaming (crate
-`rubyfunk-client-session`, binary `rubyfunk-session`) — is
-published two ways by CI (`.gitea/workflows/flatpak.yml`), on every push to `main` (a rolling
-`<next-minor>-ciN.g<sha>` build, base derived from the latest stable tag by
-`scripts/ci/pf-version.sh`) and on `v*` tags (a clean `X.Y.Z`):
-
-1. **Hosted OSTree repo at `https://flatpak.unom.io`** (recommended) — a GPG-signed Flatpak
-   remote served by a static Caddy container on unom-1, so users **install once and then
-   `flatpak update`**. Shared unom-wide repo (remote name `unom`), reusable by other unom apps
-   under the same signing key. See "Install (recommended)" below.
-2. **Single-file `.flatpak` bundle** in **Gitea's generic package registry** (`unom` org) — the
-   no-remote fallback the **Decky plugin** consumes (stable `latest/rubyfunk-client.flatpak`
-   URL) and the offline/manual path. On tags it's also attached to the Gitea release.
-
-> The **host** is NOT a flatpak (it needs unsandboxed `/dev/uinput` + zero-copy NVENC — see
-> [`../README.md`](../README.md) "Why not Flatpak"). Only the **client** is sandbox-friendly.
+CI builds the Linux client Flatpak from the [RubyFunk repository](https://github.com/gunu3371/RubyFunk).
+The workflow exports a single-file bundle for each target architecture. It can also publish a
+signed OSTree remote for updates or upload standalone bundles to a configured package registry.
+On version tags, configure RUBYFUNK_RELEASE_TOKEN to attach the bundle to the GitHub release.
 
 ## Why flatpak for the Steam Deck
 
@@ -34,10 +21,15 @@ it, so `flatpak update` moves an existing install.
 
 ## Install
 
-On the [docs site](https://docs.punktfunk.unom.io/docs/install-client#linux-desktop-flatpak) — the
-hosted repo is the supported path, with a single-file bundle as the no-remote fallback for a Deck
-that cannot reach it. Packager note: the bundle install has no remote, so it cannot self-update;
-re-running the install with a newer bundle is the upgrade.
+Set RUBYFUNK_FLATPAK_REPO_URL to the RubyFunk OSTree server and install the stable client:
+
+```sh
+flatpak install --user "$RUBYFUNK_FLATPAK_REPO_URL/io.github.gunu3371.rubyfunk.flatpakref"
+```
+
+The canary descriptor is io.github.gunu3371.rubyfunk.canary.flatpakref. For an offline
+install, download the architecture's .flatpak bundle from the workflow and pass it to
+flatpak install --user. Install a newer bundle to update an offline install.
 
 ## Build locally / the CI fallback
 
@@ -56,10 +48,6 @@ flatpak install --user -y flathub org.flatpak.Builder
 # existing one — see below), builds, and exports dist/rubyfunk-client-<version>.flatpak:
 bash packaging/flatpak/build-flatpak.sh
 
-# Upload to the generic registry (PAT with write:package):
-curl -fsS --user "enricobuehler:$REGISTRY_TOKEN" \
-  --upload-file dist/rubyfunk-client-*.flatpak \
-  "https://git.unom.io/api/packages/unom/generic/rubyfunk-client-flatpak/0.0.1-manual/punktfunk-client.flatpak"
 ```
 
 > `cargo-sources.json` generation needs `python3` + `aiohttp` + `tomlkit`, which the Deck lacks.
@@ -105,8 +93,7 @@ into the same OSTree repo, so the `.flatpakref` installs the right arch on its o
 `rubyfunk-client-<version>-aarch64.flatpak`, and the alias is `<channel>/rubyfunk-client-aarch64.flatpak`.
 The leg is `continue-on-error` and never holds back x86_64.
 
-The runner is a VM on the macOS CI Mac mini (unom/infra `runners/home-runner-arm-1`). It sits on
-the LAN, so it pulls the builder from the LAN registry and uses ci-core's cache like the amd64 fleet.
+The ARM runner pulls its builder image from the same registry as the x86_64 runner.
 
 ## Manifest
 
@@ -145,46 +132,20 @@ so they travel with the archive, not the crate). Everything else in the offline 
 from `Cargo.lock` and self-corrects; this tarball is the only hand-maintained pin, and the
 0.87 → 0.99 bump (#193) left it behind.
 
-## Hosting the repo (unom-1) + one-time setup
+## Configure publishing
 
-The OSTree repo flatpak-builder produces is GPG-signed in CI and rsynced to unom-1, where a tiny
-static **Caddy container** (`server/compose.production.yml` + `server/Caddyfile`, port **3230**)
-serves the `./site` tree (`repo/` + `unom.flatpakrepo` + `io.github.gunu3371.rubyfunk.flatpakref` +
-`index.html`). The edge Caddy on home-reverse-proxy-1 fronts it at `https://flatpak.unom.io`.
-The CI deploy step **no-ops until the secret + infra exist**, so it won't redden builds mid-setup.
+Set the workflow variable RUBYFUNK_FLATPAK_REPO_URL to the public HTTPS origin of the
+RubyFunk OSTree deployment. Set the following repository secrets:
 
-**Signing key:** dedicated RSA-4096 key `unom Flatpak Repo <flatpak@unom.io>`. Public key committed
-at [`unom-flatpak.gpg`](unom-flatpak.gpg) (its base64 goes into the `.flatpakrepo`/`.flatpakref`
-`GPGKey=`); private key (ASCII-armored, then base64) lives only in the CI secret.
+- RUBYFUNK_FLATPAK_GPG_PRIVATE_KEY holds the base64-encoded armored private key.
+  CI exports the corresponding public key into the install descriptors.
+- RUBYFUNK_FLATPAK_DEPLOY_HOST, RUBYFUNK_FLATPAK_DEPLOY_USER,
+  RUBYFUNK_FLATPAK_DEPLOY_SSH_KEY, and RUBYFUNK_FLATPAK_DEPLOY_KNOWN_HOSTS configure SSH.
+  Set RUBYFUNK_FLATPAK_DEPLOY_PORT when the server uses a port other than 22.
 
-One-time setup (mirrors any new unom DMZ service — see the deploy-infra notes):
+The workflow deploys to ~/rubyfunk-flatpak on the SSH host. The Caddy container in server/
+serves the repository and install descriptors on port 3230. Route the public HTTPS origin to it.
 
-1. **Secret** `FLATPAK_GPG_PRIVATE_KEY` on this repo = base64 of the armored private key
-   (`gpg --armor --export-secret-keys <fpr> | base64 -w0`). `DEPLOY_*` + `REGISTRY_TOKEN` already exist.
-   Also **`DEPLOY_KNOWN_HOSTS`** — unom-1's SSH host key, `ssh-keyscan -p "$DEPLOY_PORT"
-   "$DEPLOY_HOST"` — which the deploy `ssh`es against with `StrictHostKeyChecking=yes`. Every run
-   starts with an empty `known_hosts`, so `accept-new` made *every* run a first contact, handing the
-   deploy key and the GPG-signed repo to whatever won the race for the address. It gates the step
-   like the others: until it is set the deploy skips with a warning. Same secret and same host as
-   the Nix cache publish (see `packaging/nix/README.md`), so configuring either satisfies both.
-2. **Edge Caddy** on home-reverse-proxy-1 (`/home/caddy/caddy/Caddyfile`, apply by hand + `./reload.sh`):
-   `flatpak.unom.io { reverse_proxy 192.168.50.50:3230 }`
-3. **Port allowlist:** add `3230` to `caddy_target_ports` in `unom/infra` (proxmox/unom-1) + terraform apply.
-4. **DNS:** ensure `flatpak.unom.io` resolves to the edge proxy.
-
-Re-signing/rotation: regenerate the key, replace `unom-flatpak.gpg` + the secret; every client must
-re-add the remote (the `GPGKey` changed), so rotate rarely.
-
-## Alternatives considered
-
-- **Hosted OSTree repo (chosen):** the only option that gives `flatpak update`. We self-host the
-  static tree on unom-1 behind Caddy (Gitea has no flatpak/ostree registry); the build already
-  produces the repo, so the marginal cost is GPG signing + an rsync + a 10-line static container.
-- **Generic registry bundle (kept as fallback):** one curl to publish, one `flatpak install
-  --bundle` to consume; mirrors the deb/rpm curl-upload pattern. No auto-update — this is what the
-  **Decky plugin** pulls (stable `latest/rubyfunk-client.flatpak`), plus the offline/manual path.
-- **Release attachment:** also done on tags, good for a human-facing download page.
-- **Flathub (blocked):** its [Generative AI policy](https://docs.flathub.org/docs/for-app-authors/requirements)
-  bans AI-assisted manifests and AI-opened submissions, so a person writes both, not a copy of this
-  manifest. Flathub also builds Skia from source (Neovide's manifest shows how), wants the newest
-  GNOME runtime.
+To also publish standalone bundles, set RUBYFUNK_FLATPAK_PACKAGE_URL to the generic package
+endpoint for rubyfunk-client-flatpak. Set RUBYFUNK_FLATPAK_PACKAGE_USER and
+RUBYFUNK_FLATPAK_PACKAGE_TOKEN to the package registry credentials.

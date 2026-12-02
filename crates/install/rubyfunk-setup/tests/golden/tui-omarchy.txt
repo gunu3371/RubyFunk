@@ -1,6 +1,6 @@
 │
 ◆  RubyFunk setup  ·  Omarchy · pacman
-│  https://docs.punktfunk.unom.io/docs/omarchy
+│  https://github.com/gunu3371/RubyFunk/blob/main/docs-site/content/docs/(guide)/(install)/omarchy.m
 │
 │  ▸ Install now with these settings
 │  ──────────────────────────────────────────────────────────

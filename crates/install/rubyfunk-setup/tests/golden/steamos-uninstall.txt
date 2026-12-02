@@ -1,9 +1,9 @@
-==> Detected steamos → on-device build (guide: https://docs.punktfunk.unom.io/docs/steamos-host)
-==> Uninstalling the host (https://docs.punktfunk.unom.io/docs/uninstall)
+==> Detected steamos → on-device build (guide: https://github.com/gunu3371/RubyFunk/blob/main/docs-site/content/docs/(guide)/(install)/steamos-host.mdx)
+==> Uninstalling the host (https://github.com/gunu3371/RubyFunk/blob/main/docs-site/content/docs/(guide)/(maintain)/uninstall.md)
   + systemctl --user disable --now rubyfunk-host rubyfunk-web rubyfunk-scripting 2>/dev/null || true
   + systemctl --user disable --now rubyfunk-rebuild-check 2>/dev/null || true
-  !! The on-device build has no uninstall script — the build container, the files under your home and the root-owned tuning come off by hand: https://docs.punktfunk.unom.io/docs/uninstall#steamos--steam-deck-host-on-device-build
+  !! The on-device build has no uninstall script — the build container, the files under your home and the root-owned tuning come off by hand: https://github.com/gunu3371/RubyFunk/blob/main/docs-site/content/docs/(guide)/(maintain)/uninstall.md#steamos--steam-deck-host-on-device-build
 
   Removed. Kept for a reinstall: ~/.config/rubyfunk, the rubyfunk, rubyfunk-door and rubyfunk-update
   groups, and your firewall rules.
-  The one-command cleanups for each are on https://docs.punktfunk.unom.io/docs/uninstall#linux-hosts
+  The one-command cleanups for each are on https://github.com/gunu3371/RubyFunk/blob/main/docs-site/content/docs/(guide)/(maintain)/uninstall.md#linux-hosts

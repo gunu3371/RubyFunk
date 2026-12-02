@@ -1,5 +1,5 @@
-==> Detected omarchy → pacman (guide: https://docs.punktfunk.unom.io/docs/omarchy)
-==> Uninstalling the host (https://docs.punktfunk.unom.io/docs/uninstall)
+==> Detected omarchy → pacman (guide: https://github.com/gunu3371/RubyFunk/blob/main/docs-site/content/docs/(guide)/(install)/omarchy.mdx)
+==> Uninstalling the host (https://github.com/gunu3371/RubyFunk/blob/main/docs-site/content/docs/(guide)/(maintain)/uninstall.md)
   + systemctl --user disable --now rubyfunk-host rubyfunk-web rubyfunk-scripting 2>/dev/null || true
   + rubyfunk-omarchy remove
   + sudo pacman -Rns --noconfirm rubyfunk-host rubyfunk-web rubyfunk-scripting
@@ -7,4 +7,4 @@
 
   Removed. Kept for a reinstall: ~/.config/rubyfunk, the rubyfunk, rubyfunk-door and rubyfunk-update
   groups, and your firewall rules.
-  The one-command cleanups for each are on https://docs.punktfunk.unom.io/docs/uninstall#linux-hosts
+  The one-command cleanups for each are on https://github.com/gunu3371/RubyFunk/blob/main/docs-site/content/docs/(guide)/(maintain)/uninstall.md#linux-hosts

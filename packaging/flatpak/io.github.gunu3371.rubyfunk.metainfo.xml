@@ -184,9 +184,9 @@
     <control>gamepad</control>
   </supports>
 
-  <url type="homepage">https://punktfunk.unom.io/</url>
-  <url type="help">https://docs.punktfunk.unom.io/</url>
-  <url type="bugtracker">https://punktfunk.unom.io/community#bugs</url>
+  <url type="homepage">https://github.com/gunu3371/RubyFunk</url>
+  <url type="help">https://github.com/gunu3371/RubyFunk/tree/main/docs-site</url>
+  <url type="bugtracker">https://github.com/gunu3371/RubyFunk/issues</url>
   <url type="vcs-browser">https://github.com/gunu3371/RubyFunk</url>
 
   <developer id="io.unom">
