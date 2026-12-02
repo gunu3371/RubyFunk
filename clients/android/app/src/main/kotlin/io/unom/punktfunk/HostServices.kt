@@ -8,6 +8,7 @@ import io.unom.punktfunk.kit.discovery.DiscoveredHost
 import io.unom.punktfunk.kit.discovery.Presence
 import io.unom.punktfunk.kit.discovery.PresenceTracker
 import io.unom.punktfunk.kit.discovery.WakeLoop
+import io.unom.punktfunk.kit.library.GameOverrides
 import io.unom.punktfunk.kit.security.ClientIdentity
 import io.unom.punktfunk.kit.security.KnownHost
 import io.unom.punktfunk.kit.security.KnownHostStore
@@ -29,7 +30,8 @@ import kotlinx.coroutines.withContext
  * and path, for the log and the wire. [deliveryFlags] is [DELIVERY_PROBE_ONLY] for a network
  * check; [profile] the host profile to play as, `null` for none. [wakeSince] is when the host
  * first refused as still waking ([HostNative.elapsedMs]), `null` until it has. [promptsUnlock]:
- * the shell that dials shows the password prompt after a `profile-locked` refusal.
+ * the shell that dials shows the password prompt after a `profile-locked` refusal. [overrides]
+ * are what the host sets for the [launch]ed game, applied over [settings] ([underHost]).
  */
 data class DialSpec(
     val settings: Settings,
@@ -45,6 +47,7 @@ data class DialSpec(
     val profile: String? = null,
     val wakeSince: Long? = null,
     val promptsUnlock: Boolean = false,
+    val overrides: GameOverrides? = null,
 )
 
 /** The calls [HostServices] makes below Kotlin: [JniHostNative] on device, a fake in the JVM tests. */
@@ -247,7 +250,7 @@ class HostServices(val store: KnownHostStore, private val native: HostNative) {
         // A redial is pinned to the identity this session proved.
         val redial = dialing.copy(pinHex = spec.pinHex.ifEmpty { native.fingerprint(handle) })
         val session = SessionFactory.afterDial(
-            handle, dialed, spec.settings, spec.preset, store, native.mgmtPort(handle), redial,
+            handle, dialed, spec.settings.underHost(spec.overrides), spec.preset, store, native.mgmtPort(handle), redial,
         )
         return Connected(session, dialed, pinned)
     }
@@ -299,8 +302,9 @@ class HostServices(val store: KnownHostStore, private val native: HostNative) {
         paired { native.pair(address, port, identity, pin, deviceName) }
 
     /**
-     * Asks for access with no PIN and waits for the host's operator, pinned to [pinHex] (empty ⇒
-     * trust on first use). Never streams. Blocking, up to ~185 s.
+     * Asks for access with no PIN and waits for the host's operator, pinned to [pinHex]. An empty
+     * [pinHex] fails at once: a host with no fingerprint pairs by PIN. Never streams. Blocking, up
+     * to ~185 s.
      */
     fun requestAccess(
         address: String,
@@ -337,9 +341,12 @@ class HostServices(val store: KnownHostStore, private val native: HostNative) {
     fun answers(pinHex: String, address: String, port: Int, live: DiscoveredHost?, timeoutMs: Int): Boolean =
         Presence.isSelf(pinHex, native.probe(live?.host ?: address, live?.port ?: port, timeoutMs))
 
-    /** [answers] for a saved record, which carries its own pin and address. */
+    /**
+     * [answers] for a saved record, which carries its own pin and address. A record that keeps
+     * its address ignores [live].
+     */
     fun answers(kh: KnownHost, live: DiscoveredHost?, timeoutMs: Int): Boolean =
-        answers(kh.fpHex, kh.address, kh.port, live, timeoutMs)
+        answers(kh.fpHex, kh.address, kh.port, live.takeUnless { kh.keepAddress }, timeoutMs)
 
     /**
      * Wakes [macs] at [lastIp] and waits for [isOnline] ([WakeLoop]) while [claim] is the latest
@@ -374,8 +381,8 @@ class HostServices(val store: KnownHostStore, private val native: HostNative) {
 
     /**
      * Probes every host in [saved] ([Presence.sweep]) at its address and at [liveFor]'s advert,
-     * follows a pinned host that answered somewhere else, and folds the answers into
-     * [reachable]. Blocking.
+     * follows a pinned host that answered somewhere else (unless it keeps its address), and folds
+     * the answers into [reachable]. Blocking.
      */
     fun sweep(saved: List<KnownHost>, liveFor: (KnownHost) -> DiscoveredHost?): Swept {
         val up = Presence.sweep(saved, liveFor) { addr, port -> native.probe(addr, port, Presence.PROBE_MS) }
@@ -396,9 +403,13 @@ class HostServices(val store: KnownHostStore, private val native: HostNative) {
     /** The title each paired host has up, by fingerprint; `""` for none. */
     val nowPlaying = ConcurrentHashMap<String, String>()
 
-    /** When [hostActions] and [nowPlaying] were last asked, by fingerprint: their TTLs run from here. */
+    /** The screens each paired host offers this device and its pick, by fingerprint. Absent = no Screen section. */
+    val screens = ConcurrentHashMap<String, DisplayTargets.Targets>()
+
+    /** When [hostActions], [nowPlaying] and [screens] were last asked, by fingerprint: their TTLs run from here. */
     val hostActionsAt = ConcurrentHashMap<String, Long>()
     val nowPlayingAt = ConcurrentHashMap<String, Long>()
+    val screensAt = ConcurrentHashMap<String, Long>()
 
     private companion object {
         const val TAG = "punktfunk"

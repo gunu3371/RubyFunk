@@ -1,11 +1,13 @@
-//! The Library's Customize panel: which sections show, in what order (design §2.5). One layout
-//! per device, stored in `library_sections`, which the console reads too. The console's
-//! Collections band is not drawn here; its entry keeps its stored place and state.
+//! The Library's Customize panel: which sections show, in what order
+//! (design/linux-client-overhaul.md §2.5). One layout per device, stored in
+//! `library_sections`, which the console reads too. The console's Collections band is not
+//! drawn here; its entry keeps its stored place and state.
 
 use crate::store::Store;
 use adw::prelude::*;
 use gtk::glib;
 use pf_client_core::library_layout::{sections, stored_sections, Section};
+use pf_l10n::client;
 use std::rc::Rc;
 
 fn drawn(s: Section) -> bool {
@@ -18,7 +20,7 @@ pub fn popover(store: &Rc<Store>) -> gtk::Popover {
         .css_classes(["boxed-list"])
         .build();
     let restore = gtk::Button::builder()
-        .label("Restore Defaults")
+        .label(client::lib_sections_restore())
         .css_classes(["flat"])
         .build();
     let body = gtk::Box::new(gtk::Orientation::Vertical, 12);
@@ -29,7 +31,7 @@ pub fn popover(store: &Rc<Store>) -> gtk::Popover {
     body.set_size_request(320, -1);
     body.append(
         &gtk::Label::builder()
-            .label("Library Sections")
+            .label(client::player_library_sections())
             .css_classes(["heading"])
             .xalign(0.0)
             .build(),
@@ -51,8 +53,8 @@ pub fn popover(store: &Rc<Store>) -> gtk::Popover {
     popover
 }
 
-/// Rebuild the rows from the store. Called after every change, from an idle so the row whose
-/// handler asked is not torn down inside its own signal.
+/// Rebuild the rows from the store. A move button goes through [`refill`], an idle, so the
+/// row whose handler asked is not torn down inside its own signal.
 fn fill(list: &gtk::ListBox, store: &Rc<Store>) {
     list.remove_all();
     let all = sections(&store.settings().library_sections);
@@ -79,8 +81,12 @@ fn fill(list: &gtk::ListBox, store: &Rc<Store>) {
         };
         let up = i.checked_sub(1).map(|j| shown[j].0);
         let down = shown.get(i + 1).map(|(s, _)| *s);
-        row.add_prefix(&mover("chevron-up", "Move up", up));
-        row.add_prefix(&mover("chevron-down", "Move down", down));
+        row.add_prefix(&mover("chevron-up", client::lib_sections_move_up(), up));
+        row.add_prefix(&mover(
+            "chevron-down",
+            client::lib_sections_move_down(),
+            down,
+        ));
         {
             let store = store.clone();
             row.connect_active_notify(move |r| {

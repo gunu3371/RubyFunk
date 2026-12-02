@@ -7,9 +7,9 @@
 //! a monitor the user is sitting in front of.
 //!
 //! `create()` ignores the requested [`Mode`]. A panel runs at the mode the user
-//! set; the client scales. Selection is a host-level pin
-//! (`PUNKTFUNK_CAPTURE_MONITOR`), not a per-session choice: one pin for the whole
-//! host, so the shared injector cannot be re-aimed per session.
+//! set; the client scales. Which head a session mirrors is the device's screen
+//! (`policy::DisplayTarget`); [`streamed`] lists the heads live mirrors hold, so a
+//! second device is not handed a head another one streams.
 
 use super::backend::{DisplayOwnership, VirtualDisplay, VirtualOutput};
 use super::monitors;
@@ -44,6 +44,8 @@ impl MirrorStream {
 pub struct MirrorDisplay {
     compositor: Compositor,
     connector: String,
+    /// The device this mirror streams to (fingerprint hex), for [`streamed`].
+    device: Option<String>,
     hw_cursor: bool,
     last_cursor_mode: Option<crate::portal_cursor::Mode>,
 }
@@ -53,10 +55,43 @@ impl MirrorDisplay {
         Ok(MirrorDisplay {
             compositor,
             connector,
+            device: None,
             hw_cursor: false,
             last_cursor_mode: None,
         })
     }
+}
+
+/// Heads live mirrors stream: `(claim, connector, device)`.
+static STREAMED: std::sync::Mutex<Vec<(u64, String, Option<String>)>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// A head in [`STREAMED`] for as long as the output's keepalive holds this.
+struct Streaming(u64);
+
+impl Streaming {
+    fn claim(connector: &str, device: Option<String>) -> Streaming {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let mut live = STREAMED.lock().unwrap_or_else(|e| e.into_inner());
+        live.push((id, connector.to_string(), device));
+        Streaming(id)
+    }
+}
+
+impl Drop for Streaming {
+    fn drop(&mut self) {
+        let mut live = STREAMED.lock().unwrap_or_else(|e| e.into_inner());
+        live.retain(|(id, ..)| *id != self.0);
+    }
+}
+
+/// Every head a live mirror streams, with the device it streams to.
+pub(crate) fn streamed() -> Vec<(String, Option<String>)> {
+    let live = STREAMED.lock().unwrap_or_else(|e| e.into_inner());
+    live.iter()
+        .map(|(_, c, d)| (c.clone(), d.clone()))
+        .collect()
 }
 
 impl VirtualDisplay for MirrorDisplay {
@@ -80,6 +115,10 @@ impl VirtualDisplay for MirrorDisplay {
         self.last_cursor_mode
     }
 
+    fn set_client_identity(&mut self, fingerprint: Option<[u8; 32]>) {
+        self.device = crate::policy::fp_hex(fingerprint);
+    }
+
     fn ownership(&self) -> DisplayOwnership {
         // Asked before `create` can declare `External`. The default `Owned` would claim
         // a head we did not make and must not pool.
@@ -89,15 +128,17 @@ impl VirtualDisplay for MirrorDisplay {
     fn create(&mut self, _mode: Mode) -> Result<VirtualOutput> {
         #[cfg(target_os = "windows")]
         return self.create_windows();
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(target_os = "macos")]
+        return self.create_macos();
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
         self.create_cast()
     }
 }
 
 impl MirrorDisplay {
-    /// Windows: the monitor itself is the output. Nothing is created and nothing is held; the
-    /// capture worker opens the monitor by the name resolved here, and the target carries no
-    /// driver process because no driver is involved.
+    /// Windows: the monitor itself is the output. Nothing is created; the keepalive holds only
+    /// the head's [`Streaming`] claim. The capture worker opens the monitor by the name resolved
+    /// here, and the target carries no driver process because no driver is involved.
     #[cfg(target_os = "windows")]
     fn create_windows(&mut self) -> Result<VirtualOutput> {
         let inventory = pf_win_display::display_events::snapshot_or_query()
@@ -120,7 +161,9 @@ impl MirrorDisplay {
             "mirroring an existing monitor (no virtual display created)"
         );
         let dims = (target.width, target.height, refresh_hz(target.refresh_mhz));
-        let mut out = VirtualOutput::owned(0, Some(dims), Box::new(()));
+        let claim = Streaming::claim(&target.connector, self.device.clone());
+        let mut out = VirtualOutput::owned(0, Some(dims), Box::new(claim));
+        out.refresh_mhz = Some(target.refresh_mhz);
         out.win_capture = Some(pf_frame::dxgi::WinCaptureTarget {
             adapter_luid: head.key.adapter_luid,
             gdi_name: head.gdi_name.clone(),
@@ -132,8 +175,37 @@ impl MirrorDisplay {
         Ok(out)
     }
 
-    /// A compositor cast of the head: every backend but Windows.
-    #[cfg(not(target_os = "windows"))]
+    /// macOS: the display itself is the output, as on Windows. It carries the display's
+    /// `CGDirectDisplayID`, which ScreenCaptureKit opens; the keepalive holds the claim only.
+    /// A sleeping display is woken first: it lists disabled and paints nothing to capture.
+    #[cfg(target_os = "macos")]
+    fn create_macos(&mut self) -> Result<VirtualOutput> {
+        crate::macos::wake_displays();
+        let monitors = monitors::list(self.compositor)?;
+        let target = monitors::resolve(&monitors, &self.connector)?;
+        check_mirrorable(target, self.compositor)?;
+        let display_id: u32 = target
+            .connector
+            .parse()
+            .with_context(|| format!("read display id {:?}", target.connector))?;
+        tracing::info!(
+            display_id,
+            mode = %target.mode_label(),
+            at = %format!("+{}+{}", target.x, target.y),
+            "mirroring an existing display (no virtual display created)"
+        );
+        let dims = (target.width, target.height, refresh_hz(target.refresh_mhz));
+        let claim = Streaming::claim(&target.connector, self.device.clone());
+        let mut out = VirtualOutput::owned(0, Some(dims), Box::new(claim));
+        out.refresh_mhz = Some(target.refresh_mhz).filter(|&mhz| mhz > 0);
+        out.cg_display = Some(display_id);
+        out.ownership = DisplayOwnership::External;
+        Ok(out)
+    }
+
+    /// A compositor cast of the head: every backend but Windows and macOS. A powered-off head
+    /// is lit first (`panel_dpms::wake_head`): it paints nothing to capture.
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     fn create_cast(&mut self) -> Result<VirtualOutput> {
         // Resolve first: geometry for the input anchor, and "that monitor is gone"
         // before any compositor call. `resolve` never substitutes another head.
@@ -141,6 +213,15 @@ impl MirrorDisplay {
             .with_context(|| format!("enumerate monitors to mirror {:?}", self.connector))?;
         let target = monitors::resolve(&monitors, &self.connector)?;
         check_mirrorable(target, self.compositor)?;
+        #[cfg(target_os = "linux")]
+        if crate::panel_dpms::wake_head(self.compositor, &target.connector)
+            .with_context(|| format!("wake the powered-off monitor {:?}", target.connector))?
+        {
+            tracing::info!(
+                connector = %target.connector,
+                "powered-off monitor woken for the mirror stream"
+            );
+        }
         let origin = (target.x, target.y);
         let dims = (target.width, target.height, refresh_hz(target.refresh_mhz));
 
@@ -165,6 +246,8 @@ impl MirrorDisplay {
             }
             #[cfg(target_os = "linux")]
             Compositor::Umbriel => crate::umbriel::stream_existing_output(&target.connector),
+            #[cfg(target_os = "linux")]
+            Compositor::Mango => crate::mango::stream_existing_output(&target.connector),
             #[cfg(target_os = "linux")]
             Compositor::Hyprland => crate::portal_cast::stream_existing_output(
                 &crate::hyprland::SELECTOR,
@@ -198,8 +281,11 @@ impl MirrorDisplay {
             "mirroring an existing monitor (no virtual display created)"
         );
 
-        // Dropping the keepalive stops the cast; we created nothing to restore.
-        let mut out = VirtualOutput::owned(stream.node_id, Some(dims), stream.keepalive);
+        // Dropping the keepalive stops the cast and frees the head; we created nothing to restore.
+        let claim = Streaming::claim(&target.connector, self.device.clone());
+        let keepalive = Box::new((stream.keepalive, claim));
+        let mut out = VirtualOutput::owned(stream.node_id, Some(dims), keepalive);
+        out.refresh_mhz = Some(target.refresh_mhz);
         out.remote_fd = stream.remote_fd;
         out.ownership = DisplayOwnership::External;
         // Host aims input; this crate must not depend on pf-inject. Connector equals
@@ -218,7 +304,7 @@ fn check_mirrorable(target: &monitors::PhysicalMonitor, compositor: Compositor) 
         );
     }
     if target.managed {
-        // Only KWin `Virtual-punktfunk` and Hyprland `PF-N` names are ours by construction.
+        // Which names are ours by construction is per compositor: `names_ours_conclusively`.
         // Sway names every headless output `HEADLESS-N`, so a refuse would block a real pin.
         if names_ours_conclusively(compositor) {
             bail!(
@@ -251,12 +337,19 @@ fn check_mirrorable(target: &monitors::PhysicalMonitor, compositor: Compositor) 
 fn names_ours_conclusively(compositor: Compositor) -> bool {
     match compositor {
         // `Virtual-punktfunk-<id>` and `PF-N` / `PF-<pid>-<n>` are minted only by us.
-        Compositor::Kwin | Compositor::Hyprland | Compositor::Niri | Compositor::Umbriel => true,
+        Compositor::Kwin
+        | Compositor::Hyprland
+        | Compositor::Niri
+        | Compositor::Umbriel
+        | Compositor::Mango => true,
         // Sway's `HEADLESS-N` includes its own; Mutter has no distinguishing name;
         // gamescope only reports the real DRM head. A hint at most.
         Compositor::Wlroots | Compositor::Mutter | Compositor::Gamescope => false,
         // The inventory reads our EDID manufacturer id, which nothing else carries.
         Compositor::Windows => true,
+        // Ours carry a vendor and product no panel reports (`vdisplay/macos.rs`).
+        #[cfg(target_os = "macos")]
+        Compositor::MacOs => true,
     }
 }
 
@@ -349,6 +442,7 @@ mod tests {
         assert!(names_ours_conclusively(Compositor::Hyprland));
         assert!(names_ours_conclusively(Compositor::Niri));
         assert!(names_ours_conclusively(Compositor::Umbriel));
+        assert!(names_ours_conclusively(Compositor::Mango));
         assert!(!names_ours_conclusively(Compositor::Wlroots));
         assert!(!names_ours_conclusively(Compositor::Mutter));
         assert!(!names_ours_conclusively(Compositor::Gamescope));

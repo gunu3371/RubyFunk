@@ -1,7 +1,8 @@
 // The Library's Customize panel (design/apple-touch-ui-overhaul.md §2.5): every section with a
 // switch, in the order the tab draws them. It writes `punktfunk.librarySections`, which the tab
 // reads; a switched-off section stays listed. A sheet on the iPhone and the TV (a TV's rows move
-// from their context menu), a plain popover on the Mac, where each row carries a drag grip.
+// from their context menu), a plain popover on the Mac, where each row carries a drag grip. Off
+// the TV, a shelf whose profile hides titles lists them at the panel's foot.
 
 import PunktfunkKit
 import SwiftUI
@@ -18,14 +19,17 @@ struct LibrarySectionsPanel: View {
     @FocusState private var shotFocus: LibrarySection?
     #endif
     #endif
+    /// The hidden titles' row (`HideForMe.hiddenEntry`), nil for none. A TV's shelf has its own.
+    var hidden: String?
+    /// The row was picked: the presenter closes the panel, then pushes the hidden titles.
+    var openHidden: () -> Void = {}
     @Environment(\.dismiss) private var dismiss
 
     private var note: String {
         #if os(tvOS)
-        "Hold a section to move it. A section with nothing to show stays hidden until it has "
-            + "something."
+        String(localized: L10n.appleLibSectionsNoteTv)
         #else
-        "Drag to reorder. A section with nothing to show stays hidden until it has something."
+        String(localized: L10n.appleLibSectionsNote)
         #endif
     }
 
@@ -39,10 +43,10 @@ struct LibrarySectionsPanel: View {
     var body: some View {
         #if os(macOS)
         VStack(alignment: .leading, spacing: 10) {
-            Text("Customize Library")
+            Text(L10n.playerLibrarySections)
                 .font(.headline)
-            // A Mac list paints its own fill and insets its rows. Without both gone the rows sat in
-            // a dark slab, indented past the popover's own padding.
+            // A Mac list paints its own fill and insets its rows; both go, or the rows sit in a
+            // dark slab, indented past the popover's own padding.
             List { rows }
                 .listStyle(.plain)
                 .scrollContentBackground(.hidden)
@@ -52,6 +56,7 @@ struct LibrarySectionsPanel: View {
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
+            hiddenButton
             restoreButton
         }
         .padding(16)
@@ -59,7 +64,7 @@ struct LibrarySectionsPanel: View {
         NavigationStack {
             List {
                 #if os(tvOS)
-                TVScreenTitle("Customize Library")
+                TVScreenTitle(String(localized: L10n.playerLibrarySections))
                     .listRowBackground(Color.clear)
                 #endif
                 Section {
@@ -67,15 +72,20 @@ struct LibrarySectionsPanel: View {
                 } footer: {
                     Text(note)
                 }
+                #if !os(tvOS)
+                if hidden != nil {
+                    Section { hiddenButton }
+                }
+                #endif
                 Section { restoreButton }
             }
             #if os(iOS) || os(visionOS)
             .environment(\.editMode, .constant(.active))
             .navigationBarTitleDisplayMode(.inline)
-            .navigationTitle("Customize Library")
+            .navigationTitle(L10n.playerLibrarySections)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("Done") { dismiss() }
+                    Button(L10n.commonDone) { dismiss() }
                 }
             }
             #else
@@ -119,7 +129,7 @@ struct LibrarySectionsPanel: View {
                 // A Mac list draws no handle of its own; the whole row drags.
                 Image(systemName: "line.3.horizontal")
                     .foregroundStyle(.tertiary)
-                    .help("Drag to reorder")
+                    .help(L10n.appleLibSectionsDrag)
                 #endif
             }
             #if os(macOS)
@@ -127,8 +137,8 @@ struct LibrarySectionsPanel: View {
             #endif
             #if os(tvOS)
             .contextMenu {
-                Button("Move Up", systemImage: "arrow.up") { step(entry.section, by: -1) }
-                Button("Move Down", systemImage: "arrow.down") { step(entry.section, by: 1) }
+                Button(L10n.libSectionsMoveUp, systemImage: "arrow.up") { step(entry.section, by: -1) }
+                Button(L10n.libSectionsMoveDown, systemImage: "arrow.down") { step(entry.section, by: 1) }
             }
             #endif
         }
@@ -136,8 +146,26 @@ struct LibrarySectionsPanel: View {
     }
 
     private var restoreButton: some View {
-        Button("Restore Default Order") { storedLayout = "" }
+        Button(L10n.libSectionsRestore) { storedLayout = "" }
             .disabled(storedLayout.isEmpty)
+    }
+
+    @ViewBuilder private var hiddenButton: some View {
+        if let hidden {
+            Button(action: openHidden) {
+                HStack {
+                    Label(hidden, systemImage: "eye.slash")
+                        .foregroundStyle(.primary)
+                    #if !os(macOS)
+                    Spacer()
+                    Image(systemName: "chevron.forward")
+                        .font(.footnote.weight(.semibold))
+                        .foregroundStyle(.tertiary)
+                        .accessibilityHidden(true)
+                    #endif
+                }
+            }
+        }
     }
 
     private func isOn(_ section: LibrarySection) -> Binding<Bool> {

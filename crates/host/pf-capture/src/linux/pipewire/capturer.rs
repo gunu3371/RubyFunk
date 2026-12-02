@@ -2,28 +2,29 @@
 //! (`ashpd`) and for a virtual output's node, plus its first-frame timeout verdicts.
 //!
 //! Two dedicated threads because both stacks are thread-tied:
-//! - **portal** — async ashpd handshake on a multi-thread tokio runtime
-//!   (control plane, never per-frame), then parks on a oneshot so the
-//!   `proxy` and its zbus connection stay alive. Ashpd's `Session` has
-//!   no `Drop`; the compositor tears the cast down when that connection
-//!   drops.
+//! - **portal** — async ashpd handshake on the shared multi-thread tokio runtime
+//!   (control plane, never per-frame), then parks on a oneshot. Ashpd's `Session`
+//!   has no `Drop`, so once the oneshot fires the thread ends the cast with
+//!   `Session.Close`.
 //! - **pipewire** — owns the `!Send` MainLoop/Stream and pumps frames.
 //!
-//! [`PortalCapturer`]'s `Drop` quits and joins the pipewire thread; [`PortalSession`]'s
-//! `Drop` fires the portal oneshot and waits bounded so the zbus drop ends the ScreenCast.
+//! [`PortalCapturer`]'s `Drop` lets go of the stream; the last capturer to let go quits and
+//! joins the pipewire thread ([`StreamCore`]'s drop). [`PortalSession`]'s `Drop` fires the
+//! portal oneshot and waits bounded for that Close.
 
 use super::config::StreamConfig;
 use super::consume::FenceWaitStats;
 use super::plan::{
     gpu_import, negotiation_plan, ImportOutcome, ImportPolicy, ImportState, NegotiationInputs,
 };
-use super::queue::{wait_ready, FrameQueue};
+use super::queue::{wait_ready, FrameQueue, Woke};
+use super::share::{self, CloseOnExit, Seat, ShareKey, StreamCore};
 use super::thread::{pipewire_thread, LoopEnds, PwCtl};
 use super::CaptureOpts;
 use crate::knobs::Knobs;
 use crate::linux::portal::portal_thread;
 use crate::linux::{
-    drain_edges, health_identity, xfixes_cursor, CursorSlot, ImporterCell, Negotiation,
+    drain_edges, health_identity, xfixes_cursor, CursorSlot, ImporterCell, Negotiation, Nudges,
     StreamShared, StreamStatus,
 };
 use crate::{CapturedFrame, Capturer, FramePayload, ZeroCopyPolicy};
@@ -35,8 +36,8 @@ use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
-/// Portal + PipeWire capturer, reused across streams. [`set_active`] gates
-/// the per-frame de-pad so the screencast stays up between reconnects.
+/// Portal + PipeWire capturer, reused across streams. [`set_active`] pauses the stream
+/// between reconnects; the screencast session stays up.
 pub struct PortalCapturer {
     /// Arrivals awaiting their renders. The wait on a render runs on this side, never on
     /// the PipeWire thread: that one hands the producer's buffers back.
@@ -44,8 +45,9 @@ pub struct PortalCapturer {
     /// Wakeup only — the queue holds the frames, so a coalesced edge loses
     /// nothing. Sender dies with the PipeWire thread (`Disconnected`).
     wake: Receiver<()>,
-    /// Set by [`crate::Feed::arrival_poke`]; `wait_ready` takes it and returns with no frame.
-    poked: Arc<std::sync::atomic::AtomicBool>,
+    /// Set by [`crate::Feed::arrival_poke`] and [`crate::Feed::au_wake`]; `wait_ready` takes
+    /// one and returns with no frame.
+    nudges: Arc<Nudges>,
     /// Arrival to take, per frame (`PUNKTFUNK_PERF`).
     fence_wait: FenceWaitStats,
     shared: StreamShared,
@@ -56,6 +58,9 @@ pub struct PortalCapturer {
     /// First drop out of `Streaming` with no frame. Grace for a transient
     /// renegotiation; cleared on a frame or when `Streaming` again.
     stall_since: Option<std::time::Instant>,
+    /// The stream was `Streaming` when `set_active(false)` paused it. [`Capturer::is_alive`]
+    /// then takes the `Paused` that follows for this side's own pause.
+    paused_streaming: bool,
     /// Raw-dmabuf passthrough offer, copied from the thread's
     /// [`NegotiationPlan`](super::plan::NegotiationPlan) — never re-derived.
     /// A failed offer latches this capture's [`pf_zerocopy::ZeroCopyHealth`].
@@ -75,12 +80,14 @@ pub struct PortalCapturer {
     /// Latch target for a failed [`hdr_offer`](Self::hdr_offer). See [`crate::HdrSource`].
     hdr_source: crate::HdrSource,
     node_id: u32,
-    /// `Drop` sends this. Without it `mainloop.run()` blocks until process
-    /// exit (leaks the thread and EGL/CUDA). `Option` so `Drop` can take it.
-    quit: Option<::pipewire::channel::Sender<PwCtl>>,
-    /// Joined in `Drop` after `quit` so the importer/CUDA is gone before
-    /// the next pipeline builds.
-    join: Option<thread::JoinHandle<()>>,
+    /// The stream's loop thread, which the last capturer's drop quits and joins: the
+    /// importer/CUDA is gone before the next pipeline builds. `None` once this one let go.
+    core: Option<Arc<StreamCore>>,
+    /// This capturer's place among the stream's viewers.
+    seat: Seat,
+    /// The node already had a stream in another format when this one opened. No frame here
+    /// is then [`crate::SharedCaptureTaken`], and convicts no offer.
+    beside_shared: bool,
     /// Virtual output; its `Drop` releases the compositor output. `None` on
     /// the portal path (the portal thread closes its session), or once a
     /// capture-only rebuild took it back (`take_keepalive`).
@@ -88,9 +95,6 @@ pub struct PortalCapturer {
     /// Portal-thread teardown. `None` on the virtual-output path. Its `Drop`
     /// ends the compositor's screencast.
     _portal: Option<PortalSession>,
-    /// Gamescope XFixes reader; `Drop` stops the thread. `None` on the portal
-    /// path (`SPA_META_Cursor`).
-    _gs_cursor: Option<xfixes_cursor::XFixesCursorSource>,
 }
 
 /// Portal-thread teardown. Firing `quit` un-parks the thread, which closes
@@ -200,6 +204,7 @@ impl PortalCapturer {
                 knobs,
             },
             policy,
+            false,
         )?
         .into_capturer(node_id, None, Some(portal), crate::HdrSource::PortalMonitor))
     }
@@ -254,39 +259,44 @@ impl PortalCapturer {
         // Virtual outputs are SDR-only except a gamescope node from our
         // `pipewire-hdr` build — the host checks before Welcome
         // (`capture::capturer_supports_hdr_for`).
-        let mut capturer =
-            spawn_pipewire(remote_fd, node_id, preferred_mode, capture, opts.policy)?
-                .into_capturer(
-                    node_id,
-                    Some(keepalive),
-                    None,
-                    crate::HdrSource::VirtualOutput,
+        // A portal remote is one session's own; only the daemon's node can be shared.
+        let shareable = opts.share && remote_fd.is_none();
+        let capturer = spawn_pipewire(
+            remote_fd,
+            node_id,
+            preferred_mode,
+            capture,
+            opts.policy,
+            shareable,
+        )?
+        .into_capturer(
+            node_id,
+            Some(keepalive),
+            None,
+            crate::HdrSource::VirtualOutput,
+        );
+        // One reader per stream: a viewer that joined reads the pointer the first one placed.
+        if let (Some(core), Some(targets)) = (&capturer.core, opts.gamescope_cursor) {
+            let mut reader = core.gs_cursor.lock().unwrap_or_else(|e| e.into_inner());
+            if reader.is_none() {
+                *reader = xfixes_cursor::XFixesCursorSource::spawn(
+                    targets,
+                    capturer.cursor_slot.clone(),
+                    Arc::clone(&capturer.shared.negotiation),
                 );
-        capturer._gs_cursor = opts.gamescope_cursor.and_then(|targets| {
-            xfixes_cursor::XFixesCursorSource::spawn(
-                targets,
-                capturer.cursor_slot.clone(),
-                Arc::clone(&capturer.shared.negotiation),
-            )
-        });
+            }
+        }
         Ok(capturer)
     }
 }
 
+/// One capturer's ends of a stream: the one it spawned, or one it joined.
 struct PwHandles {
     queue: FrameQueue,
     wake: Receiver<()>,
-    shared: StreamShared,
-    cursor_slot: CursorSlot,
-    importer: ImporterCell,
-    vaapi_dmabuf: bool,
-    hdr_offer: bool,
-    /// Copied from the plan: what the consumer's import of a held frame does.
-    import_policy: ImportPolicy,
-    /// Held frames pass through as dmabufs: the NVENC encoder converts them itself.
-    raw_for_encoder: bool,
-    quit: ::pipewire::channel::Sender<PwCtl>,
-    join: thread::JoinHandle<()>,
+    core: Arc<StreamCore>,
+    seat: Seat,
+    beside_shared: bool,
 }
 
 impl PwHandles {
@@ -302,33 +312,35 @@ impl PwHandles {
         PortalCapturer {
             queue: self.queue,
             wake: self.wake,
-            poked: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            nudges: Arc::default(),
             fence_wait: Default::default(),
-            shared: self.shared,
-            cursor_slot: self.cursor_slot,
-            importer: self.importer,
+            shared: self.core.shared.clone(),
+            cursor_slot: self.core.cursor_slot.clone(),
+            importer: self.core.importer.clone(),
             resent_acked: 0,
             stall_since: None,
-            vaapi_dmabuf: self.vaapi_dmabuf,
-            import_policy: self.import_policy,
-            raw_for_encoder: self.raw_for_encoder,
+            paused_streaming: false,
+            vaapi_dmabuf: self.core.vaapi_dmabuf,
+            import_policy: self.core.import_policy,
+            raw_for_encoder: self.core.raw_for_encoder,
             import_state: ImportState::default(),
             negotiation_confirmed: false,
-            hdr_offer: self.hdr_offer,
+            hdr_offer: self.core.hdr_offer,
             hdr_source,
             node_id,
-            quit: Some(self.quit),
-            join: Some(self.join),
+            core: Some(self.core),
+            seat: self.seat,
+            beside_shared: self.beside_shared,
             keepalive,
             _portal: portal,
-            _gs_cursor: None,
         }
     }
 }
 
 /// Spawn one PipeWire consumer with health keyed by source and encoder policy. Its
 /// [`StreamConfig`] resolves here, once: every env and latch read the plan rests on.
-/// `preferred` seeds negotiation and sizes a Mutter virtual monitor.
+/// `preferred` seeds negotiation and sizes a Mutter virtual monitor. `shareable` joins the
+/// stream already on the node when its frames fit this open, and lets a later open join this.
 fn spawn_pipewire(
     fd: Option<OwnedFd>,
     node_id: u32,
@@ -336,6 +348,7 @@ fn spawn_pipewire(
     opts: CaptureOpts,
     // Encode-backend facts from the facade; never re-derived here.
     policy: ZeroCopyPolicy,
+    shareable: bool,
 ) -> Result<PwHandles> {
     // `expect_exact_dims` is forwarded to the thread inside `opts`, not read here.
     let CaptureOpts {
@@ -349,15 +362,19 @@ fn spawn_pipewire(
     // because the queue holds the frames.
     let queue = FrameQueue::default();
     let (wake_tx, wake_rx) = sync_channel::<()>(1);
+    let wake_tx = Arc::new(wake_tx);
+    let poke_wake = Arc::downgrade(&wake_tx);
     // Portal-fd vs virtual-output with the same node number are different sources.
     let identity = u64::from(node_id) | (u64::from(fd.is_some()) << 32);
     let shared = StreamShared::new(pf_zerocopy::zero_copy_health(health_identity(
         identity, &policy,
     )));
     let (cursor_slot, importer) = (CursorSlot::default(), ImporterCell::default());
+    let viewers = Arc::<share::Viewers>::default();
     let ends = LoopEnds {
         queue: queue.clone(),
         wake: wake_tx,
+        viewers: viewers.clone(),
         shared: shared.clone(),
         cursor_slot: cursor_slot.clone(),
         importer: importer.clone(),
@@ -395,6 +412,36 @@ fn spawn_pipewire(
     let vaapi_dmabuf = plan.vaapi_passthrough;
     let import_policy = plan.import_policy;
     let raw_for_encoder = plan.nvenc_raw;
+    let key = ShareKey {
+        plan,
+        policy: policy.clone(),
+        format: [
+            want_444,
+            want_hdr,
+            opts.ten_bit_sdr,
+            sdr10_native,
+            opts.full_range,
+        ],
+    };
+    let mut beside_shared = false;
+    if shareable {
+        match share::find(node_id, &key) {
+            share::Live::Fits(core) => {
+                if let Some((seat, queue, wake)) = core.join() {
+                    tracing::info!(node_id, "sharing the capture stream already on this node");
+                    return Ok(PwHandles {
+                        queue,
+                        wake,
+                        core,
+                        seat,
+                        beside_shared: false,
+                    });
+                }
+            }
+            share::Live::Other => beside_shared = true,
+            share::Live::Free => {}
+        }
+    }
     let cfg = StreamConfig {
         node_id,
         // `allow_zerocopy` is already in `plan`; `want_hdr` may have been cleared by FORCE_SHM.
@@ -405,15 +452,22 @@ fn spawn_pipewire(
     };
     let join = thread::Builder::new()
         .name("punktfunk-pipewire".into())
-        .spawn(move || {
-            if let Err(e) = pipewire_thread(cfg, fd, ends, quit_rx) {
-                tracing::error!(error = %format!("{e:#}"), "pipewire capture thread failed");
+        .spawn({
+            let closing = CloseOnExit(viewers.clone());
+            move || {
+                pf_frame::thread_qos::boost_thread_priority(true);
+                let _closing = closing;
+                if let Err(e) = pipewire_thread(cfg, fd, ends, quit_rx) {
+                    tracing::error!(error = %format!("{e:#}"), "pipewire capture thread failed");
+                }
             }
         })
         .context("spawn pipewire thread")?;
-    Ok(PwHandles {
-        queue,
-        wake: wake_rx,
+    let core = Arc::new(StreamCore {
+        ctl: Some(quit_tx),
+        poke_wake,
+        join: std::sync::Mutex::new(Some(join)),
+        viewers,
         shared,
         cursor_slot,
         importer,
@@ -421,8 +475,18 @@ fn spawn_pipewire(
         hdr_offer: want_hdr,
         import_policy,
         raw_for_encoder,
-        quit: quit_tx,
-        join,
+        key: shareable.then_some(key),
+        gs_cursor: Default::default(),
+    });
+    if shareable {
+        share::register(node_id, &core);
+    }
+    Ok(PwHandles {
+        queue,
+        wake: wake_rx,
+        core,
+        seat: Seat::Opener,
+        beside_shared,
     })
 }
 
@@ -480,9 +544,12 @@ impl Capturer for PortalCapturer {
 
     /// `Streaming` on a running loop thread, no frame consumed. A thread that exited keeps
     /// its last status, so the join handle decides. A static desktop stays `Streaming` (no
-    /// buffers) and is not reported dead.
+    /// buffers) and is not reported dead, nor is the `Paused` of a stream this capturer's
+    /// `set_active(false)` paused while it streamed.
     fn is_alive(&self) -> bool {
-        self.shared.status().is_streaming() && self.join.as_ref().is_some_and(|j| !j.is_finished())
+        let status = self.shared.status();
+        (status.is_streaming() || (self.paused_streaming && status == StreamStatus::Paused))
+            && self.core.as_ref().is_some_and(|c| c.running())
     }
 
     /// A re-sent buffer since the last call: the frame encoded from the earlier read may be
@@ -519,26 +586,77 @@ impl Capturer for PortalCapturer {
     }
 }
 
+impl PortalCapturer {
+    /// Sets the nudge (`encoded`: an access unit, else a poke), then sends a wake edge to
+    /// the opener and every joined viewer. `None` without a loop thread. Once the thread
+    /// ended the weak sender is dead and the nudge sends nothing.
+    fn nudge(&self, encoded: bool) -> Option<Arc<dyn Fn() + Send + Sync>> {
+        let core = self.core.as_ref().filter(|c| c.ctl.is_some())?;
+        let (nudges, wake) = (self.nudges.clone(), core.poke_wake.clone());
+        let viewers = core.viewers.clone();
+        Some(Arc::new(move || {
+            nudges.flag(encoded).store(true, Ordering::Relaxed);
+            // A full channel already holds an edge; the consumer wakes either way.
+            if let Some(wake) = wake.upgrade() {
+                let _ = wake.try_send(());
+            }
+            if viewers.fanned() {
+                viewers.wake_joined();
+            }
+        }))
+    }
+}
+
 impl crate::Feed for PortalCapturer {
     fn wait_arrival(&mut self, deadline: std::time::Instant) {
-        // A driven producer paints on its own requests (`pacer::Pacer`), so
-        // this wait never triggers a paint. It returns on a finished render, not on an
-        // arrival: the producer sends a buffer before it has painted it.
-        if self.shared.status() != StreamStatus::Broken {
-            let _ = wait_ready(&self.queue, &self.wake, &self.poked, deadline);
+        self.wait_paced(std::time::Instant::now(), deadline);
+    }
+
+    /// A driven producer paints on its own requests (`pacer::Pacer`), so this wait never
+    /// triggers a paint. It returns on a finished render, not on an arrival: the producer
+    /// sends a buffer before it has painted it. A broken capture only sits out the gate.
+    fn wait_paced(
+        &mut self,
+        not_before: std::time::Instant,
+        deadline: std::time::Instant,
+    ) -> crate::Paced {
+        if self.shared.status() == StreamStatus::Broken {
+            std::thread::sleep(not_before.saturating_duration_since(std::time::Instant::now()));
+            return crate::Paced::Due;
+        }
+        match wait_ready(&self.queue, &self.wake, &self.nudges, not_before, deadline) {
+            Woke::Nudged(nudge) => nudge,
+            Woke::Ready | Woke::Gone => crate::Paced::Due,
         }
     }
 
     fn arrival_poke(&self) -> Option<Arc<dyn Fn() + Send + Sync>> {
-        let (poked, ctl) = (self.poked.clone(), self.quit.clone()?);
-        Some(Arc::new(move || {
-            poked.store(true, Ordering::Relaxed);
-            let _ = ctl.send(PwCtl::Poke);
-        }))
+        self.nudge(false)
     }
 
+    fn au_wake(&self) -> Option<Arc<dyn Fn() + Send + Sync>> {
+        self.nudge(true)
+    }
+
+    /// The stream pauses once every viewer of it is idle, and resumes with the first active
+    /// one. A pause keeps the portal session, and the `Paused` it brings is not a loss.
     fn set_active(&mut self, active: bool) {
-        self.shared.active.store(active, Ordering::Relaxed);
+        // Read before the pause is asked for: the loop thread may report it at once.
+        let streaming = self.shared.status().is_streaming();
+        let flipped = match &self.core {
+            Some(core) => {
+                let flipped = (core.viewers).set_active(self.seat, active, &self.shared.active);
+                if flipped {
+                    core.follow_gate();
+                }
+                flipped
+            }
+            None => {
+                self.shared.active.store(active, Ordering::Relaxed);
+                false
+            }
+        };
+        self.paused_streaming = !active && flipped && streaming;
         if !active {
             // Flush: a reused capturer would hand the next stream the previous
             // session's last frame (`pts_ns` from the old clock). Producer
@@ -546,7 +664,7 @@ impl crate::Feed for PortalCapturer {
             if let Ok(mut queue) = self.queue.lock() {
                 queue.clear();
             }
-            // Else a leftover `Instant` expires the 1500 ms grace on the first
+            // Else a leftover `Instant` expires `STALL_GRACE` on the first
             // `try_latest` of a stream that has been running for microseconds.
             self.stall_since = None;
         }
@@ -684,7 +802,8 @@ impl PortalCapturer {
             let slice = Duration::from_millis(500)
                 .min(deadline.saturating_duration_since(std::time::Instant::now()));
             let until = std::time::Instant::now() + slice;
-            let end = if !wait_ready(&self.queue, &self.wake, &self.poked, until) {
+            let woke = wait_ready(&self.queue, &self.wake, &self.nudges, started, until);
+            let end = if woke == Woke::Gone {
                 RecvTimeoutError::Disconnected
             } else if std::time::Instant::now() >= deadline {
                 RecvTimeoutError::Timeout
@@ -790,6 +909,15 @@ impl PortalCapturer {
     ) -> Result<CapturedFrame> {
         let within = budget.as_secs_f32();
         match err {
+            // A truncated first attempt proves nothing of a producer that feeds every link.
+            RecvTimeoutError::Timeout
+                if self.beside_shared && matches!(verdict, TimeoutVerdict::Conclusive) =>
+            {
+                Err(
+                    anyhow!("no PipeWire frame within {within}s (node {})", self.node_id)
+                        .context(crate::SharedCaptureTaken),
+                )
+            }
             RecvTimeoutError::Timeout => {
                 let offer = classify_first_frame_timeout(
                     self.shared.negotiation(),
@@ -818,8 +946,8 @@ impl PortalCapturer {
                         self.node_id
                     )),
                     TimeoutOffer::Hdr => {
-                        // Latch SDR for this `HdrSource` only — a process-wide
-                        // flag let either Linux HDR source disable the other.
+                        // Latch SDR for this `HdrSource` only, so one Linux HDR
+                        // source's failure never disables the other.
                         if convicted {
                             crate::note_hdr_capture_failed(self.hdr_source);
                         }
@@ -840,7 +968,7 @@ impl PortalCapturer {
                          accepted the dmabuf-only offer (raw-dmabuf passthrough){}",
                         self.node_id,
                         if convicted {
-                            " — downgrading THIS path to CPU capture for the rest of the \
+                            " — downgrading this path to CPU capture for the rest of the \
                              process; the pipeline rebuild will renegotiate without dmabuf"
                         } else {
                             sentence
@@ -851,7 +979,7 @@ impl PortalCapturer {
                          accepted the dmabuf-only offer (EGL→CUDA GPU import){}",
                         self.node_id,
                         if convicted {
-                            " — downgrading THIS offer to the CPU path for the rest of the \
+                            " — downgrading this offer to the CPU path for the rest of the \
                              process; the pipeline rebuild will renegotiate without dmabuf"
                         } else {
                             sentence
@@ -874,15 +1002,14 @@ impl PortalCapturer {
 }
 
 impl PortalCapturer {
-    /// Quit the PipeWire thread and join it: the stream disconnects and EGL/CUDA are released.
-    /// Without this `mainloop.run()` blocks until process exit. `send` errs only if the thread
-    /// already exited.
+    /// Let go of the stream. A leave that leaves no viewer active pauses the stream for the
+    /// others. The last capturer to leave quits the PipeWire thread and joins it here
+    /// ([`StreamCore`]'s drop): the stream disconnects and EGL/CUDA are released.
     fn stop_stream(&mut self) {
-        if let Some(quit) = self.quit.take() {
-            let _ = quit.send(PwCtl::Quit);
-        }
-        if let Some(join) = self.join.take() {
-            let _ = join.join();
+        if let Some(core) = self.core.take() {
+            if core.viewers.leave(self.seat, &self.shared.active) {
+                core.follow_gate();
+            }
         }
     }
 }
@@ -983,11 +1110,12 @@ mod first_frame_timeout_tests {
 /// What each consumer-side reader answers in each state the loop thread's writes reach.
 #[cfg(test)]
 mod status_reader_tests {
-    use super::{PortalCapturer, TimeoutVerdict};
+    use super::{PortalCapturer, Seat, StreamCore, TimeoutVerdict};
     use crate::linux::{StreamShared, StreamStatus};
     use crate::{CapturedFrame, Capturer, Feed, FramePayload, PixelFormat};
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
     use std::sync::mpsc::{channel, sync_channel, Sender, SyncSender};
+    use std::sync::Arc;
     use std::time::{Duration, Instant};
 
     /// A state the loop thread leaves the stream in.
@@ -1052,13 +1180,14 @@ mod status_reader_tests {
         let cap = PortalCapturer {
             queue: Default::default(),
             wake,
-            poked: Default::default(),
+            nudges: Default::default(),
             fence_wait: Default::default(),
-            shared,
+            shared: shared.clone(),
             cursor_slot: Default::default(),
             importer: Default::default(),
             resent_acked: 0,
             stall_since: None,
+            paused_streaming: false,
             vaapi_dmabuf: false,
             import_policy: Default::default(),
             raw_for_encoder: false,
@@ -1067,11 +1196,25 @@ mod status_reader_tests {
             hdr_offer: false,
             hdr_source: crate::HdrSource::VirtualOutput,
             node_id: 7,
-            quit: None,
-            join: Some(join),
+            core: Some(Arc::new(StreamCore {
+                ctl: None,
+                poke_wake: std::sync::Weak::new(),
+                join: std::sync::Mutex::new(Some(join)),
+                viewers: Default::default(),
+                shared: shared.clone(),
+                cursor_slot: Default::default(),
+                importer: Default::default(),
+                vaapi_dmabuf: false,
+                hdr_offer: false,
+                import_policy: Default::default(),
+                raw_for_encoder: false,
+                key: None,
+                gs_cursor: Default::default(),
+            })),
+            seat: Seat::Opener,
+            beside_shared: false,
             keepalive: None,
             _portal: None,
-            _gs_cursor: None,
         };
         Rig {
             parked: Some(parked),
@@ -1166,6 +1309,20 @@ mod status_reader_tests {
         (first, t0.elapsed() >= BUDGET)
     }
 
+    /// A stream opened beside a shared one that got no frame names that, once the full wait
+    /// ran out; a truncated first attempt stays the ordinary, retried answer.
+    #[test]
+    fn no_frame_beside_a_shared_stream_is_the_taken_capture() {
+        let mut rig = rig(At::Streaming, false);
+        rig.cap.beside_shared = true;
+        let taken = |verdict, cap: &mut PortalCapturer| {
+            let e = cap.frame_within(BUDGET, verdict).err().expect("no frame");
+            e.downcast_ref::<crate::SharedCaptureTaken>().is_some()
+        };
+        assert!(!taken(TimeoutVerdict::Provisional, &mut rig.cap));
+        assert!(taken(TimeoutVerdict::Conclusive, &mut rig.cap));
+    }
+
     /// Whether `wait_arrival` waits out a deadline with nothing queued.
     fn waits(cap: &mut PortalCapturer) -> bool {
         let t0 = Instant::now();
@@ -1174,7 +1331,8 @@ mod status_reader_tests {
     }
 
     /// `try_latest`, past the grace, with the loop thread gone, `is_alive`, `wait_arrival`:
-    /// a broken capture is lost before anything else, and only `Streaming` is alive.
+    /// a broken capture is lost before anything else, and with no pause of its own only
+    /// `Streaming` is alive.
     #[test]
     fn the_tick_readers_answer_by_the_stream_state() {
         use At::*;
@@ -1202,6 +1360,24 @@ mod status_reader_tests {
         }
     }
 
+    /// The `Paused` of a stream this capturer paused while it streamed is alive. A stream
+    /// already out of `Streaming` when it paused is not, and a resume ends the excuse.
+    #[test]
+    fn only_its_own_pause_keeps_a_paused_stream_alive() {
+        let mut r = rig(At::Streaming, false);
+        r.cap.set_active(true);
+        r.cap.set_active(false);
+        r.cap.shared.report(StreamStatus::Paused);
+        assert!(r.cap.is_alive(), "paused by its own set_active(false)");
+        r.cap.set_active(true);
+        assert!(!r.cap.is_alive(), "resumed and still Paused");
+
+        let mut r = rig(At::Paused, false);
+        r.cap.set_active(true);
+        r.cap.set_active(false);
+        assert!(!r.cap.is_alive(), "Paused before its own pause");
+    }
+
     /// A queued frame is served unless the capture is broken, and ends the stall grace.
     #[test]
     fn a_queued_frame_outranks_all_but_a_broken_capture() {
@@ -1222,8 +1398,7 @@ mod status_reader_tests {
     fn a_finished_loop_thread_is_not_alive() {
         let mut r = rig(At::Streaming, false);
         r.parked = None;
-        let join = r.cap.join.as_ref().unwrap();
-        while !join.is_finished() {
+        while r.cap.core.as_ref().unwrap().running() {
             std::thread::sleep(Duration::from_millis(1));
         }
         assert!(!r.cap.is_alive());

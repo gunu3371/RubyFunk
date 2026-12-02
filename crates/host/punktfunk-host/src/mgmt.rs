@@ -22,6 +22,7 @@ use axum::extract::Request;
 use axum::http::StatusCode;
 use axum::middleware::Next;
 use axum::{middleware, routing::get, Json, Router};
+pub(crate) use library::path_segment;
 use std::net::SocketAddr;
 use std::sync::{Arc, RwLock};
 use utoipa::{Modify, OpenApi};
@@ -43,19 +44,29 @@ mod gpu;
 mod hooks;
 mod host;
 mod library;
+mod library_changes;
+mod locks;
 mod native;
 mod own_account;
 pub(crate) mod owner;
+mod pads;
+pub(crate) mod person;
+mod person_session;
 #[cfg(windows)]
 mod pipes;
 mod plugin_access;
 mod plugin_channel;
+mod plugin_net;
 mod plugins;
 mod profiles;
+mod scope;
+mod seat_proxy;
+mod seating;
 mod session;
 mod settings;
 pub(crate) mod shared;
 mod stats;
+mod steam;
 mod store;
 #[cfg(test)]
 mod tests;
@@ -63,11 +74,13 @@ mod theme;
 mod update;
 mod webtransport;
 
+pub(crate) use profiles::{may_wake, start_seat};
+
 /// Default management port — next to the GameStream block (47984…48010).
 ///
 /// Sunshine's web UI is also 47990, so a Sunshine fork and a GameStream-off
-/// host collide here. Move it via [`publish_endpoint`] / `PUNKTFUNK_MGMT_BIND`;
-/// consumers read the bound port rather than assuming this constant.
+/// host collide here. Move it via `--mgmt-bind` / `PUNKTFUNK_MGMT_BIND`; consumers read
+/// the port [`publish_endpoint`] wrote rather than assuming this constant.
 pub const DEFAULT_PORT: u16 = pf_host_config::listen::MGMT_PORT;
 
 /// Filename [`publish_endpoint`] writes next to `mgmt-token`.
@@ -78,8 +91,8 @@ static EFFECTIVE_PORT: std::sync::OnceLock<u16> = std::sync::OnceLock::new();
 
 /// Bound mgmt port, or `0` when this process has no management API.
 ///
-/// The native handshake puts this in every `Welcome` so a client learns it
-/// on the already-authenticated connection. Same value as the endpoint file.
+/// The native handshake puts this in the `Welcome` of every host but a seat's, so a client
+/// learns it on the already-authenticated connection. Same value as the endpoint file.
 /// `0` is required — advertising [`DEFAULT_PORT`] with no listener is worse
 /// than omitting the port.
 pub fn effective_port() -> u16 {
@@ -145,7 +158,7 @@ fn write_endpoint(dir: &std::path::Path, port: u16) -> std::io::Result<std::path
 }
 
 /// One `KEY=VALUE` line: systemd `EnvironmentFile` and
-/// `windows::service::read_env_file_value`. No quoting; a URL has no `=`.
+/// `windows::service::web::read_env_file_value`. No quoting; a URL has no `=`.
 fn endpoint_line(port: u16) -> String {
     format!("PUNKTFUNK_MGMT_URL=https://127.0.0.1:{port}\n")
 }
@@ -153,7 +166,7 @@ fn endpoint_line(port: u16) -> String {
 #[derive(Clone, Debug)]
 pub struct Options {
     pub bind: SocketAddr,
-    /// Bearer on `/api/v1` except `/health`. `None` is unauthenticated.
+    /// Bearer on `/api/v1` except `/health`. [`run`] refuses `None`.
     pub token: Option<String>,
     /// Scripting-runner bearer: [`auth::plugin_may_access`] only. `None` disables the lane.
     pub plugin_token: Option<String>,
@@ -163,6 +176,9 @@ pub struct Options {
     /// The tray's bearer for `/local/summary` (`mgmt_token::mint_tray_token`). `None` serves
     /// no summary: a seat host, or a token file that did not land.
     pub tray_token: Option<String>,
+    /// This start's person token (`crate::person_token`): a seat host of its own whose token
+    /// landed. `None` opens no person session.
+    pub person_token: Option<String>,
     /// This start minted [`Self::plugin_token`] or moved the published endpoint. A runner
     /// already up predates the token, the TLS pin or the port, so it restarts once the API serves.
     pub restart_runner: bool,
@@ -176,6 +192,7 @@ impl Default for Options {
             plugin_token: None,
             plugin_tokens: std::collections::BTreeMap::new(),
             tray_token: None,
+            person_token: None,
             restart_runner: false,
         }
     }
@@ -215,10 +232,13 @@ pub(crate) struct MgmtState {
     identity_fingerprint: Option<[u8; 32]>,
     /// On a door, the seats it passes calls to ([`owner::pass_on`]). `None` on every other host.
     door: Option<Arc<dyn owner::Seats>>,
+    /// A seat host's person token and the sessions it opened. `None` on every other host.
+    person: Option<person_session::PersonAuth>,
 }
 
 /// `native` is the shared native pairing handle when the unified host
-/// runs the native QUIC server.
+/// runs the native QUIC server. On macOS the web console and the plugin runner start
+/// beside the API ([`crate::hostsys::companions`]).
 pub async fn run(
     state: Arc<AppState>,
     opts: Options,
@@ -239,16 +259,8 @@ pub async fn run(
     settings::write_seat_defaults();
     #[cfg(target_os = "windows")]
     crate::windows::background_input::start();
-    // The desk's controllers belong to the console session: the box's host, which runs there,
-    // fences them; a seat host must never claim them for its own session.
-    #[cfg(target_os = "windows")]
-    if !matches!(pf_paths::seat::role(), pf_paths::seat::HostRole::Seat(_))
-        && let Some(session) = pf_win_display::own_session_id()
-    {
-        pf_inject::desk_fence::start(session);
-    }
-    // The tray has no supervisor — HKLM `Run` is a sign-in trigger — so
-    // `StopTrays` and a crash leave no icon until the next logon.
+    // HKLM `Run` starts the tray only at sign-in, so without this watch an installer's stop or
+    // a crash leaves no icon until the next logon.
     #[cfg(target_os = "windows")]
     crate::tray::supervise();
 
@@ -295,6 +307,11 @@ pub async fn run(
         pf_paths::seat::role()
             .is_door()
             .then(|| Arc::new(owner::LiveSeats) as Arc<dyn owner::Seats>),
+        opts.person_token.map(|token| {
+            person_session::PersonAuth::new(token, || {
+                crate::library::View::here().layer().map(str::to_string)
+            })
+        }),
     );
     // The plane's `/mgmt` tunnel dispatches into this very router. A second `app()` would mint
     // its own `DeviceAuth`, and a token earned on one would be refused by the other.
@@ -308,12 +325,15 @@ pub async fn run(
     ));
     #[cfg(not(windows))]
     drop(plugin_tokens);
-    // Plain HTTP answers only while the plane runs: a host serving no browsers listens exactly
-    // as it did before.
+    // Plain HTTP answers only while the plane runs; a host serving no browsers drops plaintext
+    // peers.
     let plain = browser_plane.then(bootstrap_app);
-    if opts.restart_runner {
+    // A macOS runner is this host's own child, started fresh below.
+    if opts.restart_runner && !cfg!(target_os = "macos") {
         crate::plugins::restart_stale_runtime();
     }
+    #[cfg(target_os = "macos")]
+    crate::hostsys::companions::start();
     serve_https_with_plain(opts.bind, app, tls, plain).await
 }
 
@@ -340,7 +360,7 @@ fn bootstrap_app() -> Router {
 }
 
 /// Handler tests call this directly (not only [`run`]).
-#[allow(clippy::too_many_arguments)] // composition root: a param per `MgmtState` field, plus CORS
+#[allow(clippy::too_many_arguments)] // composition root: `MgmtState` fields, CORS, library guard
 fn app(
     state: Arc<AppState>,
     token: Option<String>,
@@ -365,6 +385,8 @@ fn app(
     // The seats a door passes calls to; `None` on any other host. Passed in so a test can be
     // a door with seats of its choosing.
     door: Option<Arc<dyn owner::Seats>>,
+    // A seat host's person sessions; `None` on any other host.
+    person: Option<person_session::PersonAuth>,
 ) -> Router {
     let shared = Arc::new(MgmtState {
         app: state,
@@ -384,15 +406,20 @@ fn app(
         )),
         config_dir,
         door,
+        person,
     });
+    let person_lane = shared.person.is_some();
     let (api_routes, api) = api_router_parts();
-    // Auth, then the door's pass-on, then the library guard and a person's own Linux account: a
+    // Auth, then the door's pass-on, then the library guard and a person's own account: a
     // caller without a credential gets 401, only the lane auth stamped is passed on, and a
     // library write a door passes to the owner never meets the 409 of the box copy.
     let routed = api_routes
-        .route_layer(middleware::from_fn(own_account::gate))
+        .route_layer(middleware::from_fn_with_state(
+            shared.clone(),
+            own_account::gate,
+        ))
         .route_layer(middleware::from_fn(move |req: Request, next: Next| {
-            library::box_library_is_read_only(box_library, req, next)
+            library::box_library_is_read_only(box_library, person_lane, req, next)
         }))
         .route_layer(middleware::from_fn_with_state(
             shared.clone(),
@@ -443,6 +470,7 @@ fn api_router_parts() -> (Router<Arc<MgmtState>>, utoipa::openapi::OpenApi) {
         .routes(routes!(display::set_display_settings))
         .routes(routes!(display::get_display_state))
         .routes(routes!(display::get_display_monitors))
+        .routes(routes!(display::get_display_targets))
         .routes(routes!(display::release_display))
         .routes(routes!(display::set_display_layout))
         .routes(routes!(
@@ -482,6 +510,13 @@ fn api_router_parts() -> (Router<Arc<MgmtState>>, utoipa::openapi::OpenApi) {
         .routes(routes!(webtransport::get_webtransport))
         .routes(routes!(device_auth::post_device_challenge))
         .routes(routes!(device_auth::post_device_token))
+        .routes(routes!(
+            person_session::open_person_session,
+            person_session::close_person_session
+        ))
+        .routes(routes!(person_session::verify_person_session))
+        .routes(routes!(person_session::get_person_profile))
+        .routes(routes!(person_session::get_person_avatar))
         .routes(routes!(native::get_native_pairing))
         .routes(routes!(native::arm_native_pairing))
         .routes(routes!(native::disarm_native_pairing))
@@ -500,7 +535,7 @@ fn api_router_parts() -> (Router<Arc<MgmtState>>, utoipa::openapi::OpenApi) {
         .routes(routes!(native::deny_pending_device))
         .routes(routes!(session::stop_session))
         .routes(routes!(session::request_idr))
-        // Per-session forms of the same three verbs; the id-less ones above stay host-wide.
+        // Per-session forms of stop and IDR; the id-less ones above stay host-wide.
         .routes(routes!(session::stop_one_session))
         .routes(routes!(session::request_session_idr))
         .routes(routes!(session::set_session_audio))
@@ -511,12 +546,18 @@ fn api_router_parts() -> (Router<Arc<MgmtState>>, utoipa::openapi::OpenApi) {
         .routes(routes!(session::stream_session_pads))
         .routes(routes!(
             session::get_session_settings,
-            session::set_session_settings
+            session::set_session_settings,
+            session::clear_session_settings
         ))
         .routes(routes!(session::end_game))
+        .routes(routes!(session::launch_game))
         .routes(routes!(session::release_game_hold))
+        .routes(routes!(session::hand_off_game))
+        .routes(routes!(session::report_handoff))
+        .routes(routes!(steam::list_steam_entries, steam::set_steam_entries))
         .routes(routes!(library::get_library))
         .routes(routes!(library::get_library_page))
+        .routes(routes!(library_changes::stream_library_changes))
         .routes(routes!(library::list_library_scanners))
         .routes(routes!(library::set_library_scanner))
         .routes(routes!(library::set_library_entry_hidden))
@@ -526,6 +567,7 @@ fn api_router_parts() -> (Router<Arc<MgmtState>>, utoipa::openapi::OpenApi) {
             library::update_custom_game,
             library::delete_custom_game
         ))
+        .routes(routes!(library::list_own_titles, library::store_own_titles))
         // A plugin sends its whole set in one PUT; descriptions across a big library outgrow
         // axum's 2 MB default and a 413 fails the entire sync.
         .merge(
@@ -545,6 +587,14 @@ fn api_router_parts() -> (Router<Arc<MgmtState>>, utoipa::openapi::OpenApi) {
             library::set_library_metadata
         ))
         .routes(routes!(library::set_library_art_pick))
+        .routes(routes!(library::get_library_overrides))
+        .routes(routes!(library::create_override_set))
+        .routes(routes!(
+            library::update_override_set,
+            library::delete_override_set
+        ))
+        .routes(routes!(library::set_game_overrides))
+        .routes(routes!(library::set_source_overrides))
         .routes(routes!(library::report_provider_running))
         .routes(routes!(downloads::report_provider_downloads))
         .routes(routes!(downloads::get_downloads))
@@ -580,7 +630,7 @@ fn api_router_parts() -> (Router<Arc<MgmtState>>, utoipa::openapi::OpenApi) {
         .routes(routes!(plugin_channel::attach))
         .routes(routes!(plugins::ingest_plugin_logs))
         // GET and POST share the path — one `routes!` (same-path merge). The plugin lane
-        // reaches these two only; the overview and the decision stay admin by allowlist.
+        // reaches these two and `net/*`; the overview and the decision stay admin by allowlist.
         .routes(routes!(
             plugin_access::get_plugin_access_requests,
             plugin_access::request_plugin_access
@@ -588,6 +638,20 @@ fn api_router_parts() -> (Router<Arc<MgmtState>>, utoipa::openapi::OpenApi) {
         .routes(routes!(plugin_access::get_plugin_access))
         .routes(routes!(plugin_access::decide_plugin_access))
         .routes(routes!(plugin_access::release_plugin_access))
+        .routes(routes!(plugin_net::get_net_tree))
+        .routes(routes!(plugin_net::change_net))
+        // A chunk is up to 8 MiB, past axum's 2 MB default. Each plugin's pipe serves this same
+        // router, so the limit holds there too.
+        .merge(
+            OpenApiRouter::new()
+                .routes(routes!(
+                    plugin_net::read_net_file,
+                    plugin_net::write_net_file
+                ))
+                .layer(axum::extract::DefaultBodyLimit::max(
+                    crate::plugins::netfs::MAX_CHUNK,
+                )),
+        )
         .routes(routes!(emulators::get_emulators))
         .routes(routes!(emulators::get_emulator_registry))
         .routes(routes!(emulators::install_emulator))
@@ -610,9 +674,12 @@ fn api_router_parts() -> (Router<Arc<MgmtState>>, utoipa::openapi::OpenApi) {
         .routes(routes!(store::put_source, store::delete_source))
         .routes(routes!(store::get_runtime, store::set_runtime))
         .routes(routes!(profiles::enumerate_profiles))
-        .routes(routes!(profiles::get_seating, profiles::put_seating))
-        .routes(routes!(profiles::get_seats_doctor))
-        .routes(routes!(profiles::put_door))
+        .routes(routes!(seating::get_seating, seating::put_seating))
+        .routes(routes!(seating::get_seats_doctor))
+        .routes(routes!(seating::put_door))
+        .routes(routes!(pads::list_desk_pads))
+        .routes(routes!(pads::set_desk_pad_holder))
+        .routes(routes!(pads::set_desk_pad_label))
         .routes(routes!(profiles::list_profiles, profiles::create_profile))
         .routes(routes!(profiles::list_windows_accounts))
         .routes(routes!(profiles::set_default_profile))
@@ -629,21 +696,29 @@ fn api_router_parts() -> (Router<Arc<MgmtState>>, utoipa::openapi::OpenApi) {
         .routes(routes!(profiles::unlock_challenge))
         .routes(routes!(
             profiles::list_profile_devices,
+            locks::add_profile_device,
             profiles::sign_out_profile_devices
         ))
         .routes(routes!(profiles::sign_out_profile_device))
+        .routes(routes!(
+            locks::get_profile_lock,
+            locks::lock_profile,
+            locks::unlock_profile
+        ))
+        .routes(routes!(locks::set_profile_pin, locks::clear_profile_pin))
         .routes(routes!(update::get_update_status))
         .routes(routes!(update::force_update_check))
         .routes(routes!(update::apply_update))
         .routes(routes!(actions::list_actions))
         .routes(routes!(actions::invoke_action));
-    let (router, api) = OpenApiRouter::with_openapi(ApiDoc::openapi())
+    let (router, mut api) = OpenApiRouter::with_openapi(ApiDoc::openapi())
         .nest("/api/v1", api_v1)
         .split_for_parts();
+    scope::stamp(&mut api);
     // Any method passes through to the seat's host, so the spec has no one shape to document.
     let router = router.route(
         "/api/v1/profiles/{id}/proxy/{*rest}",
-        axum::routing::any(profiles::proxy_profile_seat),
+        axum::routing::any(seat_proxy::proxy_profile_seat),
     );
     // A plugin page's root and paths, any method: the channel proxy (a wildcard never matches an
     // empty rest). Not an API, so not in the document; admin-lane, as no plugin allowlist names it.

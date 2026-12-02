@@ -21,10 +21,12 @@ import {
 } from "@/api/gen/native/native";
 import { useDialogs } from "@/components/dialogs";
 import { PasswordConfirmDialog } from "@/components/password-confirm";
-import { ROW } from "@/components/stagger";
+import { ROW, ROW_EXIT } from "@/components/stagger";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { fmtAgo } from "@/lib/format";
 import { widensAccess } from "@/lib/password-gates";
+import { platformName } from "@/lib/platform";
 import { m } from "@/paraglide/messages";
 import {
 	ClientPolicySheet,
@@ -50,7 +52,8 @@ export type { PairedProtocol, PairedRow };
 /**
  * ALL paired devices in one list: the native (punktfunk/1) clients and the GameStream/Moonlight
  * clients — two host endpoints — merged and tagged by protocol, each unpair routed back to its
- * own endpoint. `dialogs` are the access, display and rename sheets, mounted once by the page.
+ * own endpoint. `dialogs` are the access and display sheets and the password confirm, mounted
+ * once by the page.
  */
 export function usePairedDevices() {
 	const qc = useQueryClient();
@@ -215,6 +218,14 @@ export function usePairedDevices() {
 		unpairAllNative.isPending || unpairAllMoonlight.isPending;
 
 	const busy = (r: PairedRow) => isUnpairingAll || unpairing === r.fingerprint;
+	const editAccess = (r: PairedRow) =>
+		setEditing({
+			fingerprint: r.fingerprint,
+			name: r.name,
+			grants: r.grants,
+			expiresUnix: r.expiresUnix,
+			untilDisconnect: r.untilDisconnect,
+		});
 	return {
 		rows,
 		list,
@@ -234,16 +245,7 @@ export function usePairedDevices() {
 					? overlaySummary(displaySettings.data?.clients?.[r.fingerprint])
 					: undefined,
 				busy: busy(r),
-				onEditAccess: can.access
-					? () =>
-							setEditing({
-								fingerprint: r.fingerprint,
-								name: r.name,
-								grants: r.grants,
-								expiresUnix: r.expiresUnix,
-								untilDisconnect: r.untilDisconnect,
-							})
-					: undefined,
+				onEditAccess: can.access ? () => editAccess(r) : undefined,
 				onDisplaySettings: can.display ? () => setDisplayTarget(r) : undefined,
 				onRename: can.rename ? () => onRename(r) : undefined,
 				onUnpair: () => onUnpair(r.protocol, r.fingerprint, deviceName(r)),
@@ -257,6 +259,19 @@ export function usePairedDevices() {
 						onOpenChange={(open) => !open && setDisplayTarget(null)}
 						fingerprint={displayTarget.fingerprint}
 						deviceName={deviceName(displayTarget)}
+						grants={
+							hasAccess(displayTarget)
+								? (displayTarget.grants ?? null)
+								: undefined
+						}
+						onEditAccess={
+							hasAccess(displayTarget)
+								? () => {
+										setDisplayTarget(null);
+										editAccess(displayTarget);
+									}
+								: undefined
+						}
 					/>
 				)}
 				<EditAccessSheet
@@ -292,10 +307,12 @@ export function usePairedDevices() {
 	};
 }
 /**
- * One paired device. Its protocol and fingerprint ride the details line. What can be changed is
+ * One paired device. Its details line says how it pairs, what it runs when the host knows, and
+ * when it last connected, or its fingerprint where the host has no time for it; the full
+ * fingerprint is the line's tooltip. What can be changed is
  * what you click, each with a pencil: the name (a Moonlight device's, whose certificate carries
- * none), the access chip, the display line. Unpair is the row's one button. A Moonlight device
- * has full control and says so: the GameStream plane is not governed by grants.
+ * none), the access chip, the display line. Unpair is the row's one button. A Moonlight row
+ * carries no access fields and reads "Full (ungoverned)".
  */
 export const PairedRowView: FC<{
 	row: PairedRow;
@@ -321,17 +338,26 @@ export const PairedRowView: FC<{
 }) => (
 	<motion.li
 		variants={ROW}
+		exit={ROW_EXIT}
 		className="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-4 gap-y-1.5 py-3 md:grid-cols-[minmax(0,1.3fr)_minmax(0,1fr)_minmax(0,1.3fr)_minmax(0,0.6fr)_auto]"
 	>
 		<div className="order-1 min-w-0">
 			<Setting label={m.action_rename()} disabled={busy} onClick={onRename}>
 				<span className="truncate font-medium">{r.name || "—"}</span>
 			</Setting>
-			<div className="truncate text-xs text-muted-foreground">
+			<div
+				className="truncate text-xs text-muted-foreground"
+				title={r.fingerprint}
+			>
 				{r.protocol === "native"
 					? m.pairing_protocol_native()
 					: m.pairing_protocol_moonlight()}{" "}
-				· <span className="font-mono">{r.fingerprint.slice(0, 16)}…</span>
+				· {platformName(r.platform) && <>{platformName(r.platform)} · </>}
+				{r.lastSeenUnix ? (
+					m.devices_last_seen({ when: fmtAgo(r.lastSeenUnix, nowUnix) })
+				) : (
+					<span className="font-mono">{r.fingerprint.slice(0, 16)}…</span>
+				)}
 			</div>
 		</div>
 		<div className="order-2 justify-self-end md:order-5">

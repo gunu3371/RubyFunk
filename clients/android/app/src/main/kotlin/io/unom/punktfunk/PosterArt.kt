@@ -69,7 +69,7 @@ fun posterLoader(context: Context, id: ClientIdentity, address: String, fpHex: S
 /**
  * Poster bytes by URL, one cache for the process: two must not share a directory. It sits above
  * the transport because a poster the stream port served never passes OkHttp's own cache. The
- * first open deletes `art-http`, the HTTP cache it replaced, and Coil's `image_cache`.
+ * first open deletes `art-http`, the old HTTP cache, and Coil's `image_cache`.
  */
 private object PosterCache {
     private var cache: DiskCache? = null
@@ -83,12 +83,10 @@ private object PosterCache {
     }
 }
 
-/** 16 MiB. A body past it is not a poster, and is neither kept nor read whole. */
-private const val POSTER_MAX_BYTES = 16L shl 20
-
 /**
  * A GET answered from [cache] when it holds the URL, else from the network and kept on a 200. A
  * request for the cache alone (`CacheControl.FORCE_CACHE`) misses with a 504, as OkHttp's does.
+ * The client beneath ([mtlsHttpClient]) hands over each body already read and within its cap.
  */
 internal class PosterDiskCache(private val cache: DiskCache) : Interceptor {
     override fun intercept(chain: Interceptor.Chain): Response {
@@ -101,18 +99,14 @@ internal class PosterDiskCache(private val cache: DiskCache) : Interceptor {
         if (kept != null) return answer(req, 200, kept)
         if (req.cacheControl.onlyIfCached) return answer(req, 504, ByteArray(0))
         val resp = chain.proceed(req)
-        if (resp.code != 200 || resp.body.contentLength() > POSTER_MAX_BYTES) return resp
-        // A body of no stated length is buffered no further than the cap.
-        if (resp.body.source().request(POSTER_MAX_BYTES + 1)) return resp
-        val type = resp.body.contentType()
-        val bytes = resp.body.bytes()
+        if (resp.code != 200) return resp
         cache.openEditor(key)?.let { editor ->
             runCatching {
-                cache.fileSystem.write(editor.data) { write(bytes) }
+                cache.fileSystem.write(editor.data) { writeAll(resp.body.source().peek()) }
                 editor.commit()
             }.onFailure { editor.abort() }
         }
-        return resp.newBuilder().body(bytes.toResponseBody(type)).build()
+        return resp
     }
 
     private fun answer(req: Request, code: Int, body: ByteArray): Response =

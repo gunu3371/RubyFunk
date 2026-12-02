@@ -6,10 +6,9 @@ use super::restart::{restart_for, Dial, Restart, RestartFacts};
 use super::*;
 
 impl StreamState {
-    /// `wake` pushes a [`FrameWake`] as each decoded frame lands, via a forwarder that
-    /// owns the pump's frame channel. The run loop can block in `wait_event_timeout`
-    /// and still present the instant a frame arrives. The forwarder exits when the
-    /// pump drops its sender.
+    /// `wake` pushes a [`FrameWake`] when a frame lands in the empty queue ([`FrameQueue`]),
+    /// so the run loop can block in `wait_event_timeout` and still present the instant a
+    /// frame arrives.
     pub(super) fn new(
         params: SessionParams,
         force_software: Arc<AtomicBool>,
@@ -18,38 +17,30 @@ impl StreamState {
         native_refresh_hz: u32,
         knobs: &crate::knobs::Knobs,
     ) -> StreamState {
-        let preset = params.preset.clone();
+        let preset = params.hud_preset();
         // Rate we asked for, until Welcome resolves it. No frames flow before that,
         // so this only has to be sane, not right.
-        let source_interval_ns = frame_interval_ns(params.mode.refresh_hz, native_refresh_hz);
+        let source_interval_ns = frame_interval_ns(
+            params.mode.millihz(),
+            native_refresh_hz.saturating_mul(1000),
+        );
         let retry_params = params.clone();
         let handle = session::start(params);
-        let (wake_tx, wake_rx) = async_channel::bounded(2);
-        let pump_rx = handle.frames.clone();
-        let forwarder_drops = Arc::new(std::sync::atomic::AtomicU32::new(0));
-        let displaced = forwarder_drops.clone();
-        let _ = std::thread::Builder::new()
-            .name("pf-frame-wake".into())
-            .spawn(move || {
-                pf_client_core::audio_rt::boost_and_log("frame-wake");
-                while let Ok(f) = pump_rx.recv_blocking() {
-                    // Newest wins, like the pump's queue; a displaced frame is counted.
-                    if let Ok(Some(_)) = wake_tx.force_send(f) {
-                        displaced.fetch_add(1, Ordering::Relaxed);
-                    }
-                    let _ = wake.push_custom_event(FrameWake);
-                }
-            });
+        let frames = FrameQueue::new(
+            handle.frames.clone(),
+            std::task::Waker::from(Arc::new(FrameWaker(wake))),
+        );
         let clock = LatchClock::new(native_refresh_hz);
         StreamState {
             handle,
-            frames: wake_rx,
+            frames,
             connector: None,
             capture: None,
             cursor_chan: None,
             access: pf_client_core::access::SessionAccess::default(),
             session_notice: None,
             ending_game: None,
+            host_notice: None,
             touch_mouse: crate::touch::SteamTouchMouse::new(in_gamescope()),
             cursor: crate::cursor_model::CursorModel::new(Instant::now()),
             force_software,
@@ -59,6 +50,7 @@ impl StreamState {
             mode_line: String::new(),
             fp_hex: String::new(),
             native_mode: (0, 0, 0),
+            native_mhz: 0,
             preset,
             clock_offset: None,
             video_e2e: None,
@@ -70,7 +62,6 @@ impl StreamState {
             health_seen: None,
             last_forced: 0,
             store: FrameStore::new(usize::from(priority.fifo_capacity())),
-            forwarder_drops,
             mode_period_ns: clock.period_ns(),
             clock,
             pacer: SourcePacer::new(knobs.pace_tail, knobs.vrr_pace),
@@ -91,6 +82,7 @@ impl StreamState {
             resize_sent_at: None,
             resize_requested: None,
             shown_mode: None,
+            titled: None,
             resize_overlay: ResizeIndicator::default(),
             last_video: None,
             screens: Default::default(),
@@ -101,11 +93,14 @@ impl StreamState {
     /// Stop the pump and join its thread before any device-wide idle: the pump submits
     /// decode work to the shared device. The presenter lets go of the decoder's frame
     /// first, so the decoder's teardown gets it back instead of freeing it under a redraw.
-    /// The pump notices `stop` within its 20 ms receive timeout.
+    /// The queued frames go before the join too: the pump's decoder waits for their tokens
+    /// while this thread joins it. The pump notices `stop` within one frame-receive timeout.
     pub(super) fn shutdown(mut self, presenter: &mut Presenter) {
         self.screens = Default::default();
         self.handle.stop.store(true, Ordering::SeqCst);
         presenter.drop_video();
+        self.store.clear();
+        drop_queued(&self.handle.frames);
         if let Some(t) = self.handle.thread.take() {
             let _ = t.join();
         }
@@ -124,9 +119,85 @@ impl StreamState {
     }
 }
 
-/// Replace the params' requested w/h with the window's physical pixel size —
-/// even-floored (the host's `validate_dimensions` rejects odd) and clamped to a
-/// sane minimum — keeping the resolved refresh. Fullscreen, the window is the display.
+/// Close a frame channel and drop what it still holds. A frame's release guard returns its
+/// decoder slot as it drops, so the decoder's teardown never waits on a queue nobody reads;
+/// a producer that sends after this gets its frame back and drops it.
+pub(super) fn drop_queued<T>(frames: &async_channel::Receiver<T>) {
+    frames.close();
+    while frames.try_recv().is_ok() {}
+}
+
+type ArmedRecv<T> = std::pin::Pin<Box<dyn Future<Output = Result<T, async_channel::RecvError>>>>;
+
+/// A decoder's frame channel, read so that each frame wakes the run loop. While the channel
+/// is empty a receive stays armed with a waker that pushes [`FrameWake`]. The decoder's send
+/// runs that waker on the decoder's own thread, so SDL's wait ends with no thread between.
+/// The channel is the decoder's: depth 2, newest wins.
+pub(super) struct FrameQueue<T: 'static = DecodedFrame> {
+    rx: async_channel::Receiver<T>,
+    armed: Option<ArmedRecv<T>>,
+    waker: std::task::Waker,
+}
+
+impl<T: 'static> FrameQueue<T> {
+    pub(super) fn new(rx: async_channel::Receiver<T>, waker: std::task::Waker) -> FrameQueue<T> {
+        FrameQueue {
+            rx,
+            armed: None,
+            waker,
+        }
+    }
+
+    /// The oldest queued frame. `None` on an open channel leaves a receive armed, so the next
+    /// send wakes the loop.
+    pub(super) fn try_recv(&mut self) -> Option<T> {
+        if self.armed.is_none() {
+            match self.rx.try_recv() {
+                Ok(frame) => return Some(frame),
+                Err(async_channel::TryRecvError::Closed) => return None,
+                Err(async_channel::TryRecvError::Empty) => {
+                    let rx = self.rx.clone();
+                    self.armed = Some(Box::pin(async move { rx.recv().await }));
+                }
+            }
+        }
+        let armed = self.armed.as_mut()?;
+        let polled = armed
+            .as_mut()
+            .poll(&mut std::task::Context::from_waker(&self.waker));
+        match polled {
+            std::task::Poll::Ready(received) => {
+                self.armed = None;
+                received.ok()
+            }
+            std::task::Poll::Pending => None,
+        }
+    }
+
+    /// The waker this queue arms with, for another decoder's queue.
+    pub(super) fn waker(&self) -> &std::task::Waker {
+        &self.waker
+    }
+}
+
+/// Pushes [`FrameWake`]. It runs on the thread that sends into, or closes, a frame channel
+/// with a receive armed.
+struct FrameWaker(sdl3::event::EventSender);
+
+impl std::task::Wake for FrameWaker {
+    fn wake(self: Arc<Self>) {
+        self.wake_by_ref();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        let _ = self.0.push_custom_event(FrameWake);
+    }
+}
+
+/// Replace the params' requested w/h with the window's physical pixel size × the render
+/// scale — even-floored (the host's `validate_dimensions` rejects odd) and clamped to a
+/// sane minimum — keeping the resolved refresh. Above 1x the view is the window's own
+/// pixels. Fullscreen, the window is the display.
 pub(super) fn apply_match_window(
     params: &mut SessionParams,
     window: &sdl3::video::Window,
@@ -134,19 +205,41 @@ pub(super) fn apply_match_window(
     max_dim: u32,
 ) {
     let (pw, ph) = window.size_in_pixels();
-    // × the render scale (even + codec-clamped) so match-window supersamples like the
-    // fixed-mode path; 1.0 leaves the window's native pixels.
-    let (w, h) = punktfunk_core::render_scale::apply(pw, ph, render_scale, max_dim);
+    let ((w, h), view) = window_mode(pw, ph, render_scale, max_dim);
     params.mode.width = w;
     params.mode.height = h;
+    params.view = view;
     tracing::info!(
         w,
         h,
+        ?view,
         "match-window: requesting the scaled window pixel size"
     );
 }
 
-/// Follow the live mode slot (any accepted ack — follower, another trigger, or rollback).
+/// The mode a `pw`×`ph` pixel window asks for at `render_scale`, and the view beside it:
+/// `None` at 1x and below, which also clears a view asked for before.
+pub(super) fn window_mode(
+    pw: u32,
+    ph: u32,
+    render_scale: f64,
+    max_dim: u32,
+) -> ((u32, u32), Option<(u32, u32)>) {
+    use punktfunk_core::render_scale::{apply, view};
+    (
+        apply(pw, ph, render_scale, max_dim),
+        view(pw, ph, render_scale, max_dim),
+    )
+}
+
+/// `1920×1080@59.94`: a session's mode, for the title and the log.
+fn mode_line(m: &Mode) -> String {
+    let hz = punktfunk_core::config::hz_label(m.millihz());
+    format!("{}×{}@{hz}", m.width, m.height)
+}
+
+/// Follow the live mode slot (any accepted ack — follower, another trigger, or rollback), and
+/// title the window with the picture on screen.
 pub(super) fn hud_mode_tick(
     st: &mut StreamState,
     window: &mut sdl3::video::Window,
@@ -156,22 +249,29 @@ pub(super) fn hud_mode_tick(
         return;
     };
     let m = c.mode();
+    // The title names the picture on screen: a host that scales sends less than its mode.
+    let picture = st.last_video.unwrap_or((m.width, m.height));
+    if st.titled != Some((picture, m.millihz())) {
+        st.titled = Some((picture, m.millihz()));
+        let (w, h) = picture;
+        let hz = punktfunk_core::config::hz_label(m.millihz());
+        let _ = window.set_title(&format!("{title_base} · {w}×{h}@{hz}"));
+    }
     if st.shown_mode.is_some_and(|prev| prev != m) {
-        st.mode_line = format!("{}×{}@{}", m.width, m.height, m.refresh_hz);
+        st.mode_line = mode_line(&m);
         tracing::info!(mode = %st.mode_line, "stream mode switched");
-        let _ = window.set_title(&format!("{title_base} · {}", st.mode_line));
         // A switch is a full host-side rebuild: the interval the cushion is bounded by
         // can change, and the gap must re-anchor the cadence estimate rather than slew over.
-        st.source_interval_ns = frame_interval_ns(m.refresh_hz, 0);
+        st.source_interval_ns = frame_interval_ns(m.millihz(), 0);
         st.pacer.reset();
     }
     st.shown_mode = Some(m);
 }
 
-/// Fire the debounced `Reconfigure` once ~400 ms pass with no further resize events.
-/// Physical pixels, even-floored, clamped ≥ 320×200; ≥ 1 s between requests (the accept
-/// ack round-trips in milliseconds, so the spacing also keeps ~one request outstanding);
-/// each distinct size requested at most once (rejected sizes and host-side rollbacks).
+/// Fire the debounced `Reconfigure` once [`resize_decision`] settles. Physical pixels × the
+/// render scale, with the view [`window_mode`] pairs with them. [`resize_decision`] owns the
+/// debounce, the spacing between requests (the accept ack round-trips in milliseconds, so the
+/// spacing also keeps ~one request outstanding), the clamp, and the once-per-ask rule.
 pub(super) fn resize_tick(
     st: &mut StreamState,
     window: &mut sdl3::video::Window,
@@ -184,17 +284,16 @@ pub(super) fn resize_tick(
         return; // not connected yet — the pending stamp survives until we are
     };
     let m = c.mode();
-    // × the render scale so a resize under Match-window targets the same supersampled
-    // space the live mode is in. resize_decision re-normalizes idempotently.
+    // resize_decision re-normalizes idempotently.
     let (pw, ph) = window.size_in_pixels();
-    let pixel_size = punktfunk_core::render_scale::apply(pw, ph, render_scale, max_dim);
+    let (pixel_size, view) = window_mode(pw, ph, render_scale, max_dim);
     match resize_decision(
         Instant::now(),
         &mut st.resize_pending,
         st.resize_sent_at,
         st.resize_requested,
-        (m.width, m.height),
-        pixel_size,
+        ((m.width, m.height), st.params.view),
+        (pixel_size, view),
     ) {
         ResizeAction::Wait => {}
         ResizeAction::Settled(target) => {
@@ -205,46 +304,52 @@ pub(super) fn resize_tick(
                 let (lw, lh) = window.size();
                 persist(lw, lh);
             }
-            let Some((w, h)) = target else { return };
-            tracing::info!(w, h, "window resized — requesting mode switch");
-            if c.request_mode(Mode {
+            let Some(((w, h), view)) = target else { return };
+            tracing::info!(w, h, ?view, "window resized — requesting mode switch");
+            // The live rate stays, fraction and all.
+            let mode = Mode {
                 width: w,
                 height: h,
-                refresh_hz: m.refresh_hz,
-            })
-            .is_err()
-            {
+                ..m
+            };
+            if c.request_mode_view(mode, view).is_err() {
                 tracing::warn!("mode-switch request dropped — control channel closed");
             }
-            st.resize_requested = Some((w, h));
+            // A redial asks for the connector's mode; the view rides beside it.
+            st.params.view = view;
+            st.resize_requested = Some(((w, h), view));
             st.resize_sent_at = Some(Instant::now());
             // Scrim + spinner until a frame at this size lands: the live drag stays
             // sharp; only the host's rebuild gap is covered.
-            st.resize_overlay.steering(w, h, Instant::now());
+            st.resize_overlay.steering((w, h), view, Instant::now());
         }
     }
 }
+
+/// A mode ask's size and the view it is shown at (`None` = the mode itself).
+pub(super) type SizeAsk = ((u32, u32), Option<(u32, u32)>);
 
 /// What one [`resize_decision`] tick decided.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum ResizeAction {
     /// Nothing to do yet — the pending stamp is kept so a later tick retries.
     Wait,
-    /// Debounce settled (caller persists the window size). `None` when the size needs no
-    /// switch (equal to the streamed mode, or this exact size was already requested).
-    Settled(Option<(u32, u32)>),
+    /// Debounce settled (caller persists the window size). `None` when the ask needs no
+    /// switch (equal to the streamed mode and view, or this exact ask was already sent).
+    Settled(Option<SizeAsk>),
 }
 
 /// Debounce to resize-end, ≥ 1 s between requests, physical pixels even-floored and
-/// clamped ≥ 320×200, skip when equal to the streamed mode, each distinct size at most
-/// once (covers rejected sizes and host-side rollbacks).
+/// clamped ≥ 320×200, skip when the mode and view are what streams, each distinct ask at
+/// most once (covers rejected sizes and host-side rollbacks). A clamped mode still moves
+/// its view.
 pub(super) fn resize_decision(
     now: Instant,
     pending: &mut Option<Instant>,
     sent_at: Option<Instant>,
-    requested: Option<(u32, u32)>,
-    current: (u32, u32),
-    pixel_size: (u32, u32),
+    requested: Option<SizeAsk>,
+    current: SizeAsk,
+    (pixel_size, view): SizeAsk,
 ) -> ResizeAction {
     const DEBOUNCE: Duration = Duration::from_millis(400);
     const SPACING: Duration = Duration::from_secs(1);
@@ -258,7 +363,10 @@ pub(super) fn resize_decision(
         return ResizeAction::Wait; // keep the pending stamp — a later tick retries
     }
     *pending = None;
-    let target = ((pixel_size.0 & !1).max(320), (pixel_size.1 & !1).max(200));
+    let target = (
+        ((pixel_size.0 & !1).max(320), (pixel_size.1 & !1).max(200)),
+        view,
+    );
     if current == target || requested == Some(target) {
         return ResizeAction::Settled(None);
     }
@@ -270,20 +378,24 @@ pub(super) fn resize_decision(
 /// on. A scrim + spinner from request until the sharp new-resolution frame is on screen.
 ///
 /// Driven by signals the presenter already has (no new protocol):
-/// * START — [`resize_tick`] reports the size it just requested (`steering`).
-/// * END — decode reports each frame's dimensions; when they reach the target
-///   (`decoded`). The accepted-switch ack alone cannot end it: the ack round-trips in
-///   milliseconds, ahead of the host's rebuild.
-/// * TIMEOUT — a switch that never delivers the exact target (reject, cap, or
-///   corrective ack); `tick` clears it after [`ResizeIndicator::TIMEOUT`].
+/// * START — [`resize_tick`] reports the mode and view it just requested (`steering`).
+/// * END — decode reports each frame's dimensions; when they reach either (`decoded`): a
+///   host that reads the view encodes it, any other host the mode. The accepted-switch ack
+///   alone cannot end it: the ack round-trips in milliseconds, ahead of the host's rebuild.
+/// * REFUSED — the host refused a switch (`refusals`): no frame at the target is coming.
+/// * TIMEOUT — a switch that never delivers the exact target (cap, or corrective ack);
+///   `tick` clears it after [`ResizeIndicator::TIMEOUT`].
 ///
 /// Pure + clock-injected so the transition logic is unit-tested without a live session.
 #[derive(Default)]
 pub(super) struct ResizeIndicator {
-    /// Size the follower is steering toward — `Some` ⇔ show the scrim + spinner.
-    target: Option<(u32, u32)>,
+    /// The mode and the view the follower is steering toward — `Some` ⇔ show the scrim +
+    /// spinner. Without a view both are the mode.
+    target: Option<[(u32, u32); 2]>,
     /// When the current active span began — the timeout is measured from here.
     since: Option<Instant>,
+    /// The connector's refusal count as last read.
+    refused: u32,
 }
 
 impl ResizeIndicator {
@@ -294,18 +406,29 @@ impl ResizeIndicator {
         self.target.is_some()
     }
 
-    /// A switch to `w`×`h` was just requested. The timeout re-arms only when the target
-    /// actually changes, so a drag through several sizes never trips it mid-gesture.
-    pub(super) fn steering(&mut self, w: u32, h: u32, now: Instant) {
-        if self.target != Some((w, h)) {
+    /// A switch to `mode`, shown at `view`, was just requested. The timeout re-arms only when
+    /// the target actually changes, so a drag through several sizes never trips it
+    /// mid-gesture.
+    pub(super) fn steering(&mut self, mode: (u32, u32), view: Option<(u32, u32)>, now: Instant) {
+        let target = [mode, view.unwrap_or(mode)];
+        if self.target != Some(target) {
             self.since = Some(now);
         }
-        self.target = Some((w, h));
+        self.target = Some(target);
     }
 
-    /// A decoded frame at `w`×`h`. Clears once it matches the steered target.
+    /// A decoded frame at `w`×`h`. Clears once it matches the steered mode or view.
     pub(super) fn decoded(&mut self, w: u32, h: u32) {
-        if self.target == Some((w, h)) {
+        if self.target.is_some_and(|t| t.contains(&(w, h))) {
+            self.target = None;
+            self.since = None;
+        }
+    }
+
+    /// The connector's [`mode_refusals`](NativeClient::mode_refusals): a new
+    /// refusal drops the scrim at once.
+    pub(super) fn refusals(&mut self, count: u32) {
+        if std::mem::replace(&mut self.refused, count) != count {
             self.target = None;
             self.since = None;
         }
@@ -354,6 +477,9 @@ pub(super) fn ring_facts(
         pad_mouse: c.pad_mouse_mode(target),
         audio_mute: c.audio_mute(),
         pointer_granted: c.access_grants() & punktfunk_core::quic::GRANT_POINTER != 0,
+        // Gamescope owns the one surface: nothing to minimize or leave fullscreen into.
+        windowed: !in_gamescope(),
+        pointer_capture: st.capture.is_some(),
         pad_type,
         mode: (m.width, m.height, m.refresh_hz),
         native_mode: st.native_mode,
@@ -361,14 +487,13 @@ pub(super) fn ring_facts(
         mgmt_port: c.mgmt_port(),
         fp_hex: st.fp_hex.clone(),
         host_name: opts.window_title.clone(),
-        streamed_game: streamed_game(&st.params.host, (c.mgmt_port(), st.params.port), &st.fp_hex),
+        streamed_game: streamed_game(&st.fp_hex),
     }
 }
 
-/// The game this device launched that this stream plays, from the running cache. Keeps
-/// the cache fresh too: [`pf_client_core::library::refresh_running`] is TTL-gated.
-fn streamed_game(addr: &str, (mgmt, port): (u16, u16), fp_hex: &str) -> Option<(String, String)> {
-    pf_client_core::library::refresh_running(addr, mgmt, port, fp_hex);
+/// The game this device launched that this stream plays, from the running cache. The
+/// stream's 1 Hz window close keeps that cache fresh.
+pub(super) fn streamed_game(fp_hex: &str) -> Option<(String, String)> {
     pf_client_core::library::running(fp_hex)
         .into_iter()
         .find(|g| g.streamed_here())
@@ -460,7 +585,7 @@ impl Shell {
     /// Dial the stream's host again as `r` says, on a clone of its params with a fresh
     /// demote flag: the old one would open a software decoder on good hardware. The host,
     /// port and `launch` ride along verbatim: the resume id is keyed on the host and port,
-    /// and pf-vdisplay's reuse key includes the launch command, so the running game stays.
+    /// and pf-vdisplay's reuse keys leave the launch command out, so a kept display is reused.
     fn restart(&mut self, stream: &mut Option<StreamState>, r: Restart<'_>) {
         let Some(st) = stream.as_mut() else {
             return;
@@ -501,12 +626,8 @@ impl Shell {
         let force_software = Arc::new(AtomicBool::new(false));
         params.force_software = force_software.clone();
         self.end_stream(stream, SessionPhase::Reconnecting(r.phase));
-        let mut next = self.start_stream(params, force_software);
+        let mut next = self.start_stream(params, force_software, None);
         next.redials = redials;
-        // The player's mute rides along: its uplink reads the flag once it runs.
-        if r.keep_mic_muted {
-            next.handle.mic.set_muted(true);
-        }
         *stream = Some(next);
     }
 
@@ -589,8 +710,9 @@ impl Shell {
             c.disconnect_quit();
             return;
         }
-        st.mode_line = format!("{}×{}@{}", m.width, m.height, m.refresh_hz);
+        st.mode_line = mode_line(&m);
         st.native_mode = (m.width, m.height, m.refresh_hz);
+        st.native_mhz = m.millihz();
         st.fp_hex = pf_client_core::trust::hex(&fingerprint);
         // Pre-fetch the ring's host-action slots here, never when it opens.
         let host_addr = st.params.host.clone();
@@ -599,7 +721,7 @@ impl Shell {
         pf_client_core::library::refresh_running(&host_addr, ports.0, ports.1, &st.fp_hex);
         // The resolved rate — a `0 = native` request becomes a real number
         // here, last moment before frames start arriving.
-        st.source_interval_ns = frame_interval_ns(m.refresh_hz, self.native.refresh_hz);
+        st.source_interval_ns = frame_interval_ns(m.millihz(), self.native.millihz());
         tracing::info!(mode = %st.mode_line, "connected");
         // Which touch devices SDL sees. Under gamescope this is the tell
         // for whether Steam Input hands the touchscreen through as touch:
@@ -635,7 +757,7 @@ impl Shell {
             && c.host_caps2() & punktfunk_core::quic::HOST_CAP2_TOUCH == 0
         {
             st.session_notice = Some((
-                "This host does not accept touch — using the trackpad model".into(),
+                pf_l10n::client::notice_touch_unsupported().into(),
                 Instant::now(),
             ));
             TouchMode::Trackpad
@@ -669,11 +791,14 @@ impl Shell {
         }
     }
 
-    /// A new stream on `params`, sized to the window under Match-window.
+    /// A new stream on `params`, sized to the window under Match-window, with the size its
+    /// picture has on the glass. `asked` is a window size requested just before, which the
+    /// window may not have yet.
     pub(super) fn start_stream(
         &self,
         mut params: SessionParams,
         force_software: Arc<AtomicBool>,
+        asked: Option<(u32, u32)>,
     ) -> StreamState {
         if self.opts.match_window {
             apply_match_window(
@@ -683,6 +808,7 @@ impl Shell {
                 self.opts.render_scale_max_dim,
             );
         }
+        params.display_mm = self.display_mm(&params, asked);
         let mut screens = screens::ScreenWindows::default();
         params.screens = self.plan_screens(&mut screens, params.shows_screens, params.mode);
         let mut st = StreamState::new(
@@ -697,6 +823,33 @@ impl Shell {
         st
     }
 
+    /// The size `p.mode` has on the window's panel, as `p.video_fit` places it over the size
+    /// the client asked for ([`crate::display_size::shown_px`]); the whole panel under
+    /// Match-window. The host keeps it for the session: a later resize or move sends none.
+    fn display_mm(&self, p: &SessionParams, asked: Option<(u32, u32)>) -> Option<(u16, u16)> {
+        let panel = window_panel_mm(&self.window);
+        let desktop = super::shell::native_mode_of(&self.window).unwrap_or(self.native);
+        let desktop = (desktop.width, desktop.height);
+        let shown = crate::display_size::shown_px(
+            self.fullscreen,
+            desktop,
+            asked,
+            self.window.size_in_pixels(),
+        );
+        let mm = panel.and_then(|panel| {
+            crate::display_size::picture_mm(
+                (p.mode.width, p.mode.height),
+                shown,
+                desktop,
+                panel,
+                p.video_fit,
+                self.opts.match_window,
+            )
+        });
+        tracing::info!(?panel, ?mm, "picture size for the host's display");
+        mm
+    }
+
     /// Take the settings this console launch resolved: the console outlives every stream, and
     /// the player may change them between two. Not in `start_stream`: a retry rebuilds from a
     /// clone of these params and would undo a stats chord the player just made.
@@ -705,6 +858,8 @@ impl Shell {
         if self.pacing_active {
             self.present_priority = p.present_priority;
         }
+        let ring = self.overlay.is_some();
+        (self.shortcuts, self.keys) = super::shortcuts::adopt(&p.shortcuts, &self.gamepad, ring);
         let o = &mut self.opts;
         o.touch_mode = p.touch_mode;
         o.mouse_mode = p.mouse_mode;
@@ -755,7 +910,8 @@ impl Shell {
 
 impl Shell {
     /// Browse mode's console: menu events while no stream is engaged, and the action the
-    /// console took. `Break` is the console's Quit.
+    /// console took; a launch refused before its dial ends the console's connect. `Break` is
+    /// the console's Quit.
     pub(super) fn browse_tick(
         &mut self,
         stream: &mut Option<StreamState>,
@@ -802,6 +958,11 @@ impl Shell {
                         self.presenter.vulkan_decode(),
                     ) {
                         ActionOutcome::Handled => {}
+                        ActionOutcome::Refused => {
+                            if let Some(o) = self.overlay.as_mut() {
+                                o.session_phase(SessionPhase::Ended(None));
+                            }
+                        }
                         ActionOutcome::Start(params) => {
                             // A live pump here would be detached by the assignment —
                             // `StreamState` has no `Drop`, so its thread would keep
@@ -815,7 +976,7 @@ impl Shell {
                                 prev.shutdown(&mut self.presenter);
                             }
                             self.adopt_launch(&params);
-                            *stream = Some(self.start_stream(*params, force_software));
+                            *stream = Some(self.start_stream(*params, force_software, None));
                             if let Some(o) = self.overlay.as_mut() {
                                 o.session_phase(SessionPhase::Connecting);
                             }
@@ -855,6 +1016,9 @@ impl Shell {
         }
         // A switch the host rejected/capped never delivers the exact target frame —
         // drop the scrim so it cannot linger.
+        if let Some(c) = &st.connector {
+            st.resize_overlay.refusals(c.mode_refusals());
+        }
         st.resize_overlay.tick(Instant::now());
         // Touch long-press: a still finger raises no SDL event, so the gesture engine
         // needs the clock — SDL ticks, the millisecond base the finger timestamps use.
@@ -863,8 +1027,7 @@ impl Shell {
         }
     }
 
-    /// The ring's commands this pass. Stats tier, keyboard, pad mouse, controller type, stream
-    /// mute and system buttons are the loop's; the rest go to [`Shell::ring_command`].
+    /// The ring's commands this pass ([`Shell::run_ring_command`]).
     pub(super) fn ring_tick(&mut self, stream: &mut Option<StreamState>) {
         let mut ring_cmds = Vec::new();
         if let (Some(o), true) = (self.overlay.as_mut(), stream.is_some()) {
@@ -874,36 +1037,47 @@ impl Shell {
         }
         for cmd in ring_cmds {
             tracing::info!(?cmd, "ring");
-            match cmd {
-                RingCommand::CycleStats => {
-                    bump_stats_tier(&mut self.stats_verbosity, stream);
+            self.run_ring_command(stream, cmd, self.ring_opener);
+        }
+    }
+
+    /// One command from the ring or a shortcut. Stats tier, keyboard, pad mouse, controller
+    /// type, stream mute and system buttons are the loop's; the rest go to
+    /// [`Shell::ring_command`]. `opener` is the pad the command came from.
+    pub(super) fn run_ring_command(
+        &mut self,
+        stream: &mut Option<StreamState>,
+        cmd: RingCommand,
+        opener: Option<u8>,
+    ) {
+        match cmd {
+            RingCommand::CycleStats => {
+                bump_stats_tier(&mut self.stats_verbosity, stream);
+            }
+            RingCommand::Keyboard => self.ring_keyboard = !self.ring_keyboard,
+            RingCommand::CyclePadMouse => {
+                if let Some(c) = stream.as_ref().and_then(|st| st.connector.as_ref()) {
+                    cycle_pad_mouse(c, opener);
                 }
-                RingCommand::Keyboard => self.ring_keyboard = !self.ring_keyboard,
-                RingCommand::CyclePadMouse => {
-                    if let Some(c) = stream.as_ref().and_then(|st| st.connector.as_ref()) {
-                        cycle_pad_mouse(c, self.ring_opener);
-                    }
+            }
+            RingCommand::ToggleStreamMute => {
+                if let Some(c) = stream.as_ref().and_then(|st| st.connector.as_ref()) {
+                    let on = c.audio_mute() & punktfunk_core::client::AUDIO_MUTE_LOCAL != 0;
+                    c.set_audio_muted(!on);
                 }
-                RingCommand::ToggleStreamMute => {
-                    if let Some(c) = stream.as_ref().and_then(|st| st.connector.as_ref()) {
-                        let on = c.audio_mute() & punktfunk_core::client::AUDIO_MUTE_LOCAL != 0;
-                        c.set_audio_muted(!on);
-                    }
-                }
-                // The pad worker owns the wire index and the owed release, so this one is
-                // the service's, not `ring_command`'s.
-                RingCommand::TapButton(bit) => self.gamepad.tap_button(bit),
-                // This stream only: the next connect reads the saved setting again.
-                RingCommand::CyclePadType => {
-                    let next = pf_client_core::overlay_actions::next_pad_type(
-                        self.gamepad.kind_override(),
-                    );
-                    self.gamepad.set_kind_override(next);
-                }
-                other => {
-                    if let Some(st) = stream.as_mut() {
-                        self.ring_command(other, st);
-                    }
+            }
+            // The pad worker owns the wire index and the owed release, so this one is
+            // the service's, not `ring_command`'s.
+            RingCommand::TapButton(bit) => self.gamepad.tap_button(bit),
+            // This stream only: the next connect reads the saved setting again.
+            RingCommand::CyclePadType => {
+                let next =
+                    pf_client_core::overlay_actions::next_pad_type(self.gamepad.kind_override());
+                self.gamepad.set_kind_override(next);
+            }
+            other => {
+                if let Some(st) = stream.as_mut() {
+                    self.ring_command(other, st);
                 }
             }
         }
@@ -912,7 +1086,7 @@ impl Shell {
 
 impl Shell {
     /// Run one ring command against the live session (stats tier, keyboard, system buttons,
-    /// controller mouse and controller type are the loop's own, handled at the call site).
+    /// controller mouse and controller type are [`Shell::run_ring_command`]'s).
     pub(super) fn ring_command(&mut self, cmd: RingCommand, st: &mut StreamState) {
         match cmd {
             RingCommand::EndStream => {
@@ -954,7 +1128,14 @@ impl Shell {
                 self.capture_off();
             }
             RingCommand::ToggleMic => {
-                st.handle.mic.toggle();
+                // The one toggle: every ring slot, shortcut and pad chord lands here, and the
+                // next session starts from the mute it saves.
+                if let Some(muted) = st.handle.mic.toggle() {
+                    pf_client_core::trust::Settings::update(|s| {
+                        s.set_mic_muted(muted);
+                        true
+                    });
+                }
             }
             RingCommand::ToggleScrollInvert => {
                 if let Some(c) = st
@@ -963,6 +1144,10 @@ impl Shell {
                     .filter(|c| c.access_grants() & punktfunk_core::quic::GRANT_POINTER != 0)
                 {
                     c.set_invert_scroll(!c.invert_scroll());
+                    // Inverted scroll keeps the fingers off the host's touchpad.
+                    if let Some(cap) = &mut st.capture {
+                        cap.follow_touch_mode();
+                    }
                 }
             }
             RingCommand::CycleTouchMode => {
@@ -980,18 +1165,28 @@ impl Shell {
                     cap.set_touch_mode(next);
                 }
             }
+            // The ring picks the host's mode itself: a new size is shown at it, with no view. A
+            // rate pick keeps the size, and core keeps its view.
             RingCommand::RequestMode {
                 width,
                 height,
                 refresh_hz,
             } => {
                 if let Some(c) = &st.connector {
-                    if let Err(e) = c.request_mode(punktfunk_core::config::Mode {
-                        width,
-                        height,
-                        refresh_hz,
-                    }) {
+                    let live = c.mode();
+                    // The ring's own rate is the one this session connected at, fraction and
+                    // all; every other rate it offers is whole hertz.
+                    let mhz = if refresh_hz == st.native_mode.2 {
+                        st.native_mhz
+                    } else {
+                        refresh_hz.saturating_mul(1000)
+                    };
+                    let mode = punktfunk_core::config::Mode::exact(width, height, mhz);
+                    if let Err(e) = c.request_mode(mode) {
                         tracing::warn!(error = %e, "ring: mode request");
+                    }
+                    if (live.width, live.height) != (width, height) {
+                        st.params.view = None;
                     }
                 }
             }
@@ -1005,6 +1200,16 @@ impl Shell {
                         cap.send_chord(&vks);
                     }
                 }
+            }
+            RingCommand::ToggleCapture => self.toggle_capture(st),
+            RingCommand::ToggleMouseMode => self.toggle_mouse_mode(st),
+            RingCommand::ToggleFullscreen => self.toggle_fullscreen(Some(st)),
+            RingCommand::Minimize => {
+                if let Some(cap) = &mut st.capture {
+                    cap.release(true);
+                }
+                self.capture_off();
+                self.window.minimize();
             }
             RingCommand::CycleStats
             | RingCommand::Keyboard
@@ -1024,10 +1229,11 @@ mod tests {
     fn resize_decision_follows_the_d2_discipline() {
         let t0 = Instant::now();
         let ms = Duration::from_millis;
+        let at = |w, h| ((w, h), None);
 
         let mut pending = None;
         assert_eq!(
-            resize_decision(t0, &mut pending, None, None, (1280, 720), (1000, 600)),
+            resize_decision(t0, &mut pending, None, None, at(1280, 720), at(1000, 600)),
             ResizeAction::Wait
         );
 
@@ -1039,8 +1245,8 @@ mod tests {
                 &mut pending,
                 None,
                 None,
-                (1280, 720),
-                (1000, 600)
+                ((1280, 720), None),
+                ((1000, 600), None)
             ),
             ResizeAction::Wait
         );
@@ -1053,10 +1259,10 @@ mod tests {
                 &mut pending,
                 None,
                 None,
-                (1280, 720),
-                (1001, 601)
+                ((1280, 720), None),
+                ((1001, 601), None)
             ),
-            ResizeAction::Settled(Some((1000, 600))),
+            ResizeAction::Settled(Some(((1000, 600), None))),
             "odd pixels floor to even"
         );
         assert!(pending.is_none(), "pending consumed");
@@ -1069,9 +1275,9 @@ mod tests {
                 t0 + ms(900),
                 &mut pending,
                 Some(t0),
-                Some((1000, 600)),
-                (1280, 720),
-                (800, 500)
+                Some(((1000, 600), None)),
+                ((1280, 720), None),
+                ((800, 500), None)
             ),
             ResizeAction::Wait
         );
@@ -1081,11 +1287,11 @@ mod tests {
                 t0 + ms(1000),
                 &mut pending,
                 Some(t0),
-                Some((1000, 600)),
-                (1280, 720),
-                (800, 500)
+                Some(((1000, 600), None)),
+                ((1280, 720), None),
+                ((800, 500), None)
             ),
-            ResizeAction::Settled(Some((800, 500)))
+            ResizeAction::Settled(Some(((800, 500), None)))
         );
 
         // Equal to the streamed mode → settle (persist) but no request.
@@ -1096,8 +1302,8 @@ mod tests {
                 &mut pending,
                 None,
                 None,
-                (1280, 720),
-                (1280, 720)
+                ((1280, 720), None),
+                ((1280, 720), None)
             ),
             ResizeAction::Settled(None)
         );
@@ -1110,9 +1316,9 @@ mod tests {
                 t0 + ms(400),
                 &mut pending,
                 None,
-                Some((1000, 600)),
-                (1280, 720),
-                (1000, 600)
+                Some(((1000, 600), None)),
+                ((1280, 720), None),
+                ((1000, 600), None)
             ),
             ResizeAction::Settled(None)
         );
@@ -1125,10 +1331,25 @@ mod tests {
                 &mut pending,
                 None,
                 None,
-                (1280, 720),
-                (100, 80)
+                ((1280, 720), None),
+                ((100, 80), None)
             ),
-            ResizeAction::Settled(Some((320, 200)))
+            ResizeAction::Settled(Some(((320, 200), None)))
+        );
+
+        // A clamped mode with a new view is an ask of its own.
+        let mut pending = Some(t0);
+        let viewed = ((1280, 720), Some((960, 540)));
+        assert_eq!(
+            resize_decision(
+                t0 + ms(400),
+                &mut pending,
+                None,
+                None,
+                at(1280, 720),
+                viewed
+            ),
+            ResizeAction::Settled(Some(viewed))
         );
     }
 
@@ -1140,7 +1361,7 @@ mod tests {
         let mut ind = ResizeIndicator::default();
         assert!(!ind.active());
 
-        ind.steering(1000, 600, t0);
+        ind.steering((1000, 600), None, t0);
         assert!(ind.active());
 
         // A stale old-mode frame still draining does not lift it.
@@ -1154,11 +1375,19 @@ mod tests {
 
         // A switch whose target frame never arrives (rejected / host-capped) times out.
         let mut ind = ResizeIndicator::default();
-        ind.steering(1000, 600, t0);
+        ind.steering((1000, 600), None, t0);
         ind.tick(t0 + ResizeIndicator::TIMEOUT - ms(1));
         assert!(ind.active(), "still within the timeout window");
         ind.tick(t0 + ResizeIndicator::TIMEOUT);
         assert!(!ind.active(), "timeout lifts a switch that never delivered");
+
+        // A refusal lifts it at once; an unchanged count does not.
+        let mut ind = ResizeIndicator::default();
+        ind.steering((1000, 600), None, t0);
+        ind.refusals(0);
+        assert!(ind.active(), "no refusal yet");
+        ind.refusals(1);
+        assert!(!ind.active(), "the host refused the switch");
     }
 
     #[test]
@@ -1168,9 +1397,9 @@ mod tests {
 
         // A drag through sizes re-arms the timeout, so a slow gesture never trips it.
         let mut ind = ResizeIndicator::default();
-        ind.steering(1000, 600, t0);
+        ind.steering((1000, 600), None, t0);
         let near = t0 + ResizeIndicator::TIMEOUT - ms(1);
-        ind.steering(1200, 700, near); // new target → timeout re-armed from `near`
+        ind.steering((1200, 700), None, near); // new target → timeout re-armed from `near`
         ind.tick(t0 + ResizeIndicator::TIMEOUT + ms(1)); // past A's window, within B's
         assert!(
             ind.active(),
@@ -1180,12 +1409,101 @@ mod tests {
         // Re-steering the same size does not re-arm (a repeated identical request cannot
         // hold the scrim open forever).
         let mut ind = ResizeIndicator::default();
-        ind.steering(1000, 600, t0);
-        ind.steering(1000, 600, t0 + ms(500)); // same target, later — `since` unchanged
+        ind.steering((1000, 600), None, t0);
+        ind.steering((1000, 600), None, t0 + ms(500)); // same target, later — `since` unchanged
         ind.tick(t0 + ResizeIndicator::TIMEOUT);
         assert!(
             !ind.active(),
             "an unchanged target keeps the original timeout"
         );
+    }
+
+    /// Above 1x a window asks for its pixels × the scale and names its own pixels as the
+    /// view; at 1x and below it names none, which clears a view asked for before.
+    #[test]
+    fn a_match_window_ask_pairs_the_mode_with_its_view() {
+        assert_eq!(
+            window_mode(1600, 900, 2.0, 8192),
+            ((3200, 1800), Some((1600, 900)))
+        );
+        assert_eq!(
+            window_mode(1366, 768, 1.5, 8192),
+            ((2048, 1152), Some((1366, 768)))
+        );
+        assert_eq!(window_mode(1600, 900, 1.0, 8192), ((1600, 900), None));
+        assert_eq!(window_mode(1600, 900, 0.5, 8192), ((800, 450), None));
+        // The codec wall leaves the mode no larger than the window: nothing to shrink.
+        assert_eq!(window_mode(4096, 2304, 2.0, 4096), ((4096, 2304), None));
+    }
+
+    /// A host that reads the view sends a frame at it, any other host one at the mode:
+    /// either lifts the scrim, a stale frame at the old size does not.
+    #[test]
+    fn resize_indicator_lifts_on_the_view_or_the_mode() {
+        let t0 = Instant::now();
+        for frame in [(1600, 900), (3200, 1800)] {
+            let mut ind = ResizeIndicator::default();
+            ind.steering((3200, 1800), Some((1600, 900)), t0);
+            ind.decoded(1920, 1080);
+            assert!(ind.active(), "an old-size frame keeps the scrim up");
+            ind.decoded(frame.0, frame.1);
+            assert!(!ind.active(), "{frame:?} lifts the scrim");
+        }
+    }
+
+    /// A queued frame holds its decoder slot until it drops, and a producer that sends after
+    /// the close gets its frame back at once.
+    #[test]
+    fn drop_queued_releases_the_queue_and_refuses_more() {
+        let slot = std::sync::Arc::new(());
+        let (tx, rx) = async_channel::bounded(2);
+        tx.try_send(slot.clone()).unwrap();
+        tx.try_send(slot.clone()).unwrap();
+        assert_eq!(std::sync::Arc::strong_count(&slot), 3);
+        drop_queued(&rx);
+        assert_eq!(
+            std::sync::Arc::strong_count(&slot),
+            1,
+            "both frames dropped"
+        );
+        let late = tx.force_send(slot.clone());
+        assert!(matches!(late, Err(async_channel::SendError(_))));
+        drop(late);
+        assert_eq!(
+            std::sync::Arc::strong_count(&slot),
+            1,
+            "the late frame is back"
+        );
+    }
+
+    /// A send into a queue the loop found empty wakes the loop from the sender's thread. The
+    /// newest two frames wait, and a drained queue arms again for the next send.
+    #[test]
+    fn a_send_wakes_the_loop_and_the_newest_two_wait() {
+        use std::sync::atomic::AtomicU32;
+        struct Count(AtomicU32);
+        impl std::task::Wake for Count {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        let count = Arc::new(Count(AtomicU32::new(0)));
+        let wakes = || count.0.load(Ordering::Relaxed);
+        let (tx, rx) = async_channel::bounded(2);
+        let mut q = FrameQueue::new(rx, std::task::Waker::from(count.clone()));
+        assert_eq!(q.try_recv(), None);
+        tx.force_send(1).unwrap();
+        assert_eq!(wakes(), 1, "the send woke the loop");
+        tx.force_send(2).unwrap();
+        tx.force_send(3).unwrap();
+        assert_eq!(q.try_recv(), Some(2), "newest wins: 1 was displaced");
+        assert_eq!(q.try_recv(), Some(3));
+        assert_eq!(q.try_recv(), None);
+        let before = wakes();
+        tx.force_send(4).unwrap();
+        assert_eq!(wakes(), before + 1, "a drained queue is armed again");
+        drop(tx);
+        assert_eq!(q.try_recv(), Some(4));
+        assert_eq!(q.try_recv(), None, "closed and empty");
     }
 }

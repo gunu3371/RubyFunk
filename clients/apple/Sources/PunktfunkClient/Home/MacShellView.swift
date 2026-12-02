@@ -1,6 +1,6 @@
 // The Mac's window (design/apple-touch-ui-overhaul.md §4): a source list with Hosts and Library,
 // the chosen destination beside it, and ⌘1 / ⌘2 in the View menu. The touch UI's tabs are this
-// list's rows; the Library row is the Library tab, whose title menu picks the host.
+// list's rows; the Library row is the Library tab, whose host filter picks the host.
 
 import PunktfunkKit
 import SwiftUI
@@ -28,9 +28,9 @@ struct MacShellView<Hosts: View>: View {
     var body: some View {
         NavigationSplitView {
             List(selection: rowSelection) {
-                Label("Hosts", systemImage: "desktopcomputer")
+                Label(L10n.hostsTab, systemImage: "desktopcomputer")
                     .tag(MacDestination.hosts)
-                Label("Library", systemImage: "square.grid.2x2")
+                Label(L10n.hostsTabLibrary, systemImage: "square.grid.2x2")
                     .tag(MacDestination.library)
             }
             .navigationSplitViewColumnWidth(min: 160, ideal: 180, max: 240)
@@ -86,10 +86,10 @@ struct MacNavigationCommands: Commands {
 
     var body: some Commands {
         CommandGroup(before: .sidebar) {
-            Button("Hosts") { navigation?.showHosts() }
+            Button(L10n.appleMenuHosts) { navigation?.showHosts() }
                 .keyboardShortcut("1", modifiers: .command)
                 .disabled(navigation == nil)
-            Button("Library") { navigation?.showLibrary() }
+            Button(L10n.appleMenuLibrary) { navigation?.showLibrary() }
                 .keyboardShortcut("2", modifiers: .command)
                 .disabled(navigation == nil)
             Divider()

@@ -167,21 +167,22 @@ fn reclaim_leftovers_once() {
     });
 }
 
-/// Poll until `name` reports a mode, then return it as `(width, height, millihertz)`.
-fn wait_for_mode(name: &str) -> Result<(u32, u32, u32)> {
+/// Poll until `name` reports a mode at `mhz`, then return it as `(width, height,
+/// millihertz)`. At the deadline a listed output is streamed at the mode it has.
+fn wait_for_mode(name: &str, mhz: u32) -> Result<(u32, u32, u32)> {
     let deadline = Instant::now() + MODE_WAIT;
     loop {
         let found = ipc::outputs()?
             .into_iter()
             .find(|o| o.name == name)
             .and_then(|o| o.mode().map(|m| (m.width, m.height, m.refresh_rate)));
-        if let Some(mode) = found {
-            return Ok(mode);
+        match found {
+            Some(mode) if mode.2 == mhz || Instant::now() >= deadline => return Ok(mode),
+            None if Instant::now() >= deadline => {
+                bail!("niri created {name} but it reported no mode within {MODE_WAIT:?}")
+            }
+            _ => thread::sleep(Duration::from_millis(25)),
         }
-        if Instant::now() >= deadline {
-            bail!("niri created {name} but it reported no mode within {MODE_WAIT:?}");
-        }
-        thread::sleep(Duration::from_millis(25));
     }
 }
 
@@ -235,6 +236,8 @@ struct PendingCast {
 pub struct NiriDisplay {
     /// Whose display this is, for the per-device topology and scale resolved inside `create`.
     client_fp: Option<[u8; 32]>,
+    /// The session's topology ([`VirtualDisplay::set_topology`]).
+    topology: Option<crate::policy::Topology>,
     /// The identity slot `create` resolves for `client_fp`, peeked by `set_client_identity`
     /// before it: the owner key of this output once kept, and the budget's own-display exemption.
     last_slot: Option<u32>,
@@ -251,6 +254,8 @@ pub struct NiriDisplay {
     /// The output the last `create` or recast used: the next `create` carries its workspace
     /// over, and `apply_position` places it.
     prev_output: Option<String>,
+    /// The size the picture has on the client's glass ([`VirtualDisplay::set_display_mm`]).
+    display_mm: Option<(u16, u16)>,
 }
 
 impl Drop for NiriDisplay {
@@ -264,14 +269,24 @@ impl NiriDisplay {
     pub fn new() -> Result<Self> {
         Ok(NiriDisplay {
             client_fp: None,
+            topology: None,
             last_slot: None,
             handoff_cast: false,
             pending_cast: None,
             join_live: false,
             pending_undo: Vec::new(),
             prev_output: None,
+            display_mm: None,
         })
     }
+}
+
+/// Whether niri brought `name` up at scale 1. Any other scale is a rule in niri's config.
+fn unscaled(name: &str) -> bool {
+    let outputs = ipc::outputs().unwrap_or_default();
+    let ours = outputs.into_iter().find(|o| o.name == name);
+    ours.and_then(|o| o.logical)
+        .is_some_and(|l| crate::panel_scale::same(l.scale, 1.0))
 }
 
 impl VirtualDisplay for NiriDisplay {
@@ -298,6 +313,18 @@ impl VirtualDisplay for NiriDisplay {
         self.client_fp = fingerprint;
         let default = crate::policy::Identity::Shared;
         self.last_slot = crate::identity::peek_slot(fingerprint, (0, 0), default);
+    }
+
+    fn set_topology(&mut self, topology: Option<crate::policy::Topology>) {
+        self.topology = topology;
+    }
+
+    fn set_display_mm(&mut self, mm: Option<(u16, u16)>) {
+        self.display_mm = mm;
+    }
+
+    fn topology(&self) -> Option<crate::policy::Topology> {
+        Some(crate::create_topology(self.topology, self.client_fp))
     }
 
     fn last_identity_slot(&self) -> Option<u32> {
@@ -398,7 +425,20 @@ impl VirtualDisplay for NiriDisplay {
             output.name = made.clone();
         }
         let name = made;
-        let (width, height, mhz) = wait_for_mode(&name)?;
+        // The create takes whole hertz and niri keeps an output's last custom mode by name,
+        // so every create states its mode again, to the millihertz.
+        let exact = desktop::custom_mode_action(mode.width, mode.height, mode.millihz());
+        let asked = match ipc::output_action(&name, exact) {
+            Ok(()) => mode.millihz(),
+            Err(e) => {
+                tracing::warn!(
+                    output = %name, error = %format!("{e:#}"),
+                    "niri: exact mode not applied — the output keeps whole hertz"
+                );
+                mode.refresh_hz.saturating_mul(1000)
+            }
+        };
+        let (width, height, mhz) = wait_for_mode(&name, asked)?;
         if (width, height) != (mode.width, mode.height) {
             tracing::warn!(
                 output = %name, want = %format!("{}x{}", mode.width, mode.height),
@@ -406,10 +446,15 @@ impl VirtualDisplay for NiriDisplay {
                 "niri: the virtual output came up at another size — streaming what it has"
             );
         }
-        if let Some(scale) = crate::policy::prefs()
+        // The operator's scale for this device, else the one that fits the client's glass.
+        let picked = crate::policy::prefs()
             .get()
-            .scale_for(crate::policy::fp_hex(self.client_fp).as_deref())
-        {
+            .scale_for(crate::policy::fp_hex(self.client_fp).as_deref());
+        let fits = || {
+            crate::panel_scale::for_panel((width, height), self.display_mm)
+                .filter(|_| unscaled(&name))
+        };
+        if let Some(scale) = picked.or_else(fits) {
             desktop::apply_scale(&name, scale);
         }
         focus_output(&name);
@@ -420,7 +465,7 @@ impl VirtualDisplay for NiriDisplay {
         );
         // Last fallible step: nothing after it can fail, so no path turns heads off and then
         // unwinds past the journal hand-off.
-        if crate::backend::exclusive_wanted("niri", self.client_fp) {
+        if crate::backend::exclusive_wanted("niri", self.topology, self.client_fp) {
             desktop::disable_other_heads(&name, &mut self.pending_undo);
         }
         if let Some(prev) = self.prev_output.replace(name.clone()) {
@@ -441,6 +486,7 @@ impl VirtualDisplay for NiriDisplay {
         };
         let mut out =
             VirtualOutput::owned(node_id, Some((width, height, mode.refresh_hz)), keepalive);
+        out.refresh_mhz = Some(mhz);
         // Extend topology: input and direct capture find the output by its `wl_output` name.
         out.output_name = Some(name);
         Ok(out)

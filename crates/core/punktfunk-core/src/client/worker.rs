@@ -16,7 +16,8 @@ use std::sync::{Arc, Mutex};
 
 /// Cells [`NativeClient`] and the worker's tasks share, one `Arc` per dial.
 ///
-/// `clock_offset` and `shutdown` stay `Arc`s: embedders hold those cells on their own.
+/// `clock_offset` stays an `Arc`: the HUD and embedders hold that cell on their own
+/// ([`NativeClient::clock_offset_shared`]).
 pub(crate) struct ClientShared {
     pub(crate) frames: FrameChannel,
     pub(crate) shutdown: Arc<AtomicBool>,
@@ -47,6 +48,8 @@ pub(crate) struct ClientShared {
     pub(crate) rtt_us: AtomicU32,
     /// Embedder decode-latency samples. The pump drains a window mean into ABR.
     pub(crate) decode_lat: Mutex<DecodeLatAcc>,
+    /// The embedder's decoder declares spare capacity ([`NativeClient::report_decoder_spare`]).
+    pub(crate) decoder_spare: AtomicBool,
     /// Closed ABR windows, newest last ([`NativeClient::take_abr_windows`]).
     pub(crate) abr_windows: Mutex<std::collections::VecDeque<crate::abr::WindowRecord>>,
     /// What the bring-up ramp measured, once it stopped.
@@ -57,8 +60,11 @@ pub(crate) struct ClientShared {
     pub(crate) feedback: Mutex<super::recovery::FeedbackOut>,
     /// Where feedback datagrams leave: the session's connection, from when the pump has one.
     pub(crate) feedback_tx: std::sync::OnceLock<FeedbackTx>,
-    /// Re-picks the shared socket's source address after the device's path changed.
-    pub(crate) reconnect: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>>,
+    /// Re-picks the source address of the socket the session runs on after the device's path
+    /// changed. Every dial replaces it: a redirect dials twice and keeps the second.
+    pub(crate) reconnect: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
+    /// Ends the data pump's wait between datagrams ([`Self::wake_pump`]). Every dial replaces it.
+    pub(crate) pump_wake: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
     /// The host answered `Pending`: its operator is deciding about this device.
     pub(crate) pending: AtomicBool,
     /// Keyframe asks sent; the pump drains them per report window as the ABR recovery signal.
@@ -94,6 +100,8 @@ pub(crate) struct ClientShared {
     pub(crate) video_format: Mutex<crate::quic::VideoFormat>,
     /// `CODEC_*` bits of the last codec ask the host refused; `0` while none was.
     pub(crate) codec_refused: AtomicU8,
+    /// Mode switches the host refused; the control task counts them.
+    pub(crate) mode_refusals: AtomicU32,
     /// The desktop audio stream's live format and the `AudioConfig` that moves it next.
     pub(crate) audio_anchor: Mutex<super::pump::anchor::AudioAnchor>,
     /// The audio format of the newest packet handed to the embedder; `None` = the Welcome's.
@@ -161,12 +169,14 @@ impl ClientShared {
             clock_offset: Arc::new(AtomicI64::new(0)),
             rtt_us: AtomicU32::new(0),
             decode_lat: Mutex::default(),
+            decoder_spare: AtomicBool::new(false),
             abr_windows: Mutex::default(),
             abr_ramp: Mutex::default(),
             host_link: Mutex::default(),
             feedback: Mutex::default(),
             feedback_tx: std::sync::OnceLock::new(),
-            reconnect: std::sync::OnceLock::new(),
+            reconnect: Mutex::new(None),
+            pump_wake: Mutex::new(None),
             pending: AtomicBool::new(false),
             recovery_kf: AtomicU32::new(0),
             starved_kf: AtomicU32::new(0),
@@ -182,6 +192,7 @@ impl ClientShared {
             anchor: Mutex::default(),
             video_format: Mutex::default(),
             codec_refused: AtomicU8::new(0),
+            mode_refusals: AtomicU32::new(0),
             audio_anchor: Mutex::default(),
             audio_out: Mutex::default(),
             live_bitrate_kbps: AtomicU32::new(0),
@@ -218,6 +229,38 @@ impl ClientShared {
         }
     }
 
+    /// End the data pump's wait, so a timer armed on another thread runs on its 1 ms clock
+    /// from now: an ask's next copy, a freeze, a deferred RFI.
+    pub(crate) fn wake_pump(&self) {
+        if let Some(wake) = self.pump_wake.lock().unwrap().as_ref() {
+            wake();
+        }
+    }
+
+    /// Fold one recovery event under the lock and send what it asks for. A `report` makes the
+    /// driver's gate live from the first one; the pump's tick then asks for it. A step that
+    /// leaves the tick something to do by a deadline wakes the pump.
+    pub(crate) fn recovery_step(
+        &self,
+        ev: super::RecoveryEvent,
+        report: bool,
+    ) -> super::recovery::RecoveryStep {
+        let (step, armed) = {
+            let mut r = self.recovery.lock().unwrap();
+            if report {
+                r.engage(self.frames_dropped.load(Ordering::Relaxed));
+            }
+            let was = r.pending();
+            let step = r.step(ev, Instant::now());
+            (step, !was && r.pending())
+        };
+        if armed {
+            self.wake_pump();
+        }
+        super::send_recovery(self, step.ask);
+        step
+    }
+
     /// Ask for a keyframe, counted in `recovery_kf`. Every keyframe ask leaves here or through
     /// [`Self::ask_starved_keyframe`], so these two count them.
     pub(crate) fn ask_keyframe(&self) {
@@ -239,6 +282,7 @@ impl ClientShared {
             .unwrap()
             .ask(None, true, Instant::now());
         self.send_feedback(&fb);
+        self.wake_pump();
     }
 
     /// Ask the host to send a frame's missing shards again.
@@ -271,6 +315,7 @@ impl ClientShared {
             .unwrap()
             .ask(Some((first, last)), false, Instant::now());
         self.send_feedback(&ask);
+        self.wake_pump();
     }
 }
 
@@ -287,6 +332,8 @@ pub(crate) struct WorkerArgs {
     pub(crate) mic_rx: tokio::sync::mpsc::Receiver<(u32, u64, Vec<u8>)>,
     /// Pre-encoded `0xCC` datagrams — rich input and pen batches share this queue.
     pub(crate) rich_input_rx: tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>,
+    /// Touchpad frames for the touchpad task, which stamps `seq` and repeats them.
+    pub(crate) touchpad_rx: tokio::sync::mpsc::UnboundedReceiver<crate::quic::TouchpadFrame>,
     /// Touchpad contacts of controller-mouse pads; the input task turns them into pointer motion.
     pub(crate) pad_touch_rx: tokio::sync::mpsc::UnboundedReceiver<super::pad_touch::Contact>,
     pub(crate) ctrl_rx: tokio::sync::mpsc::Receiver<CtrlRequest>,
@@ -309,8 +356,19 @@ pub(crate) fn reject_from_close(
         quinn::ConnectionError::ApplicationClosed(ac) => u32::try_from(u64::from(ac.error_code))
             .ok()
             .and_then(crate::reject::RejectReason::from_close_code)
-            .map(|r| (r, sanitize_reason(&ac.reason))),
+            .map(|r| (r, said_beyond(r, sanitize_reason(&ac.reason)))),
         _ => None,
+    }
+}
+
+/// `said` without the stock sentence of `reason`'s code, which the host sends for a plain
+/// refusal. A client words the code itself (`RejectReason::message_id`), so only a sentence
+/// the code does not carry is the host's own.
+fn said_beyond(reason: crate::reject::RejectReason, said: String) -> String {
+    if said == reason.to_string() {
+        String::new()
+    } else {
+        said
     }
 }
 
@@ -332,7 +390,20 @@ pub(crate) fn sanitize_reason(bytes: &[u8]) -> String {
 
 #[cfg(test)]
 mod reason_tests {
-    use super::sanitize_reason;
+    use super::{said_beyond, sanitize_reason};
+    use crate::reject::RejectReason;
+
+    #[test]
+    fn a_stock_sentence_is_the_codes_not_the_hosts() {
+        for &r in RejectReason::ALL {
+            assert_eq!(said_beyond(r, r.to_string()), "", "{r:?}");
+        }
+        let own = "The host is set to capture a monitor that isn't connected.";
+        assert_eq!(said_beyond(RejectReason::SetupFailed, own.into()), own);
+        // Another code's stock sentence is not this code's.
+        let other = RejectReason::Busy.to_string();
+        assert_eq!(said_beyond(RejectReason::Denied, other.clone()), other);
+    }
 
     #[test]
     fn a_hostile_reason_cannot_fill_the_screen_or_move_the_cursor() {

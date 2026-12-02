@@ -8,6 +8,7 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
+import android.content.res.Configuration
 import android.hardware.usb.UsbManager
 import android.os.Build
 import android.os.Bundle
@@ -36,15 +37,18 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.fragment.app.FragmentActivity
+import io.unom.punktfunk.console.watchWhile
 import io.unom.punktfunk.kit.DsDevice
 import io.unom.punktfunk.kit.Gamepad
 import io.unom.punktfunk.kit.GamepadRouter
 import io.unom.punktfunk.kit.Keymap
 import io.unom.punktfunk.kit.NativeBridge
+import io.unom.punktfunk.kit.R
 import io.unom.punktfunk.kit.RingNav
 import io.unom.punktfunk.kit.Sc2BleLink
 import io.unom.punktfunk.kit.Sc2Device
 import io.unom.punktfunk.kit.SessionAccess
+import io.unom.punktfunk.kit.Shortcuts
 import io.unom.punktfunk.kit.isExternalDevice
 import io.unom.punktfunk.kit.ringNavForKey
 import io.unom.punktfunk.kit.discovery.HostDiscovery
@@ -52,6 +56,7 @@ import io.unom.punktfunk.kit.link.DeepLinkResult
 import io.unom.punktfunk.kit.link.DeepLinks
 import io.unom.punktfunk.kit.link.HostResolution
 import io.unom.punktfunk.kit.security.KnownHostStore
+import kotlin.concurrent.thread
 
 /** Broadcast action for the menu-time SC2 USB-permission grant (see [MainActivity.startSc2MenuNav]). */
 private const val SC2_MENU_PERMISSION = "io.unom.punktfunk.SC2_MENU_USB_PERMISSION"
@@ -68,29 +73,20 @@ private val SYSTEM_KEYS = intArrayOf(
 )
 
 /**
- * Keeps ONE window-insets reader alive for as long as the app's UI exists — the fix for the menus
- * coming back from a stream laid out against the WRONG safe area.
+ * Keeps ONE window-insets reader alive for as long as the app's UI exists, so the menus coming
+ * back from a stream are laid out against the current safe area.
  *
  * Compose attaches its `OnApplyWindowInsets` and `WindowInsetsAnimation` callbacks when the first
  * composable reads an inset, and removes them again when the last reader goes away
  * (`WindowInsetsHolder.increment/decrementAccessors`). [StreamScreen] reads no insets outside the
  * safe-area mode — it's a bare full-screen surface — so a stream drops the reader count to zero.
  *
- * That alone is survivable; what isn't is a session that ends while the app is BACKGROUNDED, which
- * is the common case (leaving the app ends the session — see StreamScreen's ON_STOP observer). The
- * whole window restore — `show(systemBars())`, releasing the landscape lock — then runs on a stopped
- * activity, and the corrected insets that follow arrive while Compose has no listener attached. When
- * the menus recompose, `incrementAccessors` re-attaches and asks for a fresh pass, but a stopped
- * window produces no dispatch, and on resume nothing has *changed* any more, so none ever comes.
- * Compose keeps serving what it last saw: the landscape, bars-hidden values.
- *
- * That's exactly what the reporter's phone showed (on-glass 2026-07-29, verified by dump): the
- * platform reported `bars=[0,162,0,72] cutout=[0,162,0,0]` for the window while the layout was still
- * using the landscape immersive set — cutout `left=162` (Material3 lays out against
- * `systemBars.union(displayCutout)`), bars all zero. Content shoved right by the landscape cutout,
- * nothing kept clear of the status bar or the gesture pill, and no rotation or IME animation could
- * shake it loose. A/B'd over eight runs of the real teardown sequence: 3 of 4 wrong without this,
- * 4 of 4 correct with it.
+ * A session that ends while the app is BACKGROUNDED (leaving the app ends it unless the keep-alive
+ * holds it — see the ON_STOP observer in StreamEffects) restores the window — `show(systemBars())`,
+ * releasing the landscape lock — on a stopped activity, while Compose has no listener attached.
+ * When the menus recompose, `incrementAccessors` re-attaches and calls `requestApplyInsets`, but
+ * no fresh dispatch reaches it after resume, so Compose keeps serving what it last saw: the
+ * landscape, bars-hidden values.
  *
  * Reading an inset here holds the count above zero for the activity's whole life, so the listeners
  * survive the stream and every dispatch lands. It subscribes to no inset VALUE (only the holder
@@ -176,18 +172,19 @@ class MainActivity : FragmentActivity() {
     /**
      * One screen's claim on the pad while not streaming: its key/motion observers, consulted for
      * every event before the focus-navigation fallbacks below; a `true` return consumes the event.
-     * Holders are the Skia console shell and the Controllers screen's input test.
+     * Holders are the Skia console shell, the Controllers screen's input test and the Shortcuts
+     * screen's chord capture.
      */
     class PadProbes(val key: (KeyEvent) -> Boolean, val motion: (MotionEvent) -> Boolean)
 
     /**
      * The pad-probe claims, a STACK — only the top entry sees events. A single last-writer-wins
-     * slot is how the console shell used to lose the pad for good: a screen composed over it
-     * (Controllers/Licenses) overwrote the slot, then nulled it on its way out, and the shell —
-     * whose install effect had no reason to re-run — never got it back. Pushing on install and
-     * removing BY IDENTITY on dispose survives every ordering Compose produces (cross-fades
-     * compose both screens at once, and dispose is not always LIFO): whatever leaves takes only
-     * its own entry, and whatever is left on top resumes seeing the pad.
+     * slot loses the pad for good: a screen composed over the console shell (Controllers,
+     * Shortcuts) would overwrite it, then null it on its way out, and the shell — whose install
+     * effect has no reason to re-run — never gets it back. Pushing on install and removing BY
+     * IDENTITY on dispose survives every ordering Compose produces (cross-fades compose both
+     * screens at once, and dispose is not always LIFO): whatever leaves takes only its own entry,
+     * and whatever is left on top resumes seeing the pad.
      */
     private val padProbes = mutableListOf<PadProbes>()
 
@@ -213,8 +210,24 @@ class MainActivity : FragmentActivity() {
      */
     var ringKeys: ((RingNav) -> Unit)? = null
 
-    /** Opens the ring at the screen centre, for Ctrl+Alt+Shift+O. Null while not streaming. */
-    var openRing: (() -> Unit)? = null
+    /**
+     * The keyboard's shortcuts for the active session, read by [streamKey] before the ring's claim
+     * on the keys. Null while not streaming.
+     */
+    var keyShortcuts: Shortcuts.Engine? = null
+        set(value) {
+            field = value
+            hostKeys.clear()
+        }
+
+    /** What a fired keyboard shortcut does. Null while not streaming. */
+    var fireShortcut: ((Shortcuts.Action, Shortcuts.Phase) -> Unit)? = null
+
+    /** The key row's latched modifiers, which let go after a key [keyOn] lifts on the host. */
+    internal var keyLatch: KeyLatch? = null
+
+    /** Keys down on the host, by shortcut id: the VK each went down as, for a lift. */
+    private val hostKeys = HashMap<Int, Int>()
 
     private val isTv by lazy { isTvDevice(this) }
 
@@ -245,7 +258,7 @@ class MainActivity : FragmentActivity() {
     var recaptureUsbPads: (() -> Unit)? = null
 
     /**
-     * Set by [StreamScreen] to its disconnect action. The emergency-exit chord (below) invokes it so a
+     * Set by [StreamScreen] to its disconnect action. The pad router's exit chord invokes it so a
      * couch user with no keyboard/Back can always leave a stream.
      */
     var requestStreamExit: (() -> Unit)? = null
@@ -290,6 +303,12 @@ class MainActivity : FragmentActivity() {
     var sc2MenuActive by mutableStateOf(false)
         private set
 
+    /**
+     * The touch Controllers screen's input test, while it is on: the menu SC2's whole reading
+     * goes here ([sc2TestState]) and its menu keys stay out ([sc2NavKey]).
+     */
+    internal var sc2TestSink: ((io.unom.punktfunk.console.ConsoleJson.PadTest) -> Unit)? = null
+
     /** A wired SC2 or Puck is plugged in — the console lists it before the capture grant lands. */
     var sc2UsbAttached by mutableStateOf(false)
         private set
@@ -308,8 +327,7 @@ class MainActivity : FragmentActivity() {
      * synthetic KeyEvent dispatched from OUTSIDE the real input pipeline never reaches
      * ViewRootImpl's focus-navigation stage — the one that grants initial focus for a real
      * pad's first D-pad press — so on a phone in touch mode it lands on a focus-less window
-     * and does nothing (first on-glass run: only B worked, since it bypasses key events
-     * entirely). `FocusManager.moveFocus` is the public API for exactly this.
+     * and does nothing. `FocusManager.moveFocus` is the public API for exactly this.
      */
     private var sc2MoveFocus: ((androidx.compose.ui.focus.FocusDirection) -> Boolean)? = null
 
@@ -331,26 +349,28 @@ class MainActivity : FragmentActivity() {
             if (!targetsHost(link, live)) {
                 Toast.makeText(
                     this,
-                    "Already streaming — end this session first.",
+                    getString(R.string.android_already_streaming),
                     Toast.LENGTH_LONG,
                 ).show()
             }
             finish()
             return
         }
+        StreamKeepAliveService.renameChannel(this)
+        readVendorKeysAtStart()
         pendingDeepLink = link
         resolveHighRefreshMode()
         setConsoleHighRefreshRate(true) // the console UI wants max refresh; streaming manages its own
         // Dark, transparent system bars regardless of the system theme — our UI is always dark, so
         // the status/nav bars blend with our surface and get light icons. (The no-arg edge-to-edge
-        // picks the *system* light/dark, which left a black status bar over our dark background.)
+        // picks the *system* light/dark.)
         enableEdgeToEdge(
             statusBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
             navigationBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
         )
-        // Dev escape hatch (mirrors the Apple client's PUNKTFUNK_FORCE_GAMEPAD_UI): force the console
-        // UI without a physical pad — `adb shell am start -n io.unom.punktfunk/.MainActivity --ez
-        // pf_force_gamepad_ui true`. Never set in normal use; real activation is a connected pad / TV.
+        // Dev escape hatch: force the console UI without a physical pad — `adb shell am start -n
+        // io.unom.punktfunk/.MainActivity --ez pf_force_gamepad_ui true`. Never set in normal use;
+        // real activation is a connected pad / TV.
         val forceGamepadUi = intent?.getBooleanExtra("pf_force_gamepad_ui", false) ?: false
         // SC2 hot-plug + the menu-time USB-permission grant both (re)start the menu capture.
         val receiver = object : BroadcastReceiver() {
@@ -408,7 +428,7 @@ class MainActivity : FragmentActivity() {
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
-        // Keep `getIntent()` truthful for anything that reads it later (the gamepad-UI dev flag).
+        // `getIntent()` stays the intent this instance last received.
         setIntent(intent)
         deepLinkFrom(intent)?.let { pendingDeepLink = it }
     }
@@ -422,7 +442,7 @@ class MainActivity : FragmentActivity() {
         val data = intent?.takeIf { it.action == Intent.ACTION_VIEW }?.data ?: return null
         if (data.scheme != ContentResolver.SCHEME_CONTENT) return data.toString()
         return linkFromLauncherFile(this, data) ?: run {
-            Toast.makeText(this, "Couldn't read a Punktfunk link from that file.", Toast.LENGTH_LONG)
+            Toast.makeText(this, getString(R.string.android_link_file_unreadable), Toast.LENGTH_LONG)
                 .show()
             null
         }
@@ -436,7 +456,9 @@ class MainActivity : FragmentActivity() {
             launcherFileSave = null
             if (uri == null) return@registerForActivityResult // the user backed out
             report(
-                if (writeLauncherFile(this, uri, url)) "Launcher file saved." else "Couldn't save the launcher file.",
+                getString(
+                    if (writeLauncherFile(this, uri, url)) R.string.android_launcher_saved else R.string.android_launcher_save_failed,
+                ),
             )
         }
 
@@ -448,23 +470,64 @@ class MainActivity : FragmentActivity() {
         launcherFileSave = url to report
         runCatching { launcherFilePicker.launch(launcherFileName(title)) }.onFailure {
             launcherFileSave = null
-            report("Couldn't open a save dialog on this device.")
+            report(getString(R.string.android_save_dialog_failed))
         }
     }
 
-    // Discovery and its Wi-Fi locks follow the app on screen, whichever shell subscribed.
+    /** The files ([launcherFiles]) and the report-back of a "Save launcher files" waiting on the folder picker. */
+    private var launcherFilesSave: Pair<List<Pair<String, String>>, (String) -> Unit>? = null
+    private val launcherFolderPicker =
+        registerForActivityResult(ActivityResultContracts.OpenDocumentTree()) { tree ->
+            val (files, report) = launcherFilesSave ?: return@registerForActivityResult
+            launcherFilesSave = null
+            if (tree == null) return@registerForActivityResult // the user backed out
+            thread(name = "pf-launcher-files") {
+                val saved = writeLauncherFiles(this, tree, files)
+                val line = if (saved == files.size) {
+                    resources.getQuantityString(R.plurals.android_launcher_files_saved, saved, saved)
+                } else {
+                    getString(R.string.android_launcher_files_failed)
+                }
+                runOnUiThread { report(line) }
+            }
+        }
+
+    /**
+     * "Save launcher files", for both shells: the system's folder picker, then each of [files]
+     * written into the folder, replacing the file a title wrote there before. [report] gets the line to show.
+     */
+    fun saveLauncherFiles(files: List<Pair<String, String>>, report: (String) -> Unit) {
+        launcherFilesSave = files to report
+        runCatching { launcherFolderPicker.launch(null) }.onFailure {
+            launcherFilesSave = null
+            report(getString(R.string.android_save_dialog_failed))
+        }
+    }
+
+    // The activity handles a language change itself, so the notification channel's name follows here.
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        StreamKeepAliveService.renameChannel(this)
+    }
+
+    // Discovery and its Wi-Fi locks follow the app on screen, whichever shell subscribed, and so
+    // does the console's library watch.
     override fun onStart() {
         super.onStart()
         HostDiscovery.shared(this).onAppStart()
+        io.unom.punktfunk.console.SkiaConsole.watchWhile(started = true)
     }
 
     override fun onStop() {
         HostDiscovery.shared(this).onAppStop()
+        io.unom.punktfunk.console.SkiaConsole.watchWhile(started = false)
         super.onStop()
     }
 
     override fun onResume() {
         super.onResume()
+        // The panel's own rate, for the stream to ask for: read before a connect needs it.
+        ownDisplay()?.let { PanelRate.measure(this, it) }
         recaptureUsbPads?.invoke()
         startSc2MenuNav()
         maybeAskDsPermission()
@@ -484,7 +547,7 @@ class MainActivity : FragmentActivity() {
     }
 
     /**
-     * Engage the menu-time SC2 capture if possible: setting on, not streaming, and a wired/Puck
+     * Engage the menu-time SC2 capture if possible: not streaming, and a wired/Puck
      * pad attached (asking for USB permission at most once per attach — [forceAsk] re-arms the
      * dialog, for the Controllers screen's explicit grant button) — else an already-paired BLE
      * controller, asking for Bluetooth access once if one appears to be attached
@@ -504,6 +567,7 @@ class MainActivity : FragmentActivity() {
         if (sc2Menu?.isActive == true) return
         val cap = sc2Menu ?: io.unom.punktfunk.kit.Sc2Capture(this).also { c ->
             c.onUiKey = { key, down -> runOnUiThread { sc2NavKey(key, down) } }
+            c.onUiState = { state, classic -> runOnUiThread { sc2TestState(state, classic) } }
             c.onActiveChanged = { on -> runOnUiThread { sc2MenuActive = on } }
             sc2Menu = c
         }
@@ -533,11 +597,9 @@ class MainActivity : FragmentActivity() {
      * Ask for Bluetooth access when a BLE-paired SC2 looks like it is attached and we cannot see
      * it — once per process, and never on a device that shows no sign of owning one.
      *
-     * The permission is the whole reason a Bluetooth SC2 used to go unnoticed: the bonded list and
-     * `connectGatt` both need it from API 31, nothing in the client had ever requested it, and the
-     * bonded-list call answers an empty list rather than an error when it is missing — so the
-     * capture stood down silently and the console UI never flipped to its controller layout, while
-     * the same pad over USB worked (field report, 2026-08-15). Asking is gated on
+     * The bonded-device list and `connectGatt` both need the permission from API 31
+     * ([Sc2BleLink.CONNECT_PERMISSION]). Without it the bonded list comes back empty, not as an
+     * error, so the capture stands down silently. Asking is gated on
      * [Gamepad.sc2InputDevicePresent] because an uncaptured SC2 sits in lizard mode as a
      * keyboard/mouse [android.view.InputDevice] — visible without any permission at all — so the
      * prompt reaches the people who have the hardware and nobody else.
@@ -614,8 +676,17 @@ class MainActivity : FragmentActivity() {
      * A activates the focused element, everything else (D-pad, shoulders, Start/Select) goes to
      * the framework's focus navigation. Also claims the console-UI glyphs for the pad.
      */
+    /** The menu SC2's reading, to the input test that is on: the console's, else the touch one. */
+    private fun sc2TestState(state: Sc2Device.State, classic: Boolean) {
+        if (streamHandle != 0L) return
+        val test = io.unom.punktfunk.console.ConsoleJson.sc2PadTest(state, classic)
+        if (!io.unom.punktfunk.console.SkiaConsole.padTestSc2(test)) sc2TestSink?.invoke(test)
+    }
+
     private fun sc2NavKey(keyCode: Int, down: Boolean) {
         if (streamHandle != 0L) return // raced a stream start — the wire path owns input now
+        // An input test reads the pad whole (sc2TestState); its menu keys would fight that.
+        if (sc2TestSink != null || io.unom.punktfunk.console.SkiaConsole.padTesting()) return
         val action = if (down) KeyEvent.ACTION_DOWN else KeyEvent.ACTION_UP
         // The console UI navigates through padKeyProbe, not the focus system, so a synthesized
         // key has to reach it exactly like a real one. The Skia probe asks the event's source,
@@ -688,10 +759,10 @@ class MainActivity : FragmentActivity() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) display else windowManager.defaultDisplay
 
     /**
-     * Opt the CONSOLE UI into the panel's highest refresh mode. Some OEMs (Nothing OS among them) pin
-     * third-party apps to 60Hz unless they explicitly ask for more, which halves the smoothness of the
-     * UI's scrolling/animation on a 120/144Hz panel. [StreamScreen] replaces this with
-     * [setStreamDisplayMode] while streaming (matched to the video, not to the panel maximum).
+     * Opt the CONSOLE UI into the panel's highest refresh mode. Left alone, a panel may run a
+     * third-party app at 60 Hz, which halves the smoothness of the UI's scrolling/animation on a
+     * 120/144Hz panel. [StreamScreen] replaces this with [setStreamDisplayMode] while streaming
+     * (matched to the video, not to the panel maximum).
      */
     fun setConsoleHighRefreshRate(high: Boolean) {
         if (highRefreshModeId == 0) return
@@ -718,14 +789,14 @@ class MainActivity : FragmentActivity() {
     /**
      * Pin the panel to a display mode matching the STREAM's refresh for the session's duration
      * ([streamModeFor]). The window-level mode pin is the belt to the decoder's
-     * `ANativeWindow_setFrameRate` braces: the surface hint alone is advisory, and several OEM
-     * refresh governors (Nothing OS's LTPO logic among them) ignore it entirely for third-party
-     * apps — leaving a 120 Hz session presenting on a 60/90 Hz panel, which reads as judder + a
-     * refresh of extra latency. The preferredDisplayModeId is the one signal they all honor. A
-     * stream of the panel's own [size] also takes the panel to that size; [setConsoleHighRefreshRate]
-     * puts the user's resolution back. [hz] ≤ 0 falls back to releasing the pin.
+     * `ANativeWindow_setFrameRate` braces: the surface hint alone is advisory, and refresh
+     * governors may ignore it — leaving a 120 Hz session presenting on a 60/90 Hz panel, which
+     * reads as judder + a refresh of extra latency. The preferredDisplayModeId is the one signal
+     * they all honor. A stream of the panel's own [size] also takes the panel to that size;
+     * [setConsoleHighRefreshRate] puts the user's resolution back. [hz] ≤ 0 falls back to
+     * releasing the pin.
      */
-    fun setStreamDisplayMode(hz: Int, size: Pair<Int, Int>? = null) {
+    fun setStreamDisplayMode(hz: Float, size: Pair<Int, Int>? = null) {
         if (hz <= 0) {
             setConsoleHighRefreshRate(false)
             return
@@ -769,102 +840,143 @@ class MainActivity : FragmentActivity() {
                 // device that is no pad yet (a remote's D-pad), which then goes on as a key.
                 if (bit != 0 && gamepadRouter?.onButton(event, bit) == true) return true
             }
-            // The ring is modal: its scrim owns every finger, the router masks the pad behind it,
-            // and this is the same claim for keys. Non-nav keys are swallowed, not sent — except
-            // modifiers, so the Ctrl+Alt+Shift that opened it still lift on the host.
-            ringKeys?.let { nav ->
-                if (!fromPad(event) && event.keyCode !in SYSTEM_KEYS &&
-                    !KeyEvent.isModifierKey(event.keyCode)
-                ) {
-                    if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
-                        ringNavForKey(event.keyCode)?.let(nav)
+            return shortcutKey(event, handle)
+        }
+        return false
+    }
+
+    /**
+     * The keyboard's shortcuts read [event] first, the ring's claim included: what they forward
+     * takes the old key path ([keyOn]), a fired key's repeat and release never reach the host, and
+     * a fire lifts on the host the modifiers it holds. Every event an id names ends in true, so
+     * the second ask of a false answer finds the engine untouched.
+     */
+    private fun shortcutKey(event: KeyEvent, handle: Long): Boolean {
+        val engine = keyShortcuts
+        val id = shortcutId(event)
+        val down = when (event.action) {
+            KeyEvent.ACTION_DOWN -> true
+            KeyEvent.ACTION_UP -> false
+            else -> null
+        }
+        if (engine == null || id == 0 || down == null) return keyOn(event, handle, id)
+        if (event.repeatCount > 0) return id !in hostKeys || keyOn(event, handle, id)
+        var ours = true
+        for (o in engine.step(id, down, event.eventTime)) {
+            when (o) {
+                is Shortcuts.Out.Forward -> ours = keyOn(event, handle, id)
+                is Shortcuts.Out.Lift -> o.ids.forEach { k ->
+                    hostKeys.remove(k)?.let { vk ->
+                        NativeBridge.nativeSendKey(handle, vk, false, 0)
+                        if (vk == repeatVk) cancelKeyRepeat()
                     }
-                    return true
                 }
+                is Shortcuts.Out.Fire -> fireShortcut?.invoke(o.action, o.phase)
             }
-            // TV remote-as-pointer sees non-gamepad keys first (SELECT long-press toggles it;
-            // while active it owns the D-pad/SELECT/PLAY-PAUSE/BACK).
-            if (!event.isFromSource(InputDevice.SOURCE_GAMEPAD)) {
-                remotePointer?.let { if (it.onKey(event)) return true }
-            }
-            // Ctrl+Alt+Shift+Q — the cross-client pointer-capture toggle chord. Swallow both
-            // edges of the Q (the modifiers already went over the wire, exactly like desktop).
-            if (event.keyCode == KeyEvent.KEYCODE_Q &&
-                event.isCtrlPressed && event.isAltPressed && event.isShiftPressed
+        }
+        return ours
+    }
+
+    /**
+     * One key past the shortcuts: the ring's, the remote pointer's, or the host's. A key the host
+     * takes lets the key row's latched modifiers go at its lift ([keyLatch]).
+     */
+    private fun keyOn(event: KeyEvent, handle: Long, id: Int): Boolean {
+        // The ring is modal: its scrim owns every finger, the router masks the pad behind it,
+        // and this is the same claim for keys. Non-nav keys are swallowed, not sent — except
+        // modifiers, so the Ctrl+Alt+Shift that opened it still lift on the host.
+        ringKeys?.let { nav ->
+            if (!fromPad(event) && event.keyCode !in SYSTEM_KEYS &&
+                !KeyEvent.isModifierKey(event.keyCode)
             ) {
                 if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
-                    mouseForwarder?.toggleCapture()
+                    ringNavForKey(event.keyCode)?.let(nav)
                 }
                 return true
             }
-            // Ctrl+Alt+Shift+O — the cross-client quick-action chord. It only opens: while the
-            // ring is up it owns the keys above, and Escape closes it.
-            if (event.keyCode == KeyEvent.KEYCODE_O &&
-                event.isCtrlPressed && event.isAltPressed && event.isShiftPressed
-            ) {
-                if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) openRing?.invoke()
-                return true
-            }
-            when (event.keyCode) {
-                // What [mouseSideButton] and the pad branch left: a FALLBACK duplicate of an
-                // unconsumed BUTTON_* press, or a mouse-sourced BACK whose motion edge already went
-                // (a captured mouse stamps SOURCE_MOUSE_RELATIVE). The rest open the ring.
-                KeyEvent.KEYCODE_BACK, KeyEvent.KEYCODE_FORWARD ->
-                    if (event.isFromSource(InputDevice.SOURCE_MOUSE) ||
-                        event.isFromSource(InputDevice.SOURCE_MOUSE_RELATIVE) ||
-                        event.flags and KeyEvent.FLAG_FALLBACK != 0
-                    ) {
-                        return true
+        }
+        // TV remote-as-pointer sees non-gamepad keys first (SELECT long-press toggles it;
+        // while active it owns the D-pad/SELECT/PLAY-PAUSE/BACK).
+        if (!event.isFromSource(InputDevice.SOURCE_GAMEPAD)) {
+            remotePointer?.let { if (it.onKey(event)) return true }
+        }
+        when (event.keyCode) {
+            // What [mouseSideButton] and the pad branch left: a FALLBACK duplicate of an
+            // unconsumed BUTTON_* press, or a mouse-sourced BACK whose motion edge already went
+            // (a captured mouse stamps SOURCE_MOUSE_RELATIVE). The rest open the ring.
+            KeyEvent.KEYCODE_BACK, KeyEvent.KEYCODE_FORWARD ->
+                if (event.isFromSource(InputDevice.SOURCE_MOUSE) ||
+                    event.isFromSource(InputDevice.SOURCE_MOUSE_RELATIVE) ||
+                    event.flags and KeyEvent.FLAG_FALLBACK != 0
+                ) {
+                    return true
+                }
+            // Leave these to the system even while streaming.
+            in SYSTEM_KEYS -> {}
+            else -> {
+                val down = when (event.action) {
+                    KeyEvent.ACTION_DOWN -> true
+                    KeyEvent.ACTION_UP -> false
+                    else -> return false
+                }
+                // Without the KEYBOARD grant the key path is inert: consumed (so nothing
+                // drives Android navigation under the stream) but never sent — the host
+                // would drop it, and the Access chip is what says why. Courtesy gating.
+                if (streamAccess and SessionAccess.KEYBOARD == 0) return true
+                // Full-event overload: evdev scancode first (positional under ANY selected
+                // physical-keyboard layout), keycode fallback — see Keymap docs.
+                var vk = Keymap.toVk(event)
+                // Android keeps Alt+Tab for its own switcher unless the key service is on;
+                // Alt+` is the stand-in.
+                if (vk == 0xC0 && !KeyCaptureService.running) {
+                    val altOnly = event.isAltPressed && !event.isCtrlPressed && !event.isMetaPressed
+                    graveAsTab = Keymap.altTabAlias(down, event.repeatCount > 0, altOnly, graveAsTab)
+                    if (graveAsTab) vk = 0x09
+                }
+                if (vk != 0) {
+                    // Soft-keyboard events (the IME's virtual device — the stream's
+                    // KeyCaptureView path) carry Shift only as META state, where a real
+                    // keyboard sends discrete Shift transitions — so mirror the meta bit as
+                    // a VK_LSHIFT wrap or every IME capital/symbol lands unshifted on the
+                    // host. Never applied to hardware events: their Shift already went over
+                    // the wire, and a synthetic release here would un-hold a physical Shift
+                    // the user is still pressing.
+                    val imeShift = event.deviceId == KeyCharacterMap.VIRTUAL_KEYBOARD &&
+                        event.isShiftPressed && vk != 0xA0 && vk != 0xA1
+                    if (down && imeShift) NativeBridge.nativeSendKey(handle, 0xA0, true, 0)
+                    NativeBridge.nativeSendKey(handle, vk, down, 0)
+                    if (!down && !KeyEvent.isModifierKey(event.keyCode)) keyLatch?.release()
+                    if (down) hostKeys[id] = vk else hostKeys.remove(id)
+                    if (!down && imeShift) NativeBridge.nativeSendKey(handle, 0xA0, false, 0)
+                    // The service path never sees a dispatcher repeat, so a held hardware
+                    // key repeats from here. Modifiers do not repeat on Android either; a
+                    // new key takes the repeat over, and its own release ends it.
+                    val hardware = event.deviceId != KeyCharacterMap.VIRTUAL_KEYBOARD && !fromPad(event)
+                    if (KeyCaptureService.running && hardware && !KeyEvent.isModifierKey(event.keyCode)) {
+                        if (down && event.repeatCount == 0) armKeyRepeat(handle, vk)
+                        else if (!down && vk == repeatVk) cancelKeyRepeat()
                     }
-                // Leave these to the system even while streaming.
-                in SYSTEM_KEYS -> {}
-                else -> {
-                    val down = when (event.action) {
-                        KeyEvent.ACTION_DOWN -> true
-                        KeyEvent.ACTION_UP -> false
-                        else -> return false
-                    }
-                    // Without the KEYBOARD grant the key path is inert: consumed (so nothing
-                    // drives Android navigation under the stream) but never sent — the host
-                    // would drop it, and the Access chip is what says why. Courtesy gating.
-                    if (streamAccess and SessionAccess.KEYBOARD == 0) return true
-                    // Full-event overload: evdev scancode first (positional under ANY selected
-                    // physical-keyboard layout), keycode fallback — see Keymap docs.
-                    var vk = Keymap.toVk(event)
-                    // Android keeps Alt+Tab for its own switcher unless the key service is on;
-                    // Alt+` is the stand-in.
-                    if (vk == 0xC0 && !KeyCaptureService.running) {
-                        val altOnly = event.isAltPressed && !event.isCtrlPressed && !event.isMetaPressed
-                        graveAsTab = Keymap.altTabAlias(down, event.repeatCount > 0, altOnly, graveAsTab)
-                        if (graveAsTab) vk = 0x09
-                    }
-                    if (vk != 0) {
-                        // Soft-keyboard events (the IME's virtual device — the stream's
-                        // KeyCaptureView path) carry Shift only as META state, where a real
-                        // keyboard sends discrete Shift transitions — so mirror the meta bit as
-                        // a VK_LSHIFT wrap or every IME capital/symbol lands unshifted on the
-                        // host. Never applied to hardware events: their Shift already went over
-                        // the wire, and a synthetic release here would un-hold a physical Shift
-                        // the user is still pressing.
-                        val imeShift = event.deviceId == KeyCharacterMap.VIRTUAL_KEYBOARD &&
-                            event.isShiftPressed && vk != 0xA0 && vk != 0xA1
-                        if (down && imeShift) NativeBridge.nativeSendKey(handle, 0xA0, true, 0)
-                        NativeBridge.nativeSendKey(handle, vk, down, 0)
-                        if (!down && imeShift) NativeBridge.nativeSendKey(handle, 0xA0, false, 0)
-                        // The service path never sees a dispatcher repeat, so a held hardware
-                        // key repeats from here. Modifiers do not repeat on Android either; a
-                        // new key takes the repeat over, and its own release ends it.
-                        val hardware = event.deviceId != KeyCharacterMap.VIRTUAL_KEYBOARD && !fromPad(event)
-                        if (KeyCaptureService.running && hardware && !KeyEvent.isModifierKey(event.keyCode)) {
-                            if (down && event.repeatCount == 0) armKeyRepeat(handle, vk)
-                            else if (!down && vk == repeatVk) cancelKeyRepeat()
-                        }
-                        return true // consumed — don't let the system also act on it
-                    }
+                    return true // consumed — don't let the system also act on it
                 }
             }
         }
         return false
+    }
+
+    /**
+     * The id the keyboard's shortcuts know [event] by: the VK of its label, as the old chords
+     * read `KEYCODE_Q` under AZERTY too, else its positional VK, left and right modifiers folded.
+     * 0 for a key they never see: the system's, and Back and Forward.
+     */
+    private fun shortcutId(event: KeyEvent): Int {
+        val kc = event.keyCode
+        if (kc in SYSTEM_KEYS || kc == KeyEvent.KEYCODE_BACK || kc == KeyEvent.KEYCODE_FORWARD) return 0
+        return when (val vk = Keymap.toVk(kc).takeIf { it != 0 } ?: Keymap.toVk(event)) {
+            0xA0, 0xA1 -> 0x10
+            0xA2, 0xA3 -> 0x11
+            0xA4, 0xA5 -> 0x12
+            else -> vk
+        }
     }
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
@@ -994,8 +1106,10 @@ class MainActivity : FragmentActivity() {
      * touchpad's two-finger scroll. While streaming they belong to the mouse forwarder, never to
      * the Compose touch-gesture layer — a physical mouse click must be a real click at the cursor,
      * not a synthesized trackpad tap. A mouse tool counts whatever source the platform stamps.
+     * Below API 30 a stream's gesture leaves the vsync batch here ([unbufferGesture]).
      */
     override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+        if (streamHandle != 0L) window.decorView.unbufferGesture(ev)
         if (streamHandle != 0L &&
             (ev.isFromSource(InputDevice.SOURCE_MOUSE) || ev.getToolType(0) == MotionEvent.TOOL_TYPE_MOUSE)
         ) {

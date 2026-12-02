@@ -8,7 +8,6 @@
 // Ports and pairing persistence stay in every build; `tls` is the crate's `https`.
 #[cfg(feature = "gamestream")]
 pub mod apps;
-// Non-Linux builds get a stub `start` inside this module.
 #[cfg(feature = "gamestream")]
 mod audio;
 #[cfg(feature = "gamestream")]
@@ -172,8 +171,8 @@ pub const SCM_PYROWAVE_444: u32 = 0x0100_0000;
 pub const SCM_PYROWAVE_HDR10: u32 = 0x0200_0000;
 #[cfg_attr(not(feature = "gamestream"), allow(dead_code, reason = "compat plane"))]
 pub const SCM_PYROWAVE_HDR10_444: u32 = 0x0400_0000;
-/// First 8 hex digits of the vendored pyrowave commit (`pyrowave-sys/vendor/pyrowave/
-/// PUNKTFUNK-VENDOR.txt`). The bitstream has no version field; clients compare this.
+/// Names the PyroWave v1 bitstream by a pyrowave commit that speaks it. Clients refuse an
+/// ID they don't know, and v1 is frozen, so a vendor bump keeps this value.
 #[cfg_attr(not(feature = "gamestream"), allow(dead_code, reason = "compat plane"))]
 pub const PYROWAVE_BITSTREAM_ID: &str = "c0b997f8";
 /// SDR baseline: H.264 + HEVC Main + AV1 Main 8-bit. HEVC Main10 is layered at runtime by
@@ -213,7 +212,8 @@ const HDR_ADVERT_TTL: std::time::Duration = std::time::Duration::from_secs(30);
 /// virtual display. Linux: portal sessions claim yes (HDR is a live monitor fact, rechecked
 /// at RTSP via [`pf_capture::gnome_hdr_monitor_active`]); a virtual output asks
 /// [`crate::capture::capturer_supports_hdr_for`] about the compositor and gamescope route
-/// this launch opens. Both Linux arms also need `encoder` to encode 10-bit.
+/// this launch opens. Both Linux arms also need `encoder` to encode 10-bit, as macOS, whose
+/// launches all capture through one backend, does.
 pub fn launch_hdr_capable(
     pin: Option<crate::vdisplay::Compositor>,
     launches: bool,
@@ -249,7 +249,15 @@ pub fn launch_hdr_capable(
             && (encoder.can_encode_10bit(crate::encode::Codec::H265)
                 || encoder.can_encode_10bit(crate::encode::Codec::Av1))
     }
-    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+    #[cfg(target_os = "macos")]
+    {
+        let _ = (pin, launches);
+        let macos = Some(crate::vdisplay::Compositor::MacOs);
+        crate::capture::capturer_supports_hdr_for(macos, None, encoder)
+            && (encoder.can_encode_10bit(crate::encode::Codec::H265)
+                || encoder.can_encode_10bit(crate::encode::Codec::Av1))
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
     {
         let _ = (pin, launches, encoder);
         false
@@ -280,7 +288,12 @@ fn launch_compositor(
 #[cfg_attr(not(feature = "gamestream"), allow(dead_code, reason = "compat plane"))]
 pub type VideoHdr = std::sync::Arc<std::sync::Mutex<Option<pf_frame::HdrMeta>>>;
 
-/// Cumulative client-loss telemetry from the control stream's periodic `0x0201` loss-stats.
+/// See [`GsState::video_poke`].
+#[cfg(feature = "gamestream")]
+pub type VideoPoke = std::sync::Arc<std::sync::Mutex<Option<Arc<dyn Fn() + Send + Sync>>>>;
+
+/// Cumulative client-loss telemetry from the control stream's `0x0201` loss stats and
+/// `0x5502` FEC status.
 /// Control thread adds; video thread's 1 Hz step reads deltas — no lock, no reset.
 #[derive(Default)]
 #[cfg_attr(not(feature = "gamestream"), allow(dead_code, reason = "compat plane"))]
@@ -296,7 +309,7 @@ pub struct GsLossStats {
 pub struct LaunchSession {
     /// AES-128 key for RTSP/control/video/audio (`rikey`).
     pub gcm_key: [u8; 16],
-    /// Seeds the per-stream GCM IVs (`rikeyid`).
+    /// Seeds the audio AES-CBC IV (`rikeyid`).
     pub rikeyid: i32,
     pub width: u32,
     pub height: u32,
@@ -339,11 +352,19 @@ pub struct GsState {
     /// Mastering metadata of the frames the video thread encodes, `None` while they are SDR.
     /// [`control`] tells the client each change (`0x010e`).
     pub video_hdr: VideoHdr,
-    /// Persistent screen capturer, reused across streams. The slot's `bool` is whether it was
-    /// opened with the HDR offer; a stream whose negotiated `hdr` differs drops it and opens
-    /// a fresh session at the right depth.
+    /// The running video source's poke, which ends the stream loop's tick wait. [`control`]
+    /// fires it on a recovery ask, so the ask goes out at once. `None` without a stream.
+    pub video_poke: VideoPoke,
+    /// Persistent screen capturer, reused across streams. A stream whose reuse keys
+    /// ([`stream::PooledCapturer`], HDR among them) differ drops it and opens a fresh session.
     pub video_cap: stream::CapturerSlot,
+    /// The native session this launch shares a screen with, set by every `/launch`.
+    pub joined: std::sync::Mutex<Option<GsJoin>>,
 }
+
+/// `mode_conflict: join` onto a native session: the owner's mode and display.
+#[cfg(feature = "gamestream")]
+pub type GsJoin = ((u32, u32, u32), crate::vdisplay::admission::LiveDisplay);
 
 #[cfg(feature = "gamestream")]
 impl GsState {
@@ -357,7 +378,9 @@ impl GsState {
             audio_params: std::sync::Mutex::new(audio::AudioParams::default()),
             preempted: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             video_hdr: VideoHdr::default(),
+            video_poke: VideoPoke::default(),
             video_cap: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            joined: std::sync::Mutex::new(None),
         }
     }
 }
@@ -614,7 +637,7 @@ mod av_ping_tests {
         let mut near = P;
         near[7] ^= 1;
         assert!(!ping_matches(&near, &P), "last raw byte wrong");
-        // Former fixed ping, now that every session mints its own.
+        // Another session's ping does not match.
         assert!(!ping_matches(b"0011223344556677", &[0xAB; AV_PING_LEN]));
     }
 }
@@ -674,7 +697,7 @@ mod tests {
         let fmode = std::fs::metadata(&key).unwrap().permissions().mode() & 0o777;
         assert_eq!(fmode, 0o600, "private key must be owner-only (0600)");
 
-        // Overwrite must keep 0600 (truncate + reopen, not create).
+        // Overwrite must keep 0600 (unlink, then create-new at 0600).
         pf_paths::write_secret_file(&key, b"new contents").expect("rewrite secret");
         let fmode = std::fs::metadata(&key).unwrap().permissions().mode() & 0o777;
         assert_eq!(fmode, 0o600);

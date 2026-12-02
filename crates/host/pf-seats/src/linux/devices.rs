@@ -1,17 +1,18 @@
-//! The files behind [`crate::unlock`]: a person's row's device list and the box's pin.
+//! The two files behind [`crate::unlock`]: the device list of a person's row, and the box's pin.
 //!
-//! `seats/<id>/devices.json` is root's `0600`, in the row's root-owned directory, written whole
-//! and renamed into place on each change. A file that can't be read or doesn't hold a list this
-//! supervisor would write loads as no device, and the doctor says so: nobody is let on from a
-//! list nobody can vouch for.
+//! **`seats/<id>/devices.json`** is the device list. It is root's, mode `0600`, in the row's
+//! root-owned directory. Each change writes the whole file and renames it into place. A file
+//! that can't be read, or that doesn't hold a list this supervisor would write, loads as a list
+//! with no device, and the doctor says so. Nobody is let on from a list nobody can vouch for.
 //!
-//! `box-pin` holds the SHA-256 of the box's certificate, `native-cert.pem` in the door's
-//! directory, as the supervisor read it when a key proof first needed it. The certificate is
-//! public: a door that changes it afterwards gets every key proof refused, and one that planted
-//! another before the pin gets proofs a device signed for the real box refused.
+//! **`box-pin`** holds the SHA-256 of the box's certificate (`native-cert.pem` in the door's
+//! directory), as the supervisor read it the first time a key proof needed it. The certificate
+//! is public. If the door changes the certificate afterwards, every key proof is refused. If the
+//! door planted another certificate before the pin was taken, the proofs that a device signed
+//! for the real box are refused.
 
+use super::layout::seat_dir;
 use super::safe_open;
-use super::shared::seat_dir;
 use crate::backend::BackendError;
 use crate::ipc::Diagnostic;
 use crate::model::SeatId;
@@ -137,7 +138,7 @@ pub(super) fn box_fingerprint(box_dir: &Path, state: &Path) -> Result<[u8; 32], 
             format!("the box certificate is {shown}, pinned as {pin}"),
         )),
         None => {
-            super::session::write_if_changed(&state.join(PIN), &format!("{shown}\n"), 0o600)
+            super::session::write_if_changed(&state.join(PIN), format!("{shown}\n"), 0o600)
                 .map_err(|e| BackendError::new("box_pin", format!("write {PIN}: {e}")))?;
             tracing::info!(fingerprint = %shown, "box certificate pinned for key proofs");
             Ok(now)
@@ -154,6 +155,7 @@ pub(super) fn pin_diagnostic(box_dir: &Path, state: &Path) -> Option<Diagnostic>
     Some(match current(box_dir) {
         Ok(now) if hex::encode(now) == pin => {
             Diagnostic::info("box_pin", "The box certificate matches the pin key proofs use.")
+                .worded("seatcheck_box_pin_ok")
         }
         _ => Diagnostic::error(
             "box_pin",
@@ -161,7 +163,9 @@ pub(super) fn pin_diagnostic(box_dir: &Path, state: &Path) -> Option<Diagnostic>
                 "The box certificate no longer matches {}/{PIN}, so every face or fingerprint unlock is refused. Once the change is known to be the box's own, remove that file.",
                 state.display()
             ),
-        ),
+        )
+        .worded("seatcheck_box_pin_changed")
+        .param("path", format!("{}/{PIN}", state.display())),
     })
 }
 
@@ -175,5 +179,7 @@ pub(super) fn unreadable_diagnostic(id: &SeatId, cause: &str) -> Diagnostic {
                 "The profile's device list couldn't be read, so no device is signed in: {cause}"
             ),
         )
+        .worded("seatcheck_device_list")
+        .param("error", cause)
     }
 }

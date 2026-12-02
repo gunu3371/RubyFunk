@@ -188,15 +188,34 @@ impl FrameBudget {
 }
 
 /// Frame `packets` (offset, size into `bitstream`) into the wire AU: [`AuLayout`] laid into a
-/// `Vec`. `None` copies the single dense packet.
+/// buffer from [`crate::au_pool`]. `None` copies the single dense packet.
 pub fn build_au(
     packets: &[(usize, usize)],
     bitstream: &[u8],
     wire_chunk: Option<usize>,
     head: usize,
 ) -> Vec<u8> {
-    let layout = AuLayout::new(packets, wire_chunk, head);
-    let mut au = vec![0u8; layout.len()];
+    build_au_with(
+        &mut AuLayout::default(),
+        packets,
+        bitstream,
+        wire_chunk,
+        head,
+    )
+}
+
+/// [`build_au`] through `layout`, whose allocations carry over to the next frame. `write`
+/// stores every byte up to the length, so a reused buffer zero-fills only what it grows by.
+pub fn build_au_with(
+    layout: &mut AuLayout,
+    packets: &[(usize, usize)],
+    bitstream: &[u8],
+    wire_chunk: Option<usize>,
+    head: usize,
+) -> Vec<u8> {
+    layout.plan(packets, wire_chunk, head);
+    let mut au = crate::au_pool::take();
+    au.resize(layout.len(), 0);
     layout.write(packets, bitstream, &mut au);
     au
 }
@@ -209,6 +228,7 @@ pub fn build_au(
 /// largest block first: window tails stay ~2 % of the AU instead of the ~20 % that
 /// in-order filling leaves. Packet 0 opens window 0, where clients read the frame's size.
 /// A block larger than a window is a FRAG chain of its own.
+#[derive(Default)]
 pub struct AuLayout {
     /// `0` in dense mode.
     chunk: usize,
@@ -217,40 +237,46 @@ pub struct AuLayout {
     /// Per window: `used` and `kind`.
     windows: Vec<(u16, u16)>,
     dense_len: usize,
+    /// Placement scratch, kept so that [`Self::plan`] on a reused layout allocates nothing.
+    fit: BestFit,
+    order: Vec<usize>,
+    counts: Vec<usize>,
 }
 
 impl AuLayout {
     pub fn new(packets: &[(usize, usize)], wire_chunk: Option<usize>, head: usize) -> AuLayout {
+        let mut layout = AuLayout::default();
+        layout.plan(packets, wire_chunk, head);
+        layout
+    }
+
+    /// [`Self::new`] in place: lay out the next AU in this layout's allocations.
+    pub fn plan(&mut self, packets: &[(usize, usize)], wire_chunk: Option<usize>, head: usize) {
+        self.slots.clear();
+        self.windows.clear();
         let Some(chunk) = wire_chunk else {
-            return AuLayout {
-                chunk: 0,
-                slots: Vec::new(),
-                windows: Vec::new(),
-                dense_len: packets.first().map_or(0, |&(_, s)| s),
-            };
+            self.chunk = 0;
+            self.dense_len = packets.first().map_or(0, |&(_, s)| s);
+            return;
         };
         let payload = chunk - WINDOW_PREFIX;
-        let mut layout = AuLayout {
-            chunk,
-            slots: vec![(0, 0); packets.len()],
-            windows: Vec::new(),
-            dense_len: 0,
-        };
+        self.chunk = chunk;
+        self.dense_len = 0;
+        self.slots.resize(packets.len(), (0, 0));
+        if self.fit.by_free.len() != payload + 1 {
+            self.fit = BestFit::new(payload);
+        }
         let head = head.clamp(packets.len().min(1), packets.len());
-        let mut fit = BestFit::new(payload);
-        let mut order = Vec::with_capacity(packets.len());
         for region in [0..head, head..packets.len()] {
-            fit.clear();
-            order.clear();
-            order.extend(region);
-            order.sort_unstable_by_key(|&i| (i != 0, std::cmp::Reverse(packets[i].1), i));
-            for &i in &order {
+            self.fit.clear();
+            placement_order(packets, region, payload, &mut self.counts, &mut self.order);
+            for &i in &self.order {
                 let size = packets[i].1;
                 if size == 0 {
                     continue;
                 }
                 if size > payload {
-                    layout.slots[i] = (layout.windows.len() as u32, 0);
+                    self.slots[i] = (self.windows.len() as u32, 0);
                     let pieces = size.div_ceil(payload);
                     for p in 0..pieces {
                         let take = (size - p * payload).min(payload);
@@ -259,21 +285,20 @@ impl AuLayout {
                             p if p + 1 == pieces => WIN_FRAG_LAST,
                             _ => WIN_FRAG_CONT,
                         };
-                        layout.windows.push((take as u16, kind));
+                        self.windows.push((take as u16, kind));
                     }
                     continue;
                 }
-                let w = fit.take(size).unwrap_or_else(|| {
-                    layout.windows.push((0, WIN_PACKED));
-                    layout.windows.len() - 1
+                let w = self.fit.take(size).unwrap_or_else(|| {
+                    self.windows.push((0, WIN_PACKED));
+                    self.windows.len() - 1
                 });
-                let used = &mut layout.windows[w].0;
-                layout.slots[i] = (w as u32, u32::from(*used));
+                let used = &mut self.windows[w].0;
+                self.slots[i] = (w as u32, u32::from(*used));
                 *used += size as u16;
-                fit.put(w, payload - usize::from(*used));
+                self.fit.put(w, payload - usize::from(*used));
             }
         }
-        layout
     }
 
     /// The AU's length in bytes.
@@ -330,8 +355,50 @@ impl AuLayout {
     }
 }
 
+/// `region`'s packet indices in placement order: packet 0 first, then largest block first,
+/// ties by index. A stable counting sort over the sizes a window holds, so O(n); a block past
+/// `payload` is a FRAG chain, rare, and leads the rest in a comparison sort of its own.
+fn placement_order(
+    packets: &[(usize, usize)],
+    region: std::ops::Range<usize>,
+    payload: usize,
+    counts: &mut Vec<usize>,
+    order: &mut Vec<usize>,
+) {
+    order.clear();
+    let mut rest = region;
+    if rest.start == 0 && !rest.is_empty() {
+        order.push(0);
+        rest.start = 1;
+    }
+    counts.clear();
+    counts.resize(payload + 1, 0);
+    let lead = order.len();
+    for i in rest.clone() {
+        match packets[i].1 {
+            size if size > payload => order.push(i),
+            size => counts[size] += 1,
+        }
+    }
+    order[lead..].sort_unstable_by_key(|&i| (std::cmp::Reverse(packets[i].1), i));
+    let mut at = order.len();
+    for count in counts.iter_mut().rev() {
+        (*count, at) = (at, at + *count);
+    }
+    order.resize(at, 0);
+    for i in rest {
+        let size = packets[i].1;
+        if size <= payload {
+            order[counts[size]] = i;
+            counts[size] += 1;
+        }
+    }
+}
+
 /// Open windows by free bytes: [`Self::take`] answers the fullest window that still holds a
-/// block, from a bitmap over the free counts.
+/// block, from a bitmap over the free counts. The default holds no window size: [`AuLayout::plan`]
+/// sizes it before use.
+#[derive(Default)]
 struct BestFit {
     by_free: Vec<Vec<usize>>,
     nonempty: Vec<u64>,
@@ -422,11 +489,9 @@ pub fn unwindow(au: &[u8], chunk: usize) -> anyhow::Result<Vec<u8>> {
 
 /// Per-chunk target (~3–4 chunks at 400 Mb/s 60 fps, ~833 KB).
 ///
-/// The sealer flushes only past one FEC block (200 × 1408 = 281 600 B on
-/// 1500-MTU IPv4); 256 KiB sits just under that. pf-encode is not told the
-/// session's FEC geometry, so this is a fixed byte target. Smaller cuts also
-/// grant a fresh `max(bytes/4, 128 KiB)` microburst per sealed batch — the
-/// overrun the pacer exists to stop.
+/// The sealer flushes only past one FEC block (`FecConfig::max_data_per_block` shards:
+/// 200 × 1408 = 281 600 B on 1500-MTU IPv4); 256 KiB sits just under that. pf-encode is
+/// not told the session's FEC geometry, so this is a fixed byte target.
 const STREAM_CHUNK_TARGET_BYTES: usize = 256 * 1024;
 /// Clamp for `PUNKTFUNK_PYROWAVE_CHUNK_KIB` (see [`stream_chunk_step`]).
 const STREAM_CHUNK_MIN_KIB: usize = 4;
@@ -453,10 +518,10 @@ fn chunk_step(window: usize, target: usize) -> usize {
 /// path (feature unarmed, or dense mode).
 ///
 /// Dense AUs are one atomic pyrowave packet with no window framing, so a cut
-/// is neither shard-aligned nor a parse boundary. Real sessions set
-/// `plan.wire_chunk = Some(session.shard_payload())`.
-/// `PUNKTFUNK_PYROWAVE_CHUNK_KIB` overrides the target (clamped to
-/// [`STREAM_CHUNK_MIN_KIB`]..=[`STREAM_CHUNK_MAX_KIB`]); garbage uses the default.
+/// is neither shard-aligned nor a parse boundary. Real PyroWave sessions set
+/// `plan.wire_chunk = Some(terms.shard_payload)`.
+/// `PUNKTFUNK_PYROWAVE_CHUNK_KIB` overrides the target in 64 KiB steps; a value outside
+/// [`STREAM_CHUNK_MIN_KIB`]..=[`STREAM_CHUNK_MAX_KIB`], or garbage, uses the default.
 /// Reads the knobs in force; [`AuStream`] latches the answer per encoder.
 pub fn stream_chunk_step(wire_chunk: Option<usize>) -> Option<usize> {
     let window = wire_chunk.filter(|&w| w > 0)?;
@@ -465,7 +530,7 @@ pub fn stream_chunk_step(wire_chunk: Option<usize>) -> Option<usize> {
     }
     let target = match crate::knobs::get().pyrowave_chunk_64kib {
         0 => STREAM_CHUNK_TARGET_BYTES,
-        // 64 KiB steps; the floor rounds down to the encoder's own minimum.
+        // 64 KiB steps: the knob rounds a KiB value up to whole steps, so 4 KiB arrives as 64.
         steps => (usize::from(steps) * 64 * 1024)
             .clamp(STREAM_CHUNK_MIN_KIB * 1024, STREAM_CHUNK_MAX_KIB * 1024),
     };
@@ -476,8 +541,8 @@ pub fn stream_chunk_step(wire_chunk: Option<usize>) -> Option<usize> {
 /// [`crate::Encoder::poll_chunk`] / `VIDEO_CAP_STREAMED_AU`. Shared so the
 /// cut cannot drift between backends.
 ///
-/// `encode_frame` is synchronous: `submit` returns only once the whole AU
-/// sits in `pending`. Chunks pipeline seal/send with itself, not encode with
+/// The chunker cuts an AU already encoded whole (`poll_chunk` takes it from
+/// `pending`), so chunks pipeline seal/send with itself, not encode with
 /// send — unlike H.26x sub-frame slices. The reassembler also completes a
 /// streamed AU as one `Frame`; prefix decode is a separate opt-in that
 /// PyroWave's newest-wins channel cannot take.
@@ -519,8 +584,8 @@ impl AuChunker {
     #[allow(clippy::should_implement_trait)]
     pub fn next(&mut self) -> Option<crate::AuChunk> {
         if self.cursor >= self.au.len() {
-            // `build_au` always emits at least one window, but a chunked poll that
-            // returned nothing would leak the host's open `StreamedAu`.
+            // `build_au` always emits at least one window, but an empty AU still owes
+            // its `last`: the host retires a frame only on `last`.
             if self.emitted {
                 return None;
             }
@@ -565,8 +630,9 @@ pub struct AuStream {
 }
 
 impl AuStream {
-    /// Take `shard_payload` as the boundary. Below one block header plus a payload word it
-    /// means nothing: `false`, and nothing changes.
+    /// Take `shard_payload` as the boundary. Below 64 B, a sanity floor far under any negotiated
+    /// shard (`MIN_SHARD_PAYLOAD` in `punktfunk-core`), it means nothing: `false`, and nothing
+    /// changes.
     pub fn set_chunking(&mut self, shard_payload: usize) -> bool {
         if shard_payload < 64 {
             return false;
@@ -732,6 +798,58 @@ mod tests {
         );
     }
 
+    /// The oracle for [`placement_order`]: a comparison sort on `(i != 0, Reverse(size), i)`.
+    fn comparison_order(packets: &[(usize, usize)], region: std::ops::Range<usize>) -> Vec<usize> {
+        let mut order: Vec<usize> = region.collect();
+        order.sort_unstable_by_key(|&i| (i != 0, std::cmp::Reverse(packets[i].1), i));
+        order
+    }
+
+    /// The counting sort places every region in the order the comparison sort did, so the AU
+    /// is the same bytes: random sizes with many ties, a single block, all-equal sizes, the
+    /// window bound, FRAG chains and empty blocks. Index 0 is any size.
+    #[test]
+    fn counting_order_matches_the_comparison_sort() {
+        let mut seed = 0x9e37_79b9_u32;
+        let mut rand = move |n: usize| {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            (seed >> 8) as usize % n
+        };
+        let payload = 1404;
+        let mut cases: Vec<(usize, Vec<usize>)> = vec![
+            (payload, vec![]),
+            (payload, vec![8]),
+            (payload, vec![payload]),
+            (payload, vec![0]),
+            (payload, vec![141; 500]),
+            (payload, vec![payload; 50]),
+            (payload, vec![payload + 1; 50]),
+            (payload, vec![0; 20]),
+            (payload, [0, 8, 140, 141, payload].repeat(80)),
+            (
+                payload,
+                [payload - 1, payload, payload + 1, 3 * payload].repeat(30),
+            ),
+            (60, (0..400).map(|_| rand(500)).collect()),
+        ];
+        cases.push((payload, (0..3000).map(|_| rand(payload + 1)).collect()));
+        cases.push((payload, (0..3000).map(|_| rand(40) * 4).collect()));
+        cases.push((payload, (0..3000).map(|_| rand(2 * payload)).collect()));
+        let (mut counts, mut order) = (Vec::new(), Vec::new());
+        for (payload, sizes) in cases {
+            let packets: Vec<(usize, usize)> = sizes.iter().map(|&size| (0, size)).collect();
+            let n = packets.len();
+            for region in [0..n, 0..n.min(1), 1.min(n)..n, n / 2..n, 0..n / 2, n..n] {
+                placement_order(&packets, region.clone(), payload, &mut counts, &mut order);
+                assert_eq!(
+                    order,
+                    comparison_order(&packets, region.clone()),
+                    "payload {payload}, {n} packets, region {region:?}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn oversized_packet_fragments_and_reassembles() {
         let bs: Vec<u8> = (0..1000u32).map(|i| i as u8).collect();
@@ -752,6 +870,27 @@ mod tests {
             assert_eq!(&out[..want.len()], &want[..]);
             let mut short = vec![0u8; want.len().saturating_sub(1)];
             assert_eq!(layout.write(&packets, &bs, &mut short), None);
+        }
+    }
+
+    /// One layout reused across AUs of other sizes, windows and modes lays out what a fresh
+    /// one does. The repeated first case reuses the placement lists at the same window size,
+    /// as every frame of a session does.
+    #[test]
+    fn a_reused_layout_matches_a_fresh_one() {
+        let mut reused = AuLayout::default();
+        let big = [1200, 2000, 40, 8, 700, 1396, 12];
+        for (sizes, chunk, head) in [
+            (&big[..], Some(1408), 3),
+            (&big[..], Some(1408), 3),
+            (&[32, 500, 8][..], Some(64), 1),
+            (&[900][..], None, 0),
+            (&big[..], Some(1408), 0),
+        ] {
+            let (bs, packets) = blocks(sizes);
+            let fresh = build_au_with(&mut AuLayout::default(), &packets, &bs, chunk, head);
+            let again = build_au_with(&mut reused, &packets, &bs, chunk, head);
+            assert_eq!(again, fresh);
         }
     }
 
@@ -910,8 +1049,7 @@ mod tests {
         assert_eq!(chunk_step(0, 4096), 4096); // never divide by zero
     }
 
-    /// One `first && last` piece — `handle_chunk` turns that into begin+finish
-    /// on one message, byte-identical to the whole-AU path.
+    /// One `first && last` piece — `ChunkMsg::into_msg` sends it down the whole-AU path.
     #[test]
     fn single_chunk_au_opens_and_closes_itself() {
         let au = vec![7u8; 512];
@@ -922,8 +1060,7 @@ mod tests {
         assert_eq!(lasts, vec![true]);
     }
 
-    /// Empty AU still owes one self-closing chunk: returning nothing would leave
-    /// the host's `StreamedAu` open (`begin` on `first`, `finish` on `last`).
+    /// Empty AU still owes one self-closing chunk: the host retires a frame only on `last`.
     #[test]
     fn empty_au_still_emits_one_self_closing_chunk() {
         let mut c = AuChunker::new(frame(Vec::new()), 4096);
@@ -958,8 +1095,7 @@ mod tests {
         assert!(unwindow(&packed, chunk).is_err(), "non-zero padding");
     }
 
-    /// One floor on both platforms: 64 KiB a frame. A low rate at a low frame rate is honoured,
-    /// not lifted to 1 Mb/s.
+    /// The only floor is 64 KiB a frame: a low rate at a low frame rate is honoured.
     #[test]
     fn frame_budget_floors_at_64_kib_a_frame() {
         assert_eq!(FrameBudget::new(0, 60).bytes, 64 * 1024);
@@ -976,7 +1112,7 @@ mod tests {
         assert_eq!(b.rate_control(true), 64 * 1024);
     }
 
-    /// A boundary below one block header is ignored, never a switch back to dense.
+    /// A boundary below the 64 B floor is ignored, never a switch back to dense.
     #[test]
     fn chunking_below_the_floor_keeps_the_boundary() {
         let mut s = AuStream::default();

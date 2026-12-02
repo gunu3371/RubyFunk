@@ -88,18 +88,19 @@ pub use toplevels::{
 #[path = "vdisplay/routing.rs"]
 pub(crate) mod routing;
 pub use routing::{
-    cancel_pending_tv_restore, input_backend_id, managed_session_available,
-    preflight_takeover_privilege, reclaim_topology_journal, release_autologin_mask,
+    box_left_game_mode, cancel_pending_tv_restore, input_backend_id, managed_session_available,
+    mark_session, preflight_takeover_privilege, reclaim_topology_journal, release_autologin_mask,
     resolve_gamescope_route, restore_managed_session, restore_takeover_now,
-    restore_takeover_on_startup, start_restore_worker, takeover_privilege_verdict,
-    wants_dedicated_game_session, GamescopeRoute, TakeoverInapplicable, TakeoverVerdict,
+    restore_takeover_on_startup, session_left, start_restore_worker, takeover_privilege_verdict,
+    wants_dedicated_game_session, GamescopeRoute, SessionMark, TakeoverInapplicable,
+    TakeoverVerdict,
 };
 #[cfg(target_os = "linux")]
 pub use routing::{
     claim_workspace, dedicated_game_exited, focus_streamed_output, gamescope_presenting,
     gamescope_xwayland_cursor_targets, held_managed_session, launch_into_gamescope_session,
     launch_is_nested, launch_is_steam, release_managed_session, steam_appid_from_launch,
-    watch_steam_game_exit, WorkspaceClaim,
+    steam_owns_desk, watch_steam_game_exit, GamescopeHdrContent, WorkspaceClaim,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -113,8 +114,8 @@ pub enum Compositor {
     /// gamescope — spawned headless at the client's size/refresh; capture its PipeWire node.
     Gamescope,
     /// Hyprland — `hyprctl output create` + xdph ScreenCast. Distinct from
-    /// [`Wlroots`]: it kept the wlr client protocols after dropping wlroots, so
-    /// virtual-input is shared but IPC and portal are not. `design/hyprland-support.md`.
+    /// [`Wlroots`]: it serves the wlr client protocols without wlroots (0.42+), so
+    /// virtual-input is shared but IPC and portal are not.
     Hyprland,
     /// niri — `CreateVirtualOutput` over its JSON IPC socket. Only a niri that serves that
     /// request can host (the biri fork today); `design/niri-support.md`.
@@ -122,13 +123,25 @@ pub enum Compositor {
     /// Umbriel, Noctalia's wlroots compositor — `output-create` over its JSON IPC socket,
     /// captured directly (no portal). `design/umbriel-support.md`.
     Umbriel,
+    /// mango, a dwl-based wlroots compositor: a named headless output over its JSON IPC socket,
+    /// moded over output management and captured directly (no portal).
+    Mango,
     /// The pf-vdisplay IddCx driver — a Windows host's only backend. Never in [`Compositor::all`].
     Windows,
+    /// A macOS host: a session's own screen is a virtual display where macOS offers one, else
+    /// a mirror of the main display (`vdisplay/macos.rs`). Never in [`Compositor::all`].
+    #[cfg(target_os = "macos")]
+    MacOs,
 }
 
 impl Compositor {
-    /// Wire / management id: the [`punktfunk_core::CompositorPref`] spelling.
+    /// Wire / management id: the [`punktfunk_core::CompositorPref`] spelling. macOS has no
+    /// wire byte and is `macos`.
     pub fn id(self) -> &'static str {
+        #[cfg(target_os = "macos")]
+        if self == Compositor::MacOs {
+            return "macos";
+        }
         self.as_pref().as_str()
     }
 
@@ -141,6 +154,10 @@ impl Compositor {
     /// Keeps a `keep_monitors` head lit under `exclusive`: its exclusive path filters through
     /// `monitors::darkens`. Mutter's sole-monitor config and Windows never read the list.
     pub fn honours_keep_monitors(self) -> bool {
+        #[cfg(target_os = "macos")]
+        if self == Compositor::MacOs {
+            return true;
+        }
         matches!(
             self,
             Compositor::Kwin
@@ -148,6 +165,28 @@ impl Compositor {
                 | Compositor::Wlroots
                 | Compositor::Niri
                 | Compositor::Umbriel
+                | Compositor::Mango
+        )
+    }
+
+    /// Runs its virtual display at a rate that is not whole hertz ([`runs_fractional_rates`]).
+    pub fn runs_fractional_rates(self) -> bool {
+        runs_fractional_rates(match self {
+            Compositor::Windows => "pf-vdisplay",
+            other => other.id(),
+        })
+    }
+
+    /// Makes the streamed screen the desktop's main one under `primary`. The tiling backends
+    /// only focus it, so there `primary` is `extend` (`exclusive_wanted`).
+    pub fn has_primary(self) -> bool {
+        #[cfg(target_os = "macos")]
+        if self == Compositor::MacOs {
+            return true;
+        }
+        matches!(
+            self,
+            Compositor::Kwin | Compositor::Mutter | Compositor::Windows
         )
     }
 
@@ -155,12 +194,17 @@ impl Compositor {
     pub fn places_launch_workspace(self) -> bool {
         matches!(
             self,
-            Compositor::Hyprland | Compositor::Wlroots | Compositor::Niri | Compositor::Umbriel
+            Compositor::Hyprland
+                | Compositor::Wlroots
+                | Compositor::Niri
+                | Compositor::Umbriel
+                | Compositor::Mango
         )
     }
 
-    /// Starts a device's screen at its own scale. Mutter and niri: KWin and Windows remember
-    /// each device's scale themselves.
+    /// Starts a device's screen at the scale the console set for it: Mutter and niri. A Windows
+    /// host only puts the screen back at the scale it was left at; KWin gives every virtual
+    /// output streamed alone one shared scale.
     pub fn applies_device_scale(self) -> bool {
         matches!(self, Compositor::Mutter | Compositor::Niri)
     }
@@ -174,7 +218,10 @@ impl Compositor {
             Compositor::Hyprland => "Hyprland",
             Compositor::Niri => "niri",
             Compositor::Umbriel => "Umbriel",
+            Compositor::Mango => "mango",
             Compositor::Windows => "Windows virtual display",
+            #[cfg(target_os = "macos")]
+            Compositor::MacOs => "macOS display",
         }
     }
 
@@ -188,7 +235,11 @@ impl Compositor {
             Compositor::Hyprland => P::Hyprland,
             Compositor::Niri => P::Niri,
             Compositor::Umbriel => P::Umbriel,
+            Compositor::Mango => P::Mango,
             Compositor::Windows => P::Windows,
+            // No wire byte names macOS: the Welcome echoes `Auto`.
+            #[cfg(target_os = "macos")]
+            Compositor::MacOs => P::Auto,
         }
     }
 
@@ -205,12 +256,13 @@ impl Compositor {
             P::Hyprland => Compositor::Hyprland,
             P::Niri => Compositor::Niri,
             P::Umbriel => Compositor::Umbriel,
+            P::Mango => Compositor::Mango,
             P::Windows => Compositor::Windows,
         })
     }
 
     /// Every Linux backend, in stable UI/enumeration order.
-    pub fn all() -> [Compositor; 7] {
+    pub fn all() -> [Compositor; 8] {
         [
             Compositor::Kwin,
             Compositor::Gamescope,
@@ -219,8 +271,28 @@ impl Compositor {
             Compositor::Hyprland,
             Compositor::Niri,
             Compositor::Umbriel,
+            Compositor::Mango,
         ]
     }
+}
+
+/// Whether the backend named `backend` ([`VirtualDisplay::name`]) runs its virtual display at
+/// a rate that is not whole hertz, 59.94 Hz say. Any other backend is asked for whole hertz
+/// and a session on it is told so, so its modes compare as whole ones.
+pub fn runs_fractional_rates(backend: &str) -> bool {
+    // These two depend on what is installed: the gamescope build, the display driver.
+    #[cfg(target_os = "linux")]
+    if backend == "gamescope" {
+        return gamescope::gamescope_runs_exact_rates();
+    }
+    #[cfg(target_os = "windows")]
+    if backend == "pf-vdisplay" {
+        return manager::runs_exact_rates();
+    }
+    matches!(
+        backend,
+        "wlroots" | "hyprland" | "mutter" | "niri" | "umbriel" | "mango" | "kwin"
+    )
 }
 
 /// Backends usable now: gamescope if its binary exists, plus the live or pinned
@@ -257,6 +329,7 @@ pub fn available() -> Vec<Compositor> {
                         Compositor::Hyprland => hyprland::is_available(),
                         Compositor::Niri => niri::is_available(),
                         Compositor::Umbriel => umbriel::is_available(),
+                        Compositor::Mango => mango::is_available(),
                         Compositor::Windows => false,
                     }
             })
@@ -278,6 +351,7 @@ fn compositor_from_pin(v: &str) -> Option<Compositor> {
         // biri is the niri fork with virtual outputs; one backend serves both.
         "niri" | "biri" => Compositor::Niri,
         "umbriel" => Compositor::Umbriel,
+        "mango" | "mangowm" | "mangowc" => Compositor::Mango,
         "wlroots" | "sway" | "wlr" | "river" => Compositor::Wlroots,
         "mutter" | "gnome" => Compositor::Mutter,
         "gamescope" => Compositor::Gamescope,
@@ -288,8 +362,8 @@ fn compositor_from_pin(v: &str) -> Option<Compositor> {
 /// Serializes this crate's process-env reads against its env writers.
 ///
 /// The host writes no session variable: the live session is stored in
-/// [`pf_host_config::session`]. The one writer left is a test (`routing.rs`),
-/// and the lock keeps its `set_var` off the readers that run beside it.
+/// [`pf_host_config::session`]. Nothing in this crate calls `set_var`; a writer wraps it
+/// in [`with_env_lock`] to stay off the readers that run beside it.
 pub static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// Run `f` with [`ENV_LOCK`] held. Wrap any session-setup `set_var`/`remove_var`.
@@ -304,12 +378,16 @@ pub fn with_env_lock<R>(f: impl FnOnce() -> R) -> R {
 ///
 /// A live session is stored as a connect stores it. A unit started before its desktop
 /// inherits no `WAYLAND_DISPLAY`, so the console's reads would otherwise reach no
-/// compositor until a client connects.
+/// compositor until a client connects. A macOS host is always [`Compositor::MacOs`].
 pub fn detect() -> Result<Compositor> {
+    #[cfg(target_os = "macos")]
+    {
+        Ok(Compositor::MacOs)
+    }
     // Variants are Linux backends. Off Linux, do not fall through to the XDG
     // sniff: `mgmt/display.rs` puts that error verbatim on `/display/monitors`.
     // The operator pin is gated with it — a Wayland name cannot be honoured here.
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         anyhow::bail!(
             "compositor detection is Linux-only; on {} the host enumerates displays through the OS \
@@ -334,6 +412,16 @@ pub fn detect() -> Result<Compositor> {
     }
 }
 
+/// The backend [`detect`] picks from the pin or the live session, read without storing the
+/// session: for wording an error after the fact.
+#[cfg(target_os = "linux")]
+pub fn in_use() -> Option<Compositor> {
+    match pf_host_config::config().compositor.as_deref() {
+        Some(v) => compositor_from_pin(v),
+        None => compositor_for_kind(detect_active_session().kind),
+    }
+}
+
 /// Error for a `PUNKTFUNK_COMPOSITOR` value that names no backend.
 ///
 /// `cinnamon`/`muffin` get their own answer: the bare list invites `mutter`
@@ -341,7 +429,7 @@ pub fn detect() -> Result<Compositor> {
 /// There is no working desktop value; name the gamescope route instead.
 #[cfg(target_os = "linux")]
 fn unknown_pin_error(v: &str) -> anyhow::Error {
-    const ACCEPTED: &str = "kwin|wlroots|hyprland|mutter|gamescope|niri|umbriel";
+    const ACCEPTED: &str = "kwin|wlroots|hyprland|mutter|gamescope|niri|umbriel|mango";
     if matches!(
         v.trim().to_ascii_lowercase().as_str(),
         "cinnamon" | "muffin"
@@ -376,6 +464,8 @@ fn compositor_from_xdg(desktop: &str) -> Result<Compositor> {
         Ok(Compositor::Niri)
     } else if desktop.contains("UMBRIEL") {
         Ok(Compositor::Umbriel)
+    } else if desktop.contains("MANGO") {
+        Ok(Compositor::Mango)
     } else if desktop.contains("KDE") {
         Ok(Compositor::Kwin)
     } else if desktop.contains("GNOME") {
@@ -417,41 +507,72 @@ pub fn rebuild_probe_active() -> bool {
     REBUILD_PROBES.load(std::sync::atomic::Ordering::SeqCst) > 0
 }
 
-/// Monitor to mirror instead of creating a virtual display, or `None`.
-///
-/// **`PUNKTFUNK_CAPTURE_MONITOR` wins over stored policy** — an appliance pin
-/// in `host.env` must not be overridden by a console click. Unset, the
-/// persisted picker applies (the env is snapshotted at startup, so a UI
-/// cannot write it). Read per `open`, not cached, so a console change takes
-/// effect on the next session.
+/// The host-wide monitor to mirror, or `None`: [`screen_target`] of a device with no row.
 pub fn capture_monitor() -> Option<String> {
-    if let Some(env) = pf_host_config::config().capture_monitor.as_deref() {
-        return Some(env.to_string());
-    }
-    policy::prefs().get().capture_monitor
+    screen_target(None, false).0.into_monitor()
 }
 
-/// Whether a session opened now streams the pinned monitor instead of a virtual display: a
-/// [`capture_monitor`] pin, and on Windows a desktop that can be captured (see [`open`]).
-pub fn mirrors_pinned() -> bool {
+/// What the device with pairing fingerprint `fp` (hex) is set to stream, and whether
+/// `PUNKTFUNK_CAPTURE_MONITOR` fixes it.
+///
+/// **The env pin wins over stored policy**: an appliance pin in `host.env` must not be
+/// overridden by a console click (the env is snapshotted at startup, so a UI cannot write
+/// it). Unset, the device's row (a pick it set itself only when it `may_choose`), then the
+/// host's screen, then its own screen. Read per call, not cached, so a console change takes
+/// effect on the next session.
+pub fn screen_target(fp: Option<&str>, may_choose: bool) -> (policy::DisplayTarget, bool) {
+    if let Some(env) = pf_host_config::config().capture_monitor.as_deref() {
+        return (policy::DisplayTarget::Monitor(env.to_string()), true);
+    }
+    let target = policy::prefs().get().screen_for(fp, may_choose);
+    (target.unwrap_or(policy::DisplayTarget::Own), false)
+}
+
+/// Heads a live mirror streams now, each with the device (fingerprint hex) it streams to.
+/// `None` is a session that named no device.
+pub fn streamed_monitors() -> Vec<(String, Option<String>)> {
+    #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+    {
+        mirror::streamed()
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
+    Vec::new()
+}
+
+/// Whether a session opened now on `target` streams that monitor instead of a virtual display:
+/// a monitor, and on Windows a desktop that can be captured (see [`open_for`]).
+pub fn mirrors(target: &policy::DisplayTarget) -> bool {
+    let monitor = matches!(target, policy::DisplayTarget::Monitor(_));
     #[cfg(target_os = "windows")]
     {
-        capture_monitor().is_some() && mirror::desktop_capturable()
+        monitor && mirror::desktop_capturable()
     }
     #[cfg(not(target_os = "windows"))]
     {
-        capture_monitor().is_some()
+        monitor
     }
 }
 
-/// Open the virtual-display driver for `compositor`.
-///
-/// A [`capture_monitor`] pin routes to the mirror backend (physical head, no
-/// virtual display). Resolved here — the one place every session opens a
-/// display — so the pin is host-wide. `design/per-monitor-portal-capture.md`.
+/// [`mirrors`] for a device with no row of its own: the host-wide screen.
+pub fn mirrors_pinned() -> bool {
+    mirrors(&screen_target(None, false).0)
+}
+
+/// [`open_for`] the host-wide screen: what a device with no row of its own streams.
 pub fn open(compositor: Compositor) -> Result<Box<dyn VirtualDisplay>> {
+    open_for(compositor, screen_target(None, false).0)
+}
+
+/// Open the display `target` names on `compositor`: the mirror backend for a monitor
+/// (physical head, no virtual display), else the virtual-display driver. macOS mirrors the
+/// main display for an own screen when it has no virtual displays ([`creates_displays`]).
+/// `design/per-monitor-portal-capture.md`.
+pub fn open_for(
+    compositor: Compositor,
+    target: policy::DisplayTarget,
+) -> Result<Box<dyn VirtualDisplay>> {
     #[cfg(target_os = "linux")]
-    if let Some(connector) = capture_monitor() {
+    if let policy::DisplayTarget::Monitor(connector) = target {
         // No desk (nested/headless, or only our own kept outputs) degrades to a
         // virtual display so a persisted pin cannot refuse to stream. A miss among
         // real heads stays a hard error; an enumeration error stays on the mirror path.
@@ -471,7 +592,7 @@ pub fn open(compositor: Compositor) -> Result<Box<dyn VirtualDisplay>> {
         backend(compositor)
     }
     #[cfg(target_os = "windows")]
-    if let Some(connector) = capture_monitor() {
+    if let policy::DisplayTarget::Monitor(connector) = target {
         if mirror::desktop_capturable() {
             return Ok(Box::new(mirror::MirrorDisplay::new(compositor, connector)?));
         }
@@ -488,7 +609,8 @@ pub fn open(compositor: Compositor) -> Result<Box<dyn VirtualDisplay>> {
         let _ = compositor;
         // `ensure_available` waits out a D0 re-register (wake-from-sleep) and
         // reloads a hostless-zombie adapter (devnode present, interface gone).
-        // `.context` appends; a replacement "not installed" hid mid-resume.
+        // `.context` appends to its reason; replacing it with "not installed" would hide a
+        // driver that is still coming back from resume.
         use anyhow::Context as _;
         driver::ensure_available().context(
             "pf-vdisplay driver interface not available — the pf-vdisplay IddCx driver is not \
@@ -497,9 +619,20 @@ pub fn open(compositor: Compositor) -> Result<Box<dyn VirtualDisplay>> {
         )?;
         Ok(Box::new(driver::PfVdisplayDisplay::new()?))
     }
-    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    // Only `MacOs` makes a display: any other name here is a test's stand-in.
+    #[cfg(target_os = "macos")]
+    match target.into_monitor() {
+        None if compositor == Compositor::MacOs && creates_displays() => {
+            Ok(Box::<macos::OwnScreen>::default())
+        }
+        connector => {
+            let connector = connector.unwrap_or_else(macos::main_display);
+            Ok(Box::new(mirror::MirrorDisplay::new(compositor, connector)?))
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
     {
-        let _ = compositor;
+        let _ = (compositor, target);
         anyhow::bail!("virtual displays require Linux or Windows")
     }
 }
@@ -515,6 +648,7 @@ fn backend(compositor: Compositor) -> Result<Box<dyn VirtualDisplay>> {
         Compositor::Hyprland => Ok(Box::new(hyprland::HyprlandDisplay::new()?)),
         Compositor::Niri => Ok(Box::new(niri::NiriDisplay::new()?)),
         Compositor::Umbriel => Ok(Box::<umbriel::UmbrielDisplay>::default()),
+        Compositor::Mango => Ok(Box::<mango::MangoDisplay>::default()),
         Compositor::Windows => {
             anyhow::bail!("the Windows virtual display needs a Windows host")
         }
@@ -551,8 +685,9 @@ pub fn open_mirror(compositor: Compositor, connector: &str) -> Result<Box<dyn Vi
 }
 
 /// Is `compositor` up and able to create a virtual output right now?
-/// KWin checks the privileged `zkde_screencast` global. The others have no
-/// equivalent pre-flight; `Ok(())` means try `create`.
+/// KWin checks the privileged `zkde_screencast` global; Hyprland, niri and Umbriel check that
+/// their IPC answers. Gamescope, Mutter, wlroots and macOS have no pre-flight;
+/// `Ok(())` means try `create`.
 pub fn probe(compositor: Compositor) -> Result<()> {
     #[cfg(target_os = "linux")]
     {
@@ -564,6 +699,8 @@ pub fn probe(compositor: Compositor) -> Result<()> {
             Compositor::Niri => niri::probe(),
             // The IPC socket must answer, from an Umbriel new enough to create outputs.
             Compositor::Umbriel => umbriel::probe(),
+            // The IPC socket must answer.
+            Compositor::Mango => mango::probe(),
             // Spawn / D-Bus / output-on-demand: nothing to pre-check beyond "Linux".
             Compositor::Gamescope | Compositor::Mutter | Compositor::Wlroots => Ok(()),
             Compositor::Windows => {
@@ -576,7 +713,12 @@ pub fn probe(compositor: Compositor) -> Result<()> {
         let _ = compositor;
         driver::probe()
     }
-    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    #[cfg(target_os = "macos")]
+    {
+        let _ = compositor;
+        Ok(())
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
     {
         let _ = compositor;
         anyhow::bail!("virtual displays require Linux or Windows")
@@ -655,9 +797,21 @@ impl DisplayAsleep {
 // Stream a head the compositor already has. `VirtualDisplay` so session
 // machinery is unchanged; `DisplayOwnership::External` so lifecycle policy
 // is not applied to someone else's monitor.
-#[cfg(any(target_os = "linux", target_os = "windows"))]
+#[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
 #[path = "vdisplay/mirror.rs"]
 mod mirror;
+
+// The displays a macOS host lists, mirrors and makes.
+#[cfg(target_os = "macos")]
+#[path = "vdisplay/macos.rs"]
+mod macos;
+#[cfg(target_os = "macos")]
+pub use macos::{creates_displays, display_hdr, hdr_displays};
+
+// The private CoreGraphics classes behind a macOS virtual display, and nothing else.
+#[cfg(target_os = "macos")]
+#[path = "vdisplay/macos_virtual.rs"]
+mod macos_virtual;
 
 // Pure lifecycle state machine (refcount + linger + pin). Registry executes the transitions.
 #[path = "vdisplay/lifecycle.rs"]
@@ -675,6 +829,12 @@ pub mod registry;
 // Arrangement engine (auto-row / manual → positions). Registry readout and KWin apply consume it.
 #[path = "vdisplay/layout.rs"]
 pub(crate) mod layout;
+pub use layout::desktop_extent;
+
+// The scale that fits a client's screen. Only the Linux backends call it; its tests run anywhere.
+#[cfg(any(target_os = "linux", test))]
+#[path = "vdisplay/panel_scale.rs"]
+pub(crate) mod panel_scale;
 
 /// Concrete topology (never [`policy::Topology::Auto`]). `Auto` is **extend**
 /// under a `PUNKTFUNK_COMPOSITOR` pin (host is not the sole desktop), else
@@ -692,12 +852,12 @@ pub fn resolve_topology(t: policy::Topology) -> policy::Topology {
     }
 }
 
-/// Topology applied at create, for the client this display is being created for, and the
-/// one every readout names.
+/// Topology applied at create when the session carries none ([`create_topology`]), for the
+/// client this display is being created for, and the one every readout names.
 ///
 /// Precedence: configured console policy — that client's overlay over the host's
-/// (`design/web-console-overhaul.md` §6.1) — else `unconfigured_topology`, the platform's
-/// own rule. Always concrete.
+/// (`design/web-console-overhaul.md` §6.1), without a topology the device set itself — else
+/// `unconfigured_topology`, the platform's own rule. Always concrete.
 ///
 /// `None` for a client is the host policy, which is also what an unidentified session
 /// (shared identity, GameStream) gets.
@@ -706,6 +866,53 @@ pub fn effective_topology(client: Option<[u8; 32]>) -> policy::Topology {
         Some(p) => resolve_topology(p.effective_for(policy::fp_hex(client).as_deref()).topology),
         None => unconfigured_topology(),
     }
+}
+
+/// The topology a session of the device `fp` (hex) wants
+/// ([`policy::DisplayPolicy::topology_for`]), `auto` resolved. `None` on an unconfigured host or a contract seat, whose backends keep
+/// [`effective_topology`].
+pub fn wanted_topology(fp: Option<&str>, may_choose: bool) -> Option<policy::Topology> {
+    let p = policy::prefs().configured()?;
+    Some(resolve_topology(p.topology_for(fp, may_choose)))
+}
+
+/// The topology a backend's `create` applies: the one its session carries
+/// ([`VirtualDisplay::set_topology`]), else [`effective_topology`] for `client`.
+pub(crate) fn create_topology(
+    carried: Option<policy::Topology>,
+    client: Option<[u8; 32]>,
+) -> policy::Topology {
+    carried.unwrap_or_else(|| effective_topology(client))
+}
+
+/// The devices (fingerprint hex) holding a live or kept screen on this host or mirroring one
+/// of its monitors, for [`policy::first_session_rule`]. `None` is one whose device is not
+/// known: a shared identity slot, or a session that named no device.
+pub fn screen_holders() -> Vec<Option<String>> {
+    registry::snapshot()
+        .displays
+        .into_iter()
+        .map(|d| identity::slot_owner(d.identity_slot))
+        .chain(streamed_monitors().into_iter().map(|(_, device)| device))
+        .collect()
+}
+
+/// The devices (fingerprint hex) whose screen here, live or kept, sits in a group that keeps the
+/// host's monitors off: one of its members was made `exclusive`. `None` is a device not known.
+/// Linux reads the pool, Windows the group its first monitor isolated.
+pub fn monitors_off_by() -> Vec<Option<String>> {
+    #[cfg(target_os = "linux")]
+    {
+        let slots = registry::dark_slots().into_iter();
+        slots.map(identity::slot_owner).collect()
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let devices = manager::dark_devices().into_iter();
+        devices.map(policy::fp_hex).collect()
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    Vec::new()
 }
 
 // The Windows manager applies its own unconfigured rule (`PUNKTFUNK_NO_ISOLATE`).
@@ -754,7 +961,7 @@ pub fn gamescope_splash_client() -> anyhow::Result<()> {
 ///
 /// Settled **before spawn** — punktfunk/1 Welcome fixes bit depth and cannot
 /// take it back. Both terms must hold: the resolved binary offers 10-bit PQ
-/// capture (`--version` banner, once per process), and this host **spawns**
+/// capture (`--version` banner, kept once it answers), and this host **spawns**
 /// gamescope rather than attaching (`PUNKTFUNK_GAMESCOPE_NODE` inherits
 /// someone else's flags). A host-managed `gamescope-session-plus` / SteamOS
 /// session counts as a spawn: we own `GAMESCOPE_BIN`.
@@ -789,6 +996,16 @@ pub fn gamescope_tiled_capture(route: Option<&GamescopeRoute>) -> bool {
         route,
         #[cfg(target_os = "linux")]
         gamescope::gamescope_offers_tiled_capture,
+    )
+}
+
+/// May the capture offer tiled modifiers on this gamescope's NV12/P010? Same two terms as
+/// [`gamescope_hdr_available`]; `false` keeps the planar offer LINEAR.
+pub fn gamescope_tiled_planar_capture(route: Option<&GamescopeRoute>) -> bool {
+    gamescope_ours_and(
+        route,
+        #[cfg(target_os = "linux")]
+        gamescope::gamescope_offers_tiled_planar_capture,
     )
 }
 
@@ -926,6 +1143,15 @@ mod umbriel;
 #[cfg(target_os = "linux")]
 pub use umbriel::UmbrielIpcMismatch;
 
+#[cfg(target_os = "linux")]
+#[path = "vdisplay/linux/mango/mod.rs"]
+mod mango;
+
+/// One head at a time over `zwlr_output_manager_v1`: Umbriel and mango.
+#[cfg(target_os = "linux")]
+#[path = "vdisplay/linux/output_mgmt.rs"]
+mod output_mgmt;
+
 /// Bounded dispatch loop shared by the in-process Wayland protocol clients.
 #[cfg(target_os = "linux")]
 #[path = "vdisplay/linux/wl_pump.rs"]
@@ -948,7 +1174,7 @@ mod gnome_windows;
 // DPMS of the box's own panels: gamescope honors `Topology::Exclusive` with
 // no desktop output. GNOME cannot (Mutter has no client DPMS). Outputs cannot
 // be disabled (KWin refuses zero enabled); DPMS-off is the translation.
-// Refcounted; `gamescope` consumes it, best-effort.
+// Refcounted; `gamescope` consumes it, best-effort. `mirror` wakes its head here.
 #[cfg(target_os = "linux")]
 #[path = "vdisplay/linux/panel_dpms.rs"]
 mod panel_dpms;
@@ -1013,6 +1239,7 @@ mod tests {
         assert_eq!(compositor_from_xdg("NIRI").unwrap(), Compositor::Niri);
         assert_eq!(compositor_from_xdg("NIRI:GNOME").unwrap(), Compositor::Niri);
         assert_eq!(compositor_from_xdg("UMBRIEL").unwrap(), Compositor::Umbriel);
+        assert_eq!(compositor_from_xdg("MANGO").unwrap(), Compositor::Mango);
     }
 
     /// The operator pin and the wire byte both name Umbriel.
@@ -1023,6 +1250,22 @@ mod tests {
         assert_eq!(Compositor::from_pref(byte), Some(Compositor::Umbriel));
         assert_eq!(Compositor::Umbriel.id(), "umbriel");
         assert!(Compositor::all().contains(&Compositor::Umbriel));
+    }
+
+    /// mango: its pin under each project name, the wire byte, and the desk integration it
+    /// implements.
+    #[test]
+    fn mango_is_named_by_its_pin_and_its_byte() {
+        for pin in ["mango", " MangoWM ", "mangowc"] {
+            assert_eq!(compositor_from_pin(pin), Some(Compositor::Mango), "{pin}");
+        }
+        let byte = punktfunk_core::CompositorPref::from_u8(9);
+        assert_eq!(Compositor::from_pref(byte), Some(Compositor::Mango));
+        assert_eq!(Compositor::Mango.id(), "mango");
+        assert!(Compositor::all().contains(&Compositor::Mango));
+        assert!(Compositor::Mango.honours_keep_monitors());
+        assert!(Compositor::Mango.places_launch_workspace());
+        assert!(runs_fractional_rates("mango"));
     }
 
     /// Muffin has no virtual-output API: there is no `PUNKTFUNK_COMPOSITOR`
@@ -1055,7 +1298,7 @@ mod tests {
         }
         let typo = unknown_pin_error("kwim").to_string();
         assert!(
-            typo.contains("kwin|wlroots|hyprland|mutter|gamescope|niri|umbriel"),
+            typo.contains("kwin|wlroots|hyprland|mutter|gamescope|niri|umbriel|mango"),
             "{typo}"
         );
         assert!(!typo.contains("Muffin"), "{typo}");
@@ -1099,6 +1342,10 @@ mod tests {
         assert_eq!(
             compositor_for_kind(ActiveKind::DesktopUmbriel),
             Some(Compositor::Umbriel)
+        );
+        assert_eq!(
+            compositor_for_kind(ActiveKind::DesktopMango),
+            Some(Compositor::Mango)
         );
         // No live session → no backend; the caller maps this to handshake error / fallback.
         assert_eq!(compositor_for_kind(ActiveKind::None), None);
@@ -1173,5 +1420,53 @@ mod tests {
         ) {
             assert!(a.env.wayland_display.is_none());
         }
+    }
+
+    /// A create applies the topology its session carries over the one stored for its device;
+    /// the session wants the device's own only while it may choose. Unconfigured, it carries none.
+    #[test]
+    fn a_create_takes_the_carried_topology_over_the_store() {
+        let name = "a_create_takes_the_carried_topology_over_the_store";
+        crate::fake::in_child(module_path!(), name, &[], || {
+            use policy::{ClientOverlay, DisplayPolicy, DisplayTarget, Preset, Topology};
+            let fp = [9; 32];
+            let hex = policy::fp_hex(Some(fp)).unwrap();
+            assert_eq!(wanted_topology(Some(&hex), true), None, "unconfigured");
+            let mut row = ClientOverlay::default();
+            row.set_device_pick(Some(DisplayTarget::Own), Some(Topology::Extend));
+            let mut p = DisplayPolicy {
+                preset: Preset::Custom,
+                topology: Topology::Exclusive,
+                ..DisplayPolicy::default()
+            };
+            p.clients.insert(hex.clone(), row);
+            policy::prefs().set(p).unwrap();
+
+            assert_eq!(wanted_topology(Some(&hex), true), Some(Topology::Extend));
+            assert_eq!(
+                wanted_topology(Some(&hex), false),
+                Some(Topology::Exclusive)
+            );
+            assert_eq!(create_topology(None, Some(fp)), Topology::Exclusive);
+            let carried = Some(Topology::Extend);
+            assert_eq!(create_topology(carried, Some(fp)), Topology::Extend);
+            assert!(backend::exclusive_wanted("test", None, Some(fp)));
+            assert!(!backend::exclusive_wanted("test", carried, Some(fp)));
+        });
+    }
+
+    /// Only the backends that can make the streamed screen the main one offer `primary`.
+    #[test]
+    fn primary_is_real_where_the_desktop_has_a_main_screen() {
+        let with: Vec<_> = Compositor::all()
+            .iter()
+            .copied()
+            .chain([Compositor::Windows])
+            .filter(|c| c.has_primary())
+            .collect();
+        assert_eq!(
+            with,
+            [Compositor::Kwin, Compositor::Mutter, Compositor::Windows]
+        );
     }
 }

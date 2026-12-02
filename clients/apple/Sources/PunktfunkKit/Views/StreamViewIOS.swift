@@ -1,8 +1,11 @@
-// iOS/iPadOS presenter: the macOS AVSampleBufferDisplayLayer + StreamPump in a UIViewController,
-// so the scene can pointer-lock. UITouch.type routes fingers and pointers apart.
+// The stream view on iOS, iPadOS, visionOS and tvOS: the shared SessionPresenter in a
+// UIViewController, so the scene can pointer-lock. UITouch.type routes fingers and pointers apart.
 //
-// Direct fingers and Pencil always forward as wire touches, mapped through the aspect-fit letterbox
-// into host-mode pixels. A mouse or trackpad is a pointer and never forwards as a touch.
+// Direct fingers follow the touch-input model: `touch` forwards wire touches to a host that
+// injects them, mapped through the video placement into host-mode pixels, and the other models
+// drive TouchMouse. A Pencil takes the pen plane toward a pen-capable host and is a finger
+// otherwise. A mouse or trackpad is a pointer and never forwards as a touch. Toward a touchpad
+// host, Trackpad mode's fingers and the trackpad's pinch go out as touchpad contacts.
 //
 // Locked (full-screen, frontmost, pointer capture allowed; see PointerLockChain): GCMouse drives
 // motion and buttons for every connected mouse and the system hides the cursor. Unlocked (Stage
@@ -10,13 +13,14 @@
 // plus buttons. `gcMouseForwarding` (== locked) keeps the two apart, so a pointer reporting on both
 // never double-sends. Scroll always comes from UIKit's pan recognizers, locked or not.
 //
-// Hardware keyboards share InputCapture with macOS: engaged at stream start, ⌘⎋ toggles and
-// ⌃⌥⇧Q releases, both read from the HID stream.
+// Hardware keyboards share InputCapture with macOS: engaged at stream start, and ⌘⎋ or the
+// ⌃⌥⇧Q shortcut toggle it, both read from the HID stream.
 //
 // The public type is named StreamView like its macOS twin, so the SwiftUI layer is shared.
 
 #if os(iOS) || os(visionOS) || os(tvOS)
 import AVFoundation
+import Accessibility
 import GameController
 import PunktfunkCore
 import PunktfunkShared
@@ -49,10 +53,9 @@ struct CurvePinch {
 }
 #endif
 
-/// Same diagnostic switch as InputCapture (PUNKTFUNK_INPUT_DEBUG=1): on iOS we log the
-/// resolved pointer-lock state each time capture engages, so the user can see whether the
-/// scene actually locked (GCMouse only delivers deltas while it did) or whether we're on
-/// the touch fallback.
+/// Same diagnostic switch as InputCapture (PUNKTFUNK_INPUT_DEBUG=1): logs the resolved
+/// pointer-lock state on every capture or lock change, so a log shows whether the scene locked
+/// (GCMouse delivers deltas only then) or the absolute pointer path carries the mouse.
 private let iosInputLog = ClientLog(category: "input")
 private let sceneLog = ClientLog(category: "present")
 private let iosInputDebug = ProcessInfo.processInfo.environment["PUNKTFUNK_INPUT_DEBUG"] == "1"
@@ -61,37 +64,38 @@ public struct StreamView: UIViewControllerRepresentable {
     private let connection: PunktfunkConnection
     private let captureEnabled: Bool
     private let onCaptureChange: ((Bool) -> Void)?
-    private let onDisconnectRequest: (() -> Void)?
+    private let onShortcut: ((Shortcuts.Action, Shortcuts.Phase) -> Void)?
     private let onDial: ((DialEvent) -> Void)?
     private let onFrame: (@Sendable (AccessUnit) -> Void)?
     private let onSessionEnd: (@Sendable () -> Void)?
-    private let onResizeTarget: ((UInt32, UInt32) -> Void)?
+    private let onResizeTarget: ResizeTarget?
     private let onDecodedSize: (@Sendable (Int, Int) -> Void)?
     private let endToEndMeter: LatencyMeter?
     #if os(visionOS)
     private var curveTarget: CurveTarget?
     #endif
+    #if os(iOS)
+    private var keyRowClient: KeyRowClient?
+    #endif
 
-    /// `onDisconnectRequest` (main queue) is the captured-state ⌃⌥⇧D from an iPad keyboard,
-    /// as on the macOS StreamView; released, the Stream menu's key equivalent disconnects.
+    /// `onShortcut` (main queue) is a keyboard shortcut that fired on an iPad keyboard, as on
+    /// the macOS StreamView.
     public init(
         connection: PunktfunkConnection,
         captureEnabled: Bool = true,
-        // Call-site parity with macOS, whose Direct gate reads it; the touch platforms don't.
-        overlayShown: Bool = false,
         onCaptureChange: ((Bool) -> Void)? = nil,
-        onDisconnectRequest: (() -> Void)? = nil,
+        onShortcut: ((Shortcuts.Action, Shortcuts.Phase) -> Void)? = nil,
         onDial: ((DialEvent) -> Void)? = nil,
         onFrame: (@Sendable (AccessUnit) -> Void)? = nil,
         onSessionEnd: (@Sendable () -> Void)? = nil,
-        onResizeTarget: ((UInt32, UInt32) -> Void)? = nil,
+        onResizeTarget: ResizeTarget? = nil,
         onDecodedSize: (@Sendable (Int, Int) -> Void)? = nil,
         endToEndMeter: LatencyMeter? = nil
     ) {
         self.connection = connection
         self.captureEnabled = captureEnabled
         self.onCaptureChange = onCaptureChange
-        self.onDisconnectRequest = onDisconnectRequest
+        self.onShortcut = onShortcut
         self.onDial = onDial
         self.onFrame = onFrame
         self.onSessionEnd = onSessionEnd
@@ -109,25 +113,37 @@ public struct StreamView: UIViewControllerRepresentable {
     }
     #endif
 
+    #if os(iOS)
+    /// The session behind the keyboard row's quick actions: how each looks and what runs it.
+    public func keyRow(_ client: KeyRowClient?) -> StreamView {
+        var view = self
+        view.keyRowClient = client
+        return view
+    }
+    #endif
+
     public func makeUIViewController(context: Context) -> StreamViewController {
         let controller = StreamViewController()
         #if os(visionOS)
         controller.setCurve(curveTarget)
         #endif
         controller.onCaptureChange = onCaptureChange
-        controller.onDisconnectRequest = onDisconnectRequest
+        controller.onShortcut = onShortcut
         controller.onDial = onDial
         controller.captureEnabled = captureEnabled
         controller.endToEndMeter = endToEndMeter
         controller.onResizeTarget = onResizeTarget
         controller.onDecodedSize = onDecodedSize
+        #if os(iOS)
+        controller.keyRowClient = keyRowClient
+        #endif
         controller.start(connection: connection, onFrame: onFrame, onSessionEnd: onSessionEnd)
         return controller
     }
 
     public func updateUIViewController(_ controller: StreamViewController, context: Context) {
         controller.onCaptureChange = onCaptureChange
-        controller.onDisconnectRequest = onDisconnectRequest
+        controller.onShortcut = onShortcut
         controller.onDial = onDial
         controller.captureEnabled = captureEnabled
         controller.endToEndMeter = endToEndMeter
@@ -135,6 +151,9 @@ public struct StreamView: UIViewControllerRepresentable {
         controller.onDecodedSize = onDecodedSize
         #if os(visionOS)
         controller.setCurve(curveTarget)
+        #endif
+        #if os(iOS)
+        controller.keyRowClient = keyRowClient
         #endif
         if controller.connection !== connection {
             controller.start(connection: connection, onFrame: onFrame, onSessionEnd: onSessionEnd)
@@ -151,11 +170,10 @@ public struct StreamView: UIViewControllerRepresentable {
 #if os(tvOS)
 /// tvOS: a GCEventViewController with `controllerUserInteractionEnabled = false` routes game-
 /// controller (and Siri Remote) input EXCLUSIVELY to the GameController framework while the
-/// stream is up. Without it a pad's B/Menu press doubles as a UIKit menu press — which ended
-/// the session (or suspended the whole app) from ordinary gameplay; a SwiftUI
-/// `.onExitCommand {}` swallow proved unreliable with nothing focusable on screen. Every
-/// in-session exit is GC-level by design: the pad's escape chord (GamepadCapture) and the
-/// remote's hold-Back (SiriRemotePointer).
+/// stream is up. Without it a pad's B/Menu press is also a UIKit menu press, which ends the
+/// session or suspends the app from ordinary gameplay. Every in-session exit is GC-level by
+/// design: the pad's escape chord (GamepadCapture) and the remote's hold-Back
+/// (SiriRemotePointer).
 public typealias StreamViewControllerBase = GCEventViewController
 #else
 public typealias StreamViewControllerBase = UIViewController
@@ -167,11 +185,9 @@ public final class StreamViewController: StreamViewControllerBase {
     /// Capture→on-glass for the A/V sync loop while the stage-2 presenter runs. Read at start().
     var endToEndMeter: LatencyMeter?
     /// The shared presenter stack: stage-2 (CAMetalLayer sublayer + display link) with the
-    /// stage-1 StreamPump → displayLayer path as the Metal-unavailable / DEBUG fallback.
+    /// stage-1 StreamPump → displayLayer path as the Metal-unavailable fallback (or
+    /// `PUNKTFUNK_PRESENTER=stage1`).
     private let presenter = SessionPresenter()
-    /// Pending pen-boost release — 2 s of hysteresis so hover flicker at the glass edge
-    /// doesn't thrash the deadline link's rate range (see `setInteractionBoost`).
-    private var penBoostRelease: DispatchWorkItem?
     #if os(tvOS)
     /// The window's display manager the session's mode request was set on — held weakly so
     /// stop() can clear the request even after the view has left the window.
@@ -180,6 +196,8 @@ public final class StreamViewController: StreamViewControllerBase {
     private var displayModeObservation: NSKeyValueObservation?
     /// The decoded frames are HDR — what the display-mode request follows.
     private var frameHDR = false
+    /// Bumped when a display request is withdrawn, so its switch-end hop can tell it is stale.
+    private var hdrRequest = 0
     #endif
     private var inputCapture: InputCapture?
     #if os(iOS) || os(visionOS)
@@ -188,11 +206,15 @@ public final class StreamViewController: StreamViewControllerBase {
     /// Capture state at the last resign, restored on the next foreground — otherwise the
     /// mouse/keyboard stay released after navigating out and nothing re-grabs them.
     private var wasCapturedOnResign = false
-    /// Match window's follower, non-nil while a session is active and enabled by the `matchWindow`
-    /// setting. `viewDidLayoutSubviews` feeds it the view's pixel size, so a scene resize, a
+    /// Match window's follower, non-nil while a session is active. It acts only while the
+    /// `matchWindow` setting is on and the picture is not on a monitor (`routeVideo`).
+    /// `viewDidLayoutSubviews` feeds it the view's pixel size, so a scene resize, a
     /// rotation, a fold or the upright half of a half-open one renegotiates the host mode 1:1.
     /// tvOS drives display modes through AVDisplayManager instead.
     private var matchFollower: MatchWindowFollower?
+    /// The view the last surface ask sent beside its mode; nil before one, when the connect's
+    /// stands.
+    private var surfaceView: (width: UInt32, height: UInt32)??
     /// The picture's surface on an attached monitor (see `ExternalDisplay`), and whether the
     /// stream presents there now. Input and the HUD stay on the phone either way.
     #if os(iOS)
@@ -207,6 +229,8 @@ public final class StreamViewController: StreamViewControllerBase {
     /// This screen's native mode at the last layout pass, and the request a change of it queued.
     private var lastNativeMode: (width: Int, height: Int, hz: Int)?
     private var screenModeWork: DispatchWorkItem?
+    /// The phone's mode, queued while a pulled monitor may still come back.
+    private var monitorLossWork: DispatchWorkItem?
     #endif
     private var onExternal = false
     /// The re-ask edge and its clocks; `prefersPointerLocked` mirrors `wantsPointerLock` outside
@@ -222,28 +246,33 @@ public final class StreamViewController: StreamViewControllerBase {
     private weak var fittedScene: UIWindowScene?
     #endif
 
-    /// Reads whether the scene's pointer is actually locked right now; nil = state
-    /// unavailable (no scene yet, or pre-availability). Only while this is true does GCMouse
-    /// deliver relative deltas — otherwise the touch path carries input.
+    #if os(iOS) || os(visionOS)
+    /// Whether the scene's pointer is locked right now; nil with no scene yet. Only while this is
+    /// true does GCMouse deliver relative deltas; otherwise the absolute pointer path carries the
+    /// mouse.
     private func pointerLockEngaged() -> Bool? {
-        #if os(iOS) || os(visionOS)
-        return view.window?.windowScene?.pointerLockState?.isLocked
-        #else
-        return nil
-        #endif
+        view.window?.windowScene?.pointerLockState?.isLocked
     }
+    #endif
 
     var onCaptureChange: ((Bool) -> Void)?
-    /// The captured-state ⌃⌥⇧D (see `StreamView.init`).
-    var onDisconnectRequest: (() -> Void)?
+    /// A keyboard shortcut that fired (see `StreamView.init`).
+    var onShortcut: ((Shortcuts.Action, Shortcuts.Phase) -> Void)?
+    #if os(iOS)
+    /// The session behind the keyboard row's quick actions. SwiftUI hands a fresh one whenever
+    /// the scene's state changed, which is when a button's face may have.
+    var keyRowClient: KeyRowClient? {
+        didSet { if isViewLoaded { streamView.keyRowClient = keyRowClient } }
+    }
+    #endif
     /// The two-finger twist turning the quick-action ring (forwarded from the stream view).
     var onDial: ((DialEvent) -> Void)?
     /// Resize-overlay START: forwarded to the Match-window follower so a scene resize drives the
-    /// blur+spinner the instant the window differs from the live mode (iOS only — tvOS has no
-    /// follower). See `MatchWindowFollower.onResizeTarget`.
-    var onResizeTarget: ((UInt32, UInt32) -> Void)?
+    /// blur+spinner the instant the window differs from the live mode (iOS and visionOS; tvOS has
+    /// no follower). See `MatchWindowFollower.onResizeTarget`.
+    var onResizeTarget: ResizeTarget?
     /// Resize-overlay END: the presenter reports the coded dims of each new-mode IDR here, so the
-    /// overlay clears when a frame at the requested size actually decodes.
+    /// overlay clears when a frame at the requested mode or its view actually decodes.
     var onDecodedSize: (@Sendable (Int, Int) -> Void)?
     /// Last decoded size fed into the presenter's aspect-fit. A new-mode IDR (an iPad scene resize,
     /// or a tvOS AVDisplayManager mode switch) re-fits the metal sublayer to the REAL content aspect
@@ -258,6 +287,12 @@ public final class StreamViewController: StreamViewControllerBase {
             setCaptured(captureEnabled)
             #else
             inputCapture?.setForwarding(captureEnabled)
+            #endif
+            #if os(iOS)
+            if isViewLoaded {
+                streamView.touchTrusted = captureEnabled
+                streamView.syncTouchpadFrames()
+            }
             #endif
         }
     }
@@ -284,20 +319,23 @@ public final class StreamViewController: StreamViewControllerBase {
             vc.layoutMetalLayer()
         }
         #if os(iOS) || os(visionOS)
-        // Hide the iPadOS cursor while it hovers the video: the host renders its own
-        // cursor from our deltas, so the local one only diverges from it. This hides the
-        // pointer; true pointer LOCK (below) is what makes GCMouse deliver relative deltas
-        // — and the system only grants it on a full-screen, frontmost iPad scene.
+        // Hides the local cursor while the scene is pointer-locked and the host draws its own
+        // from GCMouse deltas (the delegate below). Unlocked, the cursor stays visible. The
+        // system grants the lock only to a full-screen, frontmost iPad scene.
         let interaction = UIPointerInteraction(delegate: self)
         view.addInteraction(interaction)
         pointerInteraction = interaction
         #endif
-        #if os(visionOS)
-        // visionOS turns a pad press into a pinch on whatever the eyes rest on. The pad is the
-        // game's: every press goes to GameController, so GamepadCapture forwards all of it.
-        let pad = GCEventInteraction()
-        pad.handledEventTypes = .gamepad
-        view.addInteraction(pad)
+        #if os(iOS) || os(visionOS)
+        // The pad is the game's: iOS 18+ and visionOS are asked to send every press to
+        // GameController alone, or visionOS turns a press into a pinch. On iPadOS a press can
+        // still reach UIKit, which moves focus and dismisses keyboards with it: the view guards
+        // its first responder itself (`StreamLayerUIView.canBecomeFirstResponder`).
+        if #available(iOS 18.0, *) {
+            let pad = GCEventInteraction()
+            pad.handledEventTypes = .gamepad
+            view.addInteraction(pad)
+        }
         #endif
     }
 
@@ -365,71 +403,79 @@ public final class StreamViewController: StreamViewControllerBase {
         updatePointerLockChain() // chain shape changed — re-anchor (or no-op if not yet in a window)
     }
 
-    /// Put THIS controller on the responder chain for hardware key presses.
+    /// Put the stream on the responder chain, and key focus on its view, for hardware key
+    /// presses.
     ///
-    /// Nothing of ours is otherwise a first responder during a normal stream: keys arrive on the
-    /// GameController (`GCKeyboard`) path, which is a parallel HID feed that does not consume the
-    /// UIKit event, and `StreamLayerUIView` only becomes first responder to summon the SOFT
-    /// keyboard (it is `UIKeyInput`, so making it one for any other reason would raise the on-screen
-    /// keyboard mid-game). With no responder of ours in the chain, every hardware key press reaches
-    /// UIKit unclaimed — and an unclaimed press is what lets the system apply its own default for
-    /// that key. `pressesBegan` below is where we claim Escape; this is what gets it delivered.
+    /// Keys arrive on GameController (`GCKeyboard`), a parallel feed that does not consume the
+    /// UIKit event, so each press reaches UIKit too: `pressesBegan` claims the ones the system
+    /// must not act on. Under Full Keyboard Access presses are the only feed. UIKit sends them
+    /// to the focused item, which is an overlay control unless the view holds focus.
     ///
-    /// A controller is not `UIKeyInput`, so being first responder raises no keyboard. Deferred to
-    /// the soft keyboard whenever the view has taken over, so the three-finger-swipe keyboard is
-    /// unaffected.
+    /// A controller is not `UIKeyInput`, so being first responder raises no keyboard. The view
+    /// is, and keeps the chain while its soft keyboard is up. With Full Keyboard Access proven
+    /// the view takes the chain itself and focus follows it (`StreamLayerUIView.takeKeyChain`).
     ///
-    /// Only while captured — the whole claim is scoped to "the stream owns the keyboard", and
-    /// holding the chain outside that would sit in front of SwiftUI's focus for no reason. Safe to
-    /// call from anywhere: `start()` engages capture BEFORE SwiftUI puts us in a window (where
-    /// `becomeFirstResponder` cannot succeed), so `viewDidAppear` calls it again to catch up.
+    /// Only while captured. `start()` engages capture before SwiftUI puts the view in a window,
+    /// where neither call succeeds, so `viewDidAppear` calls this again.
     private func anchorKeyResponder() {
-        guard captured, !streamView.isFirstResponder, !isFirstResponder else { return }
-        becomeFirstResponder()
+        guard captured else { return }
+        streamView.holdsKeyFocus = true
+        if streamView.takeKeyChain() { return }
+        if !streamView.isFirstResponder, !isFirstResponder { becomeFirstResponder() }
+        setNeedsFocusUpdate()
+        updateFocusIfNeeded()
     }
 
     public override var canBecomeFirstResponder: Bool { true }
 
-    /// Claim Escape while the stream owns the keyboard, so the SYSTEM never gets to act on it.
+    /// Hardware key presses: each key goes to `InputCapture.pressKey`, and the stream claims
+    /// the ones that are its own.
     ///
-    /// This is the fix for "Escape hands the mouse back to iPadOS": the platform releases the
-    /// scene's pointer lock on an Escape that nothing claimed — the same "let me out" the web
-    /// Pointer Lock API mandates. Every recovery attempt before this one fought that release AFTER
-    /// the fact (a re-lock burst, then a click), and the platform's post-Escape cooldown means the
-    /// burst is refused by construction. Claiming the press means there is nothing to recover from.
+    /// While captured it claims the keys the system acts on (`systemKeys`), so they reach the
+    /// host alone. It also claims every key the press feed carries, which is all of them while
+    /// GameController is silent under Full Keyboard Access.
     ///
-    /// Escape is forwarded to the host on the GCKeyboard path, which is untouched by this — that
-    /// path never sees the UIKit responder chain, so the host still receives the keystroke and
-    /// in-game menus still open. Only the system's own interpretation is suppressed.
+    /// Everything else goes to `super` untouched, as does every key while capture is released:
+    /// Escape still dismisses sheets and exits full screen then.
     ///
-    /// Strictly scoped: only while `captured` (the stream owns input), and only Escape. Anything
-    /// else — including every key while the pointer is released — goes to `super` untouched, so
-    /// Escape still dismisses sheets, exits full screen and does everything else it should whenever
-    /// we are not holding the keyboard. The deliberate ways out are unaffected: ⌘⎋ and ⌃⌥⇧Q are
-    /// recognized on the GCKeyboard path and clear `captured` themselves.
+    /// A press with no key is a pad's. The view hears of each while it is down
+    /// (`StreamLayerUIView.padPresses`).
     public override func pressesBegan(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
-        let unclaimed = presses.filter { !claimsPress($0) }
+        streamView.padPresses.formUnion(presses.filter { $0.key == nil })
+        let unclaimed = presses.filter { !takesPress($0, down: true) }
         if !unclaimed.isEmpty || presses.isEmpty {
             super.pressesBegan(unclaimed, with: event)
         }
     }
 
     public override func pressesEnded(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
-        let unclaimed = presses.filter { !claimsPress($0) }
+        streamView.padPresses.subtract(presses)
+        let unclaimed = presses.filter { !takesPress($0, down: false) }
         if !unclaimed.isEmpty || presses.isEmpty {
             super.pressesEnded(unclaimed, with: event)
         }
     }
 
     public override func pressesCancelled(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
-        // Never swallowed: a cancelled press is the system taking the key away from us, and
-        // dropping it here would strand UIKit's own bookkeeping for a press we did claim.
+        streamView.padPresses.subtract(presses)
+        // A release for the press feed. Never swallowed: UIKit keeps books on a claimed press.
+        for press in presses { _ = takesPress(press, down: false) }
         super.pressesCancelled(presses, with: event)
     }
 
-    /// Is this press one the stream owns outright (Escape while captured)?
-    private func claimsPress(_ press: UIPress) -> Bool {
-        captured && press.key?.keyCode == .keyboardEscape
+    /// Keys the system acts on when nothing claims them: Escape releases the scene's pointer
+    /// lock and refuses a re-lock for a while, Tab and the arrows move focus.
+    private static let systemKeys: Set<UIKeyboardHIDUsage> = [
+        .keyboardEscape, .keyboardTab,
+        .keyboardRightArrow, .keyboardLeftArrow, .keyboardDownArrow, .keyboardUpArrow,
+    ]
+
+    /// Feeds the press's key to `InputCapture`. True when the stream claims it: while captured,
+    /// the `systemKeys` and every key that feed carries.
+    private func takesPress(_ press: UIPress, down: Bool) -> Bool {
+        guard let key = press.key?.keyCode else { return false }
+        let fed = inputCapture?.pressKey(usage: key.rawValue, down: down) ?? false
+        return captured && (fed || Self.systemKeys.contains(key))
     }
     #endif
 
@@ -458,138 +504,39 @@ public final class StreamViewController: StreamViewControllerBase {
         // prior session (stop() doesn't clear it). Otherwise a stale `true` could later
         // re-engage capture on a foreground that the new session never asked for.
         wasCapturedOnResign = false
-        streamView.settings = connection.settings
-        // The letterbox must follow an accepted requestMode() mid-stream, so this stays a live
-        // read — but behind a short TTL: the pencil path maps every coalesced sample through
-        // here (≤8 per event at panel rate, main thread), and a per-sample FFI read re-takes
-        // the ABI lock the batch send itself needs next. 250 ms staleness is invisible next to
-        // the video reconfigure a mode switch performs anyway. Main-thread-only closure.
-        var cachedMode = CGSize.zero
-        var cachedAt = CACurrentMediaTime() - 1
-        // The DECODED frame's size, not the negotiated mode's: the two disagree whenever a host
-        // correctively acks a different mode (Windows falls back to an advertised one), and the
-        // presenter aspect-fits to the decoded size — so mapping touches through the mode would
-        // letterbox against a different rectangle and offset every tap for the session. The mode
-        // is the fallback until the first frame lands.
-        streamView.currentHostMode = { [weak self, weak connection] in
-            let now = CACurrentMediaTime()
-            if now - cachedAt > 0.25 {
-                if let decoded = self?.lastDecodedContentSize,
-                   decoded.width > 0, decoded.height > 0 {
-                    cachedMode = decoded
-                } else if let connection {
-                    let mode = connection.currentMode()
-                    cachedMode = CGSize(width: Double(mode.width), height: Double(mode.height))
-                } else {
-                    return .zero
-                }
-                cachedAt = now
-            }
-            return cachedMode
-        }
-        streamView.onTouchEvent = { [weak self, weak connection] event in
-            // Touch IS the intent during a trusted session, but must not leak to the host
-            // while a trust prompt is up (captureEnabled == false) — gate it on that. The
-            // ⌘⎋ mouse/keyboard toggle (captured) deliberately does NOT gate touch.
-            guard self?.captureEnabled == true else { return }
-            connection?.send(event)
-        }
-        // Apple Pencil → the stylus plane, only against a pen-capable host (elsewhere the
-        // Pencil stays a finger, exactly as before). Same trust gate as touch.
-        streamView.penEnabled = connection.hostSupportsPen
-        streamView.touchPassthroughEnabled = connection.hostSupportsTouch
-        // The two-finger twist → the quick-action ring, same trust gate as touch.
-        streamView.onDial = { [weak self] event in
-            guard let self, self.captureEnabled else { return }
-            self.onDial?(event)
-        }
-        streamView.onPenBatch = { [weak self, weak connection] batch in
-            guard self?.captureEnabled == true else { return }
-            connection?.sendPen(batch)
-        }
-        // Pencil near the glass ⇒ pin the panel (and with it UIKit's event cadence) at the
-        // link range's ceiling, so a sub-panel-rate stream stops halving pencil sampling.
-        // Engage is immediate; release waits 2 s so edge-of-canvas hover flicker can't
-        // thrash the link. MAIN thread (UIKit events + main-queue work item).
-        streamView.onPenProximity = { [weak self] near in
-            guard let self else { return }
-            self.penBoostRelease?.cancel()
-            self.penBoostRelease = nil
-            if near {
-                self.presenter.setInteractionBoost(true)
-            } else {
-                let release = DispatchWorkItem { [weak self] in
-                    guard let self else { return }
-                    self.penBoostRelease = nil
-                    self.presenter.setInteractionBoost(false)
-                }
-                self.penBoostRelease = release
-                DispatchQueue.main.asyncAfter(deadline: .now() + 2, execute: release)
-            }
-        }
-        // Indirect pointer WITHOUT a lock → absolute cursor + buttons. Under lock a mouse or trackpad
-        // also emits UIKit indirect events pinned at the lock point while GCMouse owns motion and
-        // buttons, so this path is gated off (`gcMouseForwarding`). Otherwise a click sends twice.
-        streamView.onPointerMoveAbs = { [weak self] p in
-            guard let self, self.inputCapture?.gcMouseForwarding == false else { return }
-            self.inputCapture?.sendMouseAbs(
-                x: p.x, y: p.y, surfaceWidth: p.w, surfaceHeight: p.h)
-        }
-        streamView.onPointerButton = { [weak self] button, down in
-            guard let self else { return }
-            // Released → a primary press into the video re-engages capture, like macOS's
-            // `engageCapture(fromClick:)`. It is the local gesture, never forwarded.
-            // Captured → the absolute path forwards it.
-            if !self.captured {
-                if PointerLock.clickEngagesCapture(button: button, down: down), self.captureEnabled {
-                    self.setCaptured(true, fromClick: true)
-                }
-                return
-            }
-            guard self.inputCapture?.gcMouseForwarding == false else { return }
-            self.inputCapture?.sendMouseButton(button, pressed: down)
-            // Captured but unlocked: the click is the user gesture SpringBoard wants before it
-            // hands a declined or dropped lock back. On the UP, so the click has fully forwarded
-            // on one transport — a grant mid-click would strand the release on the GCMouse path.
-            if !down { self.stepPointerLock(.reask) }
-        }
-        // Every scroll, wheel and trackpad, locked or not: UIKit applies Natural Scrolling, which
-        // GCMouse's raw wheel does not, so the direction never changes with the lock.
-        streamView.onScroll = { [weak self] dx, dy, source, phase in
-            self?.inputCapture?.sendScroll(dx: dx, dy: dy, source: source, phase: phase)
-        }
+        wireTouchSurface(connection)
 
         let capture = InputCapture(connection: connection)
         capture.onToggleCapture = { [weak self] in
             guard let self else { return }
             self.setCaptured(!self.captured)
         }
-        // ⌃⌥⇧Q (cross-client parity with macOS/Windows/Linux) releases the captured pointer +
-        // keyboard so the Magic Keyboard trackpad returns to driving the local iPad UI. Detected
-        // from the HID stream in InputCapture (no NSEvent monitor on iOS); unlike the ⌘⎋ toggle it
-        // only ever RELEASES — re-pressing it while already released is a no-op (setCaptured guards).
-        capture.onReleaseCapture = { [weak self] in
-            self?.setCaptured(false)
-        }
-        // ⌃⌥⇧A mutes the mic uplink and ⌃⌥⇧C flips clipboard sharing: session state this
-        // controller doesn't own, posted as the macOS chords are, naming the session.
-        capture.onToggleMicMute = { [weak connection] in
-            NotificationCenter.default.post(name: .punktfunkToggleMicMute, object: connection)
-        }
-        capture.onToggleClipboard = { [weak connection] in
-            NotificationCenter.default.post(name: .punktfunkToggleClipboard, object: connection)
-        }
-        // ⌃⌥⇧O toggles the quick-action ring, posted the way the Mac's chord is.
-        capture.onQuickActions = { [weak connection] in
-            NotificationCenter.default.post(name: .punktfunkToggleQuickActions, object: connection)
-        }
-        // ⌃⌥⇧D and ⌃⌥⇧S take the Mac's routes: the session's disconnect, and this session's
-        // stats cycle.
-        capture.onDisconnect = { [weak self] in self?.onDisconnectRequest?() }
-        capture.onCycleStats = { [weak connection] in StatsVerbosity.requestCycle(for: connection) }
+        // The keyboard shortcuts, detected from the HID stream in InputCapture (no NSEvent
+        // monitor on iOS), go to the session, which runs them as the dial does.
+        capture.onShortcut = { [weak self] action, phase in self?.onShortcut?(action, phase) }
         capture.onPreempted = { [weak self] in
             self?.setCaptured(false)
         }
+        #if os(iOS)
+        // A hardware key is the next key to a modifier the keyboard row holds.
+        capture.onKeyLifted = { [weak self] in self?.streamView.hostKeyLifted() }
+        #endif
+        capture.onKeyboardReposted = { on in FullKeyboardAccess.proven = on }
+        streamView.onFullKeyboardAccess = { [weak self] in
+            self?.inputCapture?.gameControllerFellSilent()
+            FullKeyboardAccess.proven = true
+        }
+        streamView.onActivate = { [weak self] in self?.setCaptured(true) }
+        // Proven on, the view takes the responder chain. Off, the controller takes it back.
+        // The proof also changes outside this stream.
+        observers.append(NotificationCenter.default.addObserver(
+            forName: FullKeyboardAccess.didChange, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                if !FullKeyboardAccess.proven { self?.streamView.dropKeyChain() }
+                self?.anchorKeyResponder()
+            }
+        })
         capture.start()
         inputCapture = capture
         // Match window: follow the picture's own pixel size, so a resized scene, a fold or the
@@ -626,12 +573,9 @@ public final class StreamViewController: StreamViewControllerBase {
         }
         #endif
 
-        // Presenter choice + lifecycle live in SessionPresenter (shared with macOS): stage-2
-        // (explicit VTDecompressionSession decode + a CAMetalLayer/display-link present) by
-        // default, the stage-1 pump as the Metal-missing / DEBUG fallback.
-        // Intercept the pump's coded-dims callback: re-fit the metal sublayer to the real content
-        // aspect (main thread) BEFORE forwarding to the owner's overlay END-signal. Fires only on a
-        // size CHANGE (first frame + each resolved resize), so this is rare, not per-frame.
+        // SessionPresenter picks stage 2 or the stage-1 fallback and owns their lifecycle. The
+        // coded-dims hop re-fits the metal sublayer to the real content aspect on main before the
+        // owner's overlay END signal; it fires only on a size change, never per frame.
         let overlayDecodedSize = onDecodedSize
         presenter.start(
             connection: connection,
@@ -650,6 +594,129 @@ public final class StreamViewController: StreamViewControllerBase {
         layoutMetalLayer()
 
         #if os(iOS) || os(visionOS)
+        observeScene(connection)
+
+        if captureEnabled {
+            setCaptured(true) // entering a session is the deliberate "capture me" moment
+        }
+        #endif
+
+        #if os(tvOS)
+        startTV(connection)
+        #endif
+    }
+
+    #if os(iOS) || os(visionOS)
+    /// The stream view's touch, Pencil, pointer and scroll sinks for `connection`'s session.
+    private func wireTouchSurface(_ connection: PunktfunkConnection) {
+        streamView.settings = connection.settings
+        #if os(iOS)
+        streamView.keyRowClient = keyRowClient
+        #endif
+        // The letterbox must follow an accepted requestMode() mid-stream, so this stays a live
+        // read — but behind a short TTL: the pencil path maps every coalesced sample through
+        // here (≤8 per event at panel rate, main thread), and a per-sample FFI read re-takes
+        // the ABI lock the batch send itself needs next. 250 ms staleness is invisible next to
+        // the video reconfigure a mode switch performs anyway. Main-thread-only closure.
+        var cachedMode = CGSize.zero
+        var cachedAt = CACurrentMediaTime() - 1
+        // The DECODED frame's size, not the negotiated mode's: the two disagree whenever a host
+        // correctively acks a different mode (Windows falls back to an advertised one), and the
+        // presenter aspect-fits to the decoded size — so mapping touches through the mode would
+        // letterbox against a different rectangle and offset every tap for the session. The mode
+        // is the fallback until the first frame lands.
+        streamView.currentHostMode = { [weak self, weak connection] in
+            let now = CACurrentMediaTime()
+            if now - cachedAt > 0.25 {
+                if let decoded = self?.lastDecodedContentSize,
+                   decoded.width > 0, decoded.height > 0 {
+                    cachedMode = decoded
+                } else if let connection {
+                    let mode = connection.currentMode()
+                    cachedMode = CGSize(width: Double(mode.width), height: Double(mode.height))
+                } else {
+                    return .zero
+                }
+                cachedAt = now
+            }
+            return cachedMode
+        }
+        streamView.onTouchEvent = { [weak self, weak connection] event in
+            // Touch IS the intent during a trusted session, but must not leak to the host
+            // while a trust prompt is up (captureEnabled == false) — gate it on that. The
+            // ⌘⎋ mouse/keyboard toggle (captured) deliberately does NOT gate touch.
+            guard self?.captureEnabled == true else { return }
+            connection?.send(event)
+        }
+        // Apple Pencil → the stylus plane, only against a pen-capable host (elsewhere the
+        // Pencil stays a finger). Same trust gate as touch.
+        streamView.penEnabled = connection.hostSupportsPen
+        streamView.touchPassthroughEnabled = connection.hostSupportsTouch
+        streamView.textInputEnabled = connection.hostSupportsText
+        // The two-finger twist → the quick-action ring, same trust gate as touch.
+        streamView.onDial = { [weak self] event in
+            guard let self, self.captureEnabled else { return }
+            self.onDial?(event)
+        }
+        streamView.onPenBatch = { [weak self, weak connection] batch in
+            guard self?.captureEnabled == true else { return }
+            connection?.sendPen(batch)
+        }
+        // Indirect pointer WITHOUT a lock → absolute cursor + buttons. Under lock a mouse or trackpad
+        // also emits UIKit indirect events pinned at the lock point while GCMouse owns motion and
+        // buttons, so this path is gated off (`gcMouseForwarding`). Otherwise a click sends twice.
+        streamView.onPointerMoveAbs = { [weak self] p in
+            guard let self, self.inputCapture?.gcMouseForwarding == false else { return }
+            self.inputCapture?.sendMouseAbs(
+                x: p.x, y: p.y, surfaceWidth: p.w, surfaceHeight: p.h)
+        }
+        streamView.onPointerButton = { [weak self] button, down in
+            guard let self else { return }
+            // Released → a primary press into the video re-engages capture, like macOS's
+            // `engageCapture(fromClick:)`. It is the local gesture, never forwarded.
+            // Captured → the absolute path forwards it.
+            if !self.captured {
+                if PointerLock.clickEngagesCapture(button: button, down: down), self.captureEnabled {
+                    self.setCaptured(true, fromClick: true)
+                }
+                return
+            }
+            guard self.inputCapture?.gcMouseForwarding == false else { return }
+            self.inputCapture?.sendMouseButton(button, pressed: down)
+            // Captured but unlocked: the click is the user gesture SpringBoard wants before it
+            // hands a declined or dropped lock back. On the UP, so the click has fully forwarded
+            // on one transport — a grant mid-click would strand the release on the GCMouse path.
+            if !down { self.stepPointerLock(.reask) }
+        }
+        // Every scroll, wheel and trackpad, locked or not: UIKit applies Natural Scrolling, which
+        // GCMouse's raw wheel does not, so the direction never changes with the lock.
+        streamView.onScroll = { [weak self] dx, dy, source, phase in
+            self?.inputCapture?.sendScroll(dx: dx, dy: dy, source: source, phase: phase)
+        }
+        #if os(iOS)
+        // Toward a touchpad host, Trackpad mode's fingers are its contacts (`refreshTouchpad`).
+        streamView.touchpadHost = { [weak connection] in
+            (connection?.hostPresentsTouchpad ?? false, connection?.hostTapsClick ?? false)
+        }
+        streamView.touchTrusted = captureEnabled
+        streamView.onTouchpadSurface = { [weak connection] touches, keep, retractTaps, size, timeUs in
+            connection?.touchpadSurface(
+                touches, maxContacts: 2, keep: keep, retractTaps: retractTaps,
+                widthDmm: size.width, heightDmm: size.height, timeUs: timeUs)
+        }
+        // The trackpad's pinch is pointer input like its scroll: it begins only while captured
+        // (a pinch held back here is not a refusal), and its end always goes.
+        streamView.onTouchpadPinch = { [weak self, weak connection] phase, scale, rotation in
+            guard self?.captured == true || phase == UInt8(PUNKTFUNK_PINCH_END) else { return true }
+            return connection?.sendTouchpadPinch(phase: phase, scale: scale, rotation: rotation)
+                ?? false
+        }
+        streamView.refreshTouchpad()
+        #endif
+    }
+
+    /// The app, scene, pointer-lock, ring and keyboard notifications a session follows.
+    private func observeScene(_ connection: PunktfunkConnection) {
         // GC only delivers while active; everything held is flushed by InputCapture's
         // own resign observer — here we just mirror the capture state for the HUD and
         // the pointer lock.
@@ -690,18 +757,22 @@ public final class StreamViewController: StreamViewControllerBase {
             self.stepPointerLock(
                 .lockChanged(ours: scene === self.view.window?.windowScene, at: CACurrentMediaTime()))
         })
-        // The Stream menu's "Release Mouse" (⌃⌥⇧Q) posts this — the discoverable menu surface for
-        // the RELEASED state. While CAPTURED the combo is recognized from the HID stream in
-        // InputCapture (onReleaseCapture) before the menu sees it, so in practice this fires as a
-        // not-captured no-op (setCaptured guards it); wired for honesty + a non-GC fallback. Only the
-        // foreground-active scene's stream acts — the iPad analogue of macOS's key-window guard, so a
-        // second Stage Manager scene isn't released out from under the user.
+        // The Stream menu's Release Mouse posts this, and so does the session once the grants lose
+        // both pointer and keyboard (`AccessWarning.releasesCapture`). Only the foreground-active
+        // scene's stream acts, the iPad analogue of macOS's key-window guard.
         observers.append(NotificationCenter.default.addObserver(
             forName: .punktfunkReleaseCapture, object: nil, queue: .main
         ) { [weak self] _ in
             guard let self,
                   self.view.window?.windowScene?.activationState == .foregroundActive else { return }
             self.setCaptured(false)
+        })
+        // The quick actions only this view runs, from the dial or a shortcut, for its session.
+        observers.append(NotificationCenter.default.addObserver(
+            forName: .punktfunkStreamSlot, object: connection, queue: .main
+        ) { [weak self] note in
+            guard let self, note.userInfo?["slot"] as? String == SlotId.releaseInput.id else { return }
+            self.setCaptured(!self.captured)
         })
         // The quick-action ring is SwiftUI above this layer. Unlock the pointer for as long as it
         // is up, and take the lock back when it closes: the false→true edge is the ask. A close
@@ -711,6 +782,9 @@ public final class StreamViewController: StreamViewControllerBase {
             forName: .punktfunkRingOpen, object: nil, queue: .main
         ) { [weak self] note in
             guard let self else { return }
+            #if os(iOS)
+            self.streamView.syncTouchpadFrames() // the ring may have switched the touch mode
+            #endif
             let open = (note.object as? NSNumber)?.boolValue == true
             if open, self.view.window?.windowScene?.activationState != .foregroundActive { return }
             guard self.ringHoldsPointer != open else { return }
@@ -740,9 +814,15 @@ public final class StreamViewController: StreamViewControllerBase {
                 return
             }
             #endif
-            self.streamView.setSoftKeyboardVisible(show ?? !self.streamView.isFirstResponder)
+            self.streamView.setSoftKeyboardVisible(show ?? !self.streamView.softKeyboardUp)
         })
         #if os(iOS)
+        // The scroll inversion changed, and with it whether core takes touchpad contacts.
+        observers.append(NotificationCenter.default.addObserver(
+            forName: .punktfunkTouchpadChanged, object: connection, queue: .main
+        ) { [weak self] _ in
+            self?.streamView.refreshTouchpad()
+        })
         // A monitor plugged in or pulled mid-session takes the picture or hands it back.
         observers.append(NotificationCenter.default.addObserver(
             forName: ExternalDisplay.didChange, object: nil, queue: .main
@@ -767,13 +847,12 @@ public final class StreamViewController: StreamViewControllerBase {
             }
         })
         #endif
+    }
+    #endif
 
-        if captureEnabled {
-            setCaptured(true) // entering a session is the deliberate "capture me" moment
-        }
-        #endif
-
-        #if os(tvOS)
+    #if os(tvOS)
+    /// tvOS's part of `start`: input capture, and the observers around the TV's display mode.
+    private func startTV(_ connection: PunktfunkConnection) {
         // No click-to-capture and no pointer lock here: a session IS the capture, so an attached
         // Bluetooth mouse or keyboard forwards for as long as one runs — once it is trusted.
         let capture = InputCapture(connection: connection)
@@ -781,10 +860,9 @@ public final class StreamViewController: StreamViewControllerBase {
         capture.gcMouseForwarding = true
         capture.setForwarding(captureEnabled)
         inputCapture = capture
-        // The TV's mode switch (requested in applyDisplayCriteriaIfNeeded) completes
-        // asynchronously, and a dynamic-range-only switch doesn't re-layout by itself —
-        // re-layout on the switch/mode notifications so the presenter sees the new EDR
-        // headroom immediately (layout pushes UIScreen.currentEDRHeadroom down).
+        // Re-layout when the TV's mode switch ends or the screen mode changes: a dynamic-range-
+        // only switch does not re-layout by itself, and layout pushes the screen's EDR headroom
+        // to the presenter. The HDR output itself follows the switch's end (`setHDROutput`).
         observers.append(NotificationCenter.default.addObserver(
             forName: .AVDisplayManagerModeSwitchEnd, object: nil, queue: .main
         ) { [weak self] _ in self?.layoutMetalLayer() })
@@ -817,8 +895,8 @@ public final class StreamViewController: StreamViewControllerBase {
                 sceneLog.info("scene \(short, privacy: .public) — \(self.surfaceLine(), privacy: .public)")
             })
         }
-        #endif
     }
+    #endif
 
     func stop() {
         observers.forEach(NotificationCenter.default.removeObserver(_:))
@@ -830,13 +908,15 @@ public final class StreamViewController: StreamViewControllerBase {
         // Release anything the touch-driven mouse still holds (a mid-drag session end) while
         // onTouchEvent can still deliver the button-up.
         streamView.resetTouchInput()
+        #if os(iOS)
+        streamView.onTouchpadSurface = nil // after reset — the frame lifting every finger rides it
+        streamView.onTouchpadPinch = nil
+        streamView.touchpadHost = nil
+        #endif
         streamView.onTouchEvent = nil
         streamView.onDial = nil
         TouchInputMode.sessionOverride = nil // the ring's mid-stream switch dies with the session
         streamView.onPenBatch = nil // after reset — the pen's leave-range sample rides it
-        streamView.onPenProximity = nil // after reset — its leave-range transition fired above
-        penBoostRelease?.cancel()
-        penBoostRelease = nil
         streamView.penEnabled = false
         streamView.onPointerMoveAbs = nil
         streamView.onPointerButton = nil
@@ -849,6 +929,8 @@ public final class StreamViewController: StreamViewControllerBase {
         fittedScene = nil
         #endif
         #if os(iOS)
+        monitorLossWork?.cancel()
+        monitorLossWork = nil
         if onExternal {
             ExternalDisplay.shared.hide(externalVideo) // the monitor mirrors the phone again
             onExternal = false
@@ -863,10 +945,7 @@ public final class StreamViewController: StreamViewControllerBase {
         inputCapture = nil
         // Return the TV to the user's preferred mode — the home screen must not stay in the
         // session's HDR10/refresh mode.
-        sessionDisplayManager?.preferredDisplayCriteria = nil
-        sessionDisplayManager = nil
-        displayModeObservation = nil
-        presenter.setHDROutput(false)
+        withdrawDisplayRequest()
         frameHDR = false
         #endif
         presenter.stop()
@@ -892,28 +971,32 @@ public final class StreamViewController: StreamViewControllerBase {
     }
 
     #if os(tvOS)
+    /// Withdraw the session's display request and stop treating the output as HDR. A switch-end
+    /// hop still queued for the withdrawn request sees a newer `hdrRequest` and does nothing.
+    private func withdrawDisplayRequest() {
+        sessionDisplayManager?.preferredDisplayCriteria = nil
+        sessionDisplayManager = nil
+        displayModeObservation = nil
+        hdrRequest += 1
+        presenter.setHDROutput(false)
+    }
+
     /// Ask the TV for a display mode matching the session — HDR10 at the stream's refresh rate —
     /// via AVDisplayManager, the tvOS mechanism custom renderers use for HDR output (AVFoundation
     /// playback layers do this implicitly). Honored only when the user allows matching (tvOS
-    /// Settings → Video and Audio → Match Content); the presenter reads the RESULT off UIScreen's
-    /// EDR headroom (pushed in SessionPresenter.layout) and keeps the in-shader tone-map whenever
-    /// the switch never lands, so an SDR-composited display can't show blown-out PQ either way.
-    /// Applied once per session, as soon as the window and the negotiated mode both exist; the
-    /// stop() teardown clears it.
+    /// Settings → Video and Audio → Match Content). The presenter passes PQ through once the
+    /// switch ends (`setHDROutput`) or the screen reports headroom, and tone-maps in the shader
+    /// otherwise.
+    /// Requested while the decoded frames are HDR and withdrawn when they turn SDR, so a session
+    /// can apply it more than once; the stop() teardown clears it.
     ///
     /// ⚠️ Keyed on the decoded frames being HDR (`frameHDR`), not the Welcome or the setting alone.
-    /// The criteria hardcode BT.2020 PQ, and in its HDR modes the Apple TV sends limited-range
-    /// HDMI, so SDR frames on a full-range set show code 16 as grey. Frames that turn SDR hand the
-    /// TV back its own mode.
+    /// The criteria hardcode BT.2020 PQ, so SDR frames would drive the TV into an HDR10 mode they
+    /// do not match. Frames that turn SDR hand the TV back its own mode.
     private func applyDisplayCriteriaIfNeeded() {
         guard let manager = view.window?.avDisplayManager, let connection else { return }
         guard frameHDR, connection.settings.hdrEnabled else {
-            if sessionDisplayManager != nil {
-                manager.preferredDisplayCriteria = nil
-                sessionDisplayManager = nil
-                displayModeObservation = nil
-                presenter.setHDROutput(false)
-            }
+            if sessionDisplayManager != nil { withdrawDisplayRequest() }
             return
         }
         guard manager.preferredDisplayCriteria == nil else { return }
@@ -921,8 +1004,8 @@ public final class StreamViewController: StreamViewControllerBase {
         guard mode.width > 0, mode.height > 0, mode.refreshHz > 0 else { return }
         // A synthetic HEVC format description of what the stream decodes to: BT.2020 PQ at 10
         // bits WITH an HDR10 grade. tvOS reads the range off the static metadata; tagged PQ
-        // alone counts as SDR, and the box never switched. A 1000-nit BT.2020 grade stands in
-        // until the host's own arrives — the mode is the same.
+        // alone counts as SDR. A 1000-nit BT.2020 grade stands in until the host's own arrives
+        // — the mode is the same.
         let grade = PunktfunkConnection.HdrMeta(
             primariesX: [8500, 6550, 35400], primariesY: [39850, 2300, 14600],
             whitePointX: 15635, whitePointY: 16450,
@@ -946,15 +1029,23 @@ public final class StreamViewController: StreamViewControllerBase {
             width: Int32(mode.width), height: Int32(mode.height),
             extensions: ext as CFDictionary, formatDescriptionOut: &desc)
         guard let desc else { return }
+        // The stream's exact rate, so a TV asked for 59.94 Hz is not switched to 60.
+        let exact = connection.currentRefreshMilliHz()
         manager.preferredDisplayCriteria = AVDisplayCriteria(
-            refreshRate: Float(mode.refreshHz), formatDescription: desc)
+            refreshRate: exact > 0 ? Float(exact) / 1000 : Float(mode.refreshHz),
+            formatDescription: desc)
         sessionDisplayManager = manager
-        // The switch runs for a second or two; its end means the output is in our HDR mode.
-        // `UIScreen`'s EDR headroom stays 1 on tvOS whatever the mode, so this is the signal.
+        // The switch runs for a second or two; its end is taken as the output being in our mode.
+        // The hop lands only while this request stands: frames that turned SDR meanwhile, or a
+        // stop, withdrew it and already switched HDR output off.
+        let request = hdrRequest
         displayModeObservation = manager.observe(\.isDisplayModeSwitchInProgress, options: [.old, .new]) {
             [weak self] _, change in
             guard change.oldValue == true, change.newValue == false else { return }
-            DispatchQueue.main.async { self?.presenter.setHDROutput(true) }
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.hdrRequest == request else { return }
+                self.presenter.setHDROutput(true)
+            }
         }
         // PUNKTFUNK_PRESENT_DEBUG: whether the box takes the request, now and as the switch lands.
         if presentDebug {
@@ -1113,7 +1204,9 @@ public final class StreamViewController: StreamViewControllerBase {
     #if os(iOS) || os(visionOS)
     #if os(iOS)
     /// Follow a monitor plugged in or pulled mid-session: move the picture onto it or back to the
-    /// phone, then ask the host for the mode that fits. Main thread.
+    /// phone at once. A plugged monitor's mode is asked for right away. A pulled one may only be
+    /// changing its mode, so its mode stays for `NativeDisplay.lossHold` before `takePhoneMode`.
+    /// Main thread.
     private func routeVideo() {
         guard connection != nil else { return }
         let external = ExternalDisplay.shared.screen != nil
@@ -1126,9 +1219,21 @@ public final class StreamViewController: StreamViewControllerBase {
         }
         presenter.move(to: videoLayer)
         layoutMetalLayer()
-        // A monitor takes its mode from `requestSurfaceMode`; back on the phone, Match-window
-        // owns it again, and a size request queued before the plug-in must not fire.
-        let follows = !external && (connection?.settings.matchWindow ?? false)
+        // Match window sits out a monitor and the hold after one: a size request queued before
+        // either must not fire.
+        matchFollower?.setEnabled(false)
+        monitorLossWork?.cancel()
+        monitorLossWork = nil
+        guard !external else { return requestSurfaceMode() }
+        let work = DispatchWorkItem { [weak self] in self?.takePhoneMode() }
+        monitorLossWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + NativeDisplay.lossHold, execute: work)
+    }
+
+    /// The monitor stayed away: Match window owns the mode again, else the phone's Native does.
+    private func takePhoneMode() {
+        guard let connection, !onExternal else { return }
+        let follows = connection.settings.matchWindow
         matchFollower?.setEnabled(follows)
         if follows { noteMatchWindowSize() } else { requestSurfaceMode() }
     }
@@ -1175,22 +1280,28 @@ public final class StreamViewController: StreamViewControllerBase {
             heightPx: Int((b.height * scale).rounded()))
     }
 
-    /// Ask the host for the session's mode where the picture is: Native is the monitor's pixels at
-    /// its top refresh, or the phone's back on the phone. Skipped when it already streams that.
+    /// Ask the host for the session's mode where the picture is, with its view above 1x: Native is
+    /// the monitor's pixels at its top refresh, or the phone's back on the phone. Skipped when it
+    /// already streams that mode at that view.
     private func requestSurfaceMode() {
         guard let connection else { return }
         let settings = connection.settings
         #if os(iOS)
-        let target = (onExternal ? ExternalDisplay.streamMode(settings) : nil)
-            ?? settings.streamMode(native: nativeMode)
+        let native = (onExternal ? ExternalDisplay.nativeMode : nil) ?? nativeMode
         #else
-        let target = settings.streamMode(native: NativeDisplay.mode)
+        let native = NativeDisplay.mode
         #endif
+        let target = settings.streamMode(native: native)
+        let view = settings.streamView(native: native, mode: target)
         let live = connection.currentMode()
+        let liveView = surfaceView ?? connection.connectView
         guard live.width != target.width || live.height != target.height
             || live.refreshHz != target.hz
+            || MatchWindow.Ask((0, 0), view: view) != MatchWindow.Ask((0, 0), view: liveView)
         else { return }
-        connection.requestMode(width: target.width, height: target.height, refreshHz: target.hz)
+        connection.requestMode(
+            width: target.width, height: target.height, refreshHz: target.hz, view: view)
+        surfaceView = .some(view)
     }
 
     /// `fromClick` marks a click-driven engage (the released-state pointer click that re-captures):
@@ -1211,9 +1322,13 @@ public final class StreamViewController: StreamViewControllerBase {
             guard captured else { return }
             inputCapture?.setForwarding(false)
             captured = false
+            #if os(iOS)
+            streamView.endTouchpadPinch()
+            #endif
             // Hand the chain back: released means Escape is the system's again, and staying first
             // responder for a stream that no longer owns input would sit in front of SwiftUI focus.
             if isFirstResponder { resignFirstResponder() }
+            streamView.holdsKeyFocus = false
         }
         setNeedsUpdateOfPrefersPointerLocked()
         updatePointerLockChain() // (re)anchor the SwiftUI ancestors so the lock actually resolves
@@ -1318,6 +1433,99 @@ extension StreamViewController: UIPointerInteractionDelegate {
 /// rescale is the identity); touches outside the video area are clamped onto its edge.
 final class StreamLayerUIView: UIView {
     override class var layerClass: AnyClass { AVSampleBufferDisplayLayer.self }
+    #if os(iOS) || os(visionOS)
+    /// The stream owns the keyboard (`anchorKeyResponder`). UIKit sends key presses to the
+    /// focused item, so the view is one then.
+    var holdsKeyFocus = false {
+        didSet { if !holdsKeyFocus { dropKeyChain() } }
+    }
+    /// Activation is the click: the controller captures.
+    var onActivate: (() -> Void)?
+    /// Full Keyboard Access sent a request for the view: the controller records the proof.
+    var onFullKeyboardAccess: (() -> Void)?
+    /// First responder for Full Keyboard Access's Input mode, not for the soft keyboard.
+    private var inInputMode = false
+
+    /// Under Full Keyboard Access the view stays focusable when released: moving onto it and
+    /// activating is the way back in.
+    override var canBecomeFocused: Bool { holdsKeyFocus || FullKeyboardAccess.proven }
+
+    /// Tab or an arrow does not move focus off a view that owns the keyboard. An update with
+    /// no heading still does, so an alert takes focus. Full Keyboard Access moves it freely:
+    /// Ctrl-Tab is its way out of Input mode.
+    override func shouldUpdateFocus(in context: UIFocusUpdateContext) -> Bool {
+        FullKeyboardAccess.proven || !holdsKeyFocus || context.nextFocusedItem === self
+            || context.focusHeading.isEmpty
+    }
+
+    override func didUpdateFocus(
+        in context: UIFocusUpdateContext, with coordinator: UIFocusAnimationCoordinator
+    ) {
+        super.didUpdateFocus(in: context, with: coordinator)
+        if context.nextFocusedItem === self {
+            takeKeyChain()
+        } else if context.previouslyFocusedItem === self {
+            dropKeyChain()
+        }
+    }
+
+    /// Under Full Keyboard Access the view is first responder while it owns the keyboard, as a
+    /// text field is while edited: a text input in that place starts its Input mode, where
+    /// every key reaches the app, and focus follows a change of first responder. False where
+    /// that does not apply: unproven, or no hardware keyboard, where the soft one would rise.
+    @discardableResult
+    func takeKeyChain() -> Bool {
+        guard FullKeyboardAccess.proven, holdsKeyFocus, GCKeyboard.coalesced != nil
+        else { return false }
+        // Input mode first: it is what lets the view become first responder. Asked before the
+        // view is in a window, UIKit takes it up once it is: the screen's first focus pick then
+        // lands here, not on an overlay button.
+        inInputMode = true
+        if !isFirstResponder { becomeFirstResponder() }
+        return true
+    }
+
+    /// Focus left the view, or the stream let the keyboard go: Input mode ends with the chain.
+    func dropKeyChain() {
+        guard inInputMode else { return }
+        inInputMode = false
+        if isFirstResponder { resignFirstResponder() }
+    }
+
+    /// Full Keyboard Access reads these before it acts on the view, and no API says it is on.
+    override var accessibilityTraits: UIAccessibilityTraits {
+        get {
+            noteFullKeyboardAccess()
+            return super.accessibilityTraits
+        }
+        set { super.accessibilityTraits = newValue }
+    }
+
+    override var isAccessibilityElement: Bool {
+        get {
+            noteFullKeyboardAccess()
+            return super.isAccessibilityElement
+        }
+        set { super.isAccessibilityElement = newValue }
+    }
+
+    /// Activation is the click: Space under Full Keyboard Access captures a released stream.
+    override func accessibilityActivate() -> Bool {
+        noteFullKeyboardAccess()
+        guard let onActivate else { return super.accessibilityActivate() }
+        onActivate()
+        return true
+    }
+
+    /// The request being answered comes from Full Keyboard Access (iOS 18): tell the
+    /// controller, outside the accessibility callback.
+    private func noteFullKeyboardAccess() {
+        guard #available(iOS 18.0, *), !FullKeyboardAccess.proven,
+              AccessibilityRequest.current?.technology == .fullKeyboardAccess
+        else { return }
+        DispatchQueue.main.async { [weak self] in self?.onFullKeyboardAccess?() }
+    }
+    #endif
     var displayLayer: AVSampleBufferDisplayLayer {
         // swiftlint:disable:next force_cast
         layer as! AVSampleBufferDisplayLayer
@@ -1337,7 +1545,7 @@ final class StreamLayerUIView: UIView {
     /// touch-driven mouse events (`TouchMouse`) in the trackpad/pointer modes.
     var onTouchEvent: ((PunktfunkInputEvent) -> Void)?
     /// Apple Pencil → state-full pen sample batches (the stylus plane). Active only while
-    /// `penEnabled`; without it the Pencil stays on the finger path exactly as before.
+    /// `penEnabled`; without it the Pencil stays on the finger path.
     var onPenBatch: (([PunktfunkPenSample]) -> Void)?
     /// The host advertised `HOST_CAP_PEN`, so Pencil input splits out of the finger path onto
     /// the pen plane — independent of the touch-input mode (drawing must not depend on it).
@@ -1345,8 +1553,9 @@ final class StreamLayerUIView: UIView {
     /// The host injects wire touch contacts (`HOST_CAP2_TOUCH`). Off, the `touch` model's
     /// fingers drive the trackpad engine instead of vanishing on the host.
     var touchPassthroughEnabled = true
-    /// Pencil proximity transitions (hover or contact) — the presenter's panel-rate boost.
-    var onPenProximity: ((Bool) -> Void)?
+    /// The host types committed text (`HOST_CAP_TEXT_INPUT`), so the soft keyboard sends
+    /// characters instead of US key positions.
+    var textInputEnabled = false
     /// Indirect pointer (mouse/trackpad with no lock) → absolute cursor moves.
     var onPointerMoveAbs: ((HostPoint) -> Void)?
     /// Indirect-pointer buttons (GameStream ids: 1=left 3=right); `down` = press.
@@ -1360,6 +1569,27 @@ final class StreamLayerUIView: UIView {
     )?
     /// The two-finger twist turning the quick-action ring, or the passthrough edge pull.
     var onDial: ((DialEvent) -> Void)?
+    #if os(iOS)
+    /// Reads the host's touchpad now: it presents one, and its OS clicks on taps.
+    var touchpadHost: (() -> (presents: Bool, taps: Bool))?
+    /// No trust prompt is up: touch may reach the host.
+    var touchTrusted = false
+    /// Every finger down as touchpad contacts: whether the twist keeps them, whether core takes
+    /// taps back, the view in tenths of a millimetre, the capture time in µs. Answers forwarded
+    /// or not, nil when core refused the call.
+    var onTouchpadSurface: (
+        (_ touches: [PunktfunkSurfaceTouch], _ keep: Bool, _ retractTaps: Bool,
+         _ size: (width: UInt16, height: UInt16), _ timeUs: UInt64) -> Bool?
+    )?
+    /// The trackpad's pinch: a `PUNKTFUNK_PINCH_*` phase, scale and rotation since it began.
+    /// False when core refused it.
+    var onTouchpadPinch: ((_ phase: UInt8, _ scale: Float, _ rotation: Float) -> Bool)?
+    /// Frame mode and the host's touchpad it follows (`refreshTouchpad`, `syncTouchpadFrames`).
+    private var frames = FrameMode()
+    /// The trackpad pinch under way, nil when none, and the two recognizers that make it.
+    private var trackpadPinch: (scale: CGFloat, rotation: CGFloat)?
+    private var transformRecognizers: [UIGestureRecognizer] = []
+    #endif
 
     /// Wire touch ids per active direct UITouch; ids are reused after the touch ends.
     private var touchIDs: [ObjectIdentifier: UInt32] = [:]
@@ -1369,10 +1599,18 @@ final class StreamLayerUIView: UIView {
     /// GameStream button held per active indirect-pointer touch (one click/drag session);
     /// released when that touch ends.
     private var pointerButtons: [ObjectIdentifier: UInt32] = [:]
-    /// Touch-driven mouse for the trackpad/pointer `TouchInputMode`s (see TouchMouse.swift).
+    /// Touch-driven mouse for the trackpad/pointer `TouchInputMode`s (see TouchMouse.swift). In
+    /// frame mode the host makes motion and scroll from the contacts, so only what
+    /// `FrameMode.passes` allows goes out.
     private lazy var touchMouse: TouchMouse = {
         let mouse = TouchMouse()
-        mouse.send = { [weak self] event in self?.onTouchEvent?(event) }
+        mouse.send = { [weak self] event in
+            guard let self else { return }
+            #if os(iOS)
+            guard self.frames.passes(event) else { return }
+            #endif
+            self.onTouchEvent?(event)
+        }
         mouse.hostPoint = { [weak self] point in self?.hostPoint(from: point) }
         mouse.onKeyboardGesture = { [weak self] show in self?.setSoftKeyboardVisible(show) }
         mouse.onDial = { [weak self] event in self?.onDial?(event) }
@@ -1390,14 +1628,14 @@ final class StreamLayerUIView: UIView {
     /// The curved screen's pinch in progress, latched to the route it started in.
     var curve: CurvePinch?
     #endif
-    /// The finger route latched at gesture start — a Settings change mid-gesture applies to
-    /// the NEXT touch, so one gesture never splits across input models.
+    /// The finger route latched at gesture start — a mid-gesture switch (the ring's
+    /// `TouchInputMode.sessionOverride`) applies to the NEXT touch, so one gesture never splits
+    /// across input models.
     private var fingerRoute: TouchInputMode?
     /// The Apple Pencil pipeline (contacts + hover + squeeze/tap → pen samples).
     private lazy var pencil: PencilStream = {
         let stream = PencilStream()
         stream.send = { [weak self] batch in self?.onPenBatch?(batch) }
-        stream.onProximity = { [weak self] near in self?.onPenProximity?(near) }
         stream.videoNorm = { [weak self] point in
             guard let h = self?.hostPoint(from: point) else { return nil }
             return (Float(h.x) / Float(max(h.w - 1, 1)), Float(h.y) / Float(max(h.h - 1, 1)))
@@ -1406,27 +1644,126 @@ final class StreamLayerUIView: UIView {
     }()
 
     /// Release anything the touch-driven mouse holds and forget gesture state — session stop.
+    /// The touch mouse resets first, while frame mode still filters what it releases.
     func resetTouchInput() {
         touchMouse.reset()
         mutedMouse.reset()
         pencil.reset() // leaves range → the host lifts anything still inked
+        #if os(iOS)
+        endTouchpadPinch()
+        touchTrusted = false
+        syncTouchpadFrames() // the lift, while the session's surface sink is still set
+        frames.refresh(presents: false, taps: false)
+        #endif
         fingerRoute = nil
+        padPresses = []
         setSoftKeyboardVisible(false) // a stream that's gone takes its keyboard with it
     }
 
-    /// The soft keyboard is keyed off first-responder status: the three-finger swipe
-    /// (TouchMouse) summons/dismisses it here, and the UIKeyInput conformance below turns
-    /// what it types into wire key events. Also the reason `canBecomeFirstResponder` is true
-    /// on iOS (tvOS anchors the responder chain on the CONTROLLER instead — see
-    /// StreamViewController.viewDidAppear).
-    override var canBecomeFirstResponder: Bool { true }
+    /// First responder raises the soft keyboard, and the UIKeyInput conformance below turns
+    /// what it types into wire key events. On iOS the view takes it only for a keyboard the
+    /// player asked for, or for the key chain under Full Keyboard Access. UIKit offers it
+    /// unasked when a pad press moves focus onto the view.
+    override var canBecomeFirstResponder: Bool {
+        #if os(iOS)
+        keyboardSummoned || inInputMode
+        #else
+        true
+        #endif
+    }
+
+    /// Pad presses UIKit has delivered and not ended (`StreamViewController.pressesBegan`).
+    var padPresses: Set<UIPress> = []
+
+    #if os(iOS)
+    /// UIKit reads a pad's B as a tap that dismisses the keyboard, and the pad is the game's:
+    /// refused while a pad press is down. The keyboard's own hide key resigns as ever, and so
+    /// does the stream, which drops `keyboardSummoned` or `inInputMode` first.
+    override var canResignFirstResponder: Bool {
+        !(keyboardSummoned || inInputMode) || padPresses.isEmpty
+    }
+    #endif
 
     func setSoftKeyboardVisible(_ visible: Bool) {
+        #if os(iOS)
+        summonKeyRow(visible)
+        // First responder already, beside a hardware keyboard: only the row comes and goes, and
+        // the view keeps the key chain it holds for Full Keyboard Access.
+        if isFirstResponder, visible || inInputMode {
+            reloadInputViews()
+            return
+        }
+        #endif
         if visible {
             becomeFirstResponder()
+            #if os(iOS)
+            // Refused, the keyboard is not up: the next ask must show it, not hide it.
+            if !isFirstResponder { summonKeyRow(false) }
+            #endif
         } else if isFirstResponder {
             resignFirstResponder()
         }
+    }
+
+    #if os(iOS)
+    /// The session behind the row's quick actions (`StreamView.keyRow`).
+    var keyRowClient: KeyRowClient? {
+        didSet { keyRow?.client = keyRowClient }
+    }
+    /// The keyboard row, while the player has the keyboard up and the row has buttons.
+    private var keyRow: KeyRowView?
+    /// The player asked for the keyboard. First responder does not say so: under Full Keyboard
+    /// Access the view holds the key chain beside a hardware keyboard with no keyboard asked for.
+    private var keyboardSummoned = false
+
+    /// The system docks it on the keyboard it shows, or alone at the screen's bottom while a
+    /// hardware keyboard keeps the soft one away.
+    override var inputAccessoryView: UIView? { keyRow }
+
+    /// The keyboard is coming: build the row from the session's quick actions. The keyboard is
+    /// going: release every key the row holds on the host, then drop the row.
+    private func summonKeyRow(_ visible: Bool) {
+        keyboardSummoned = visible
+        keyRow?.releaseAll()
+        keyRow = nil
+        let buttons = OverlayConfig.parse(settings.overlayActions).rowButtons
+        guard visible, !buttons.isEmpty else { return }
+        let row = KeyRowView(buttons: buttons)
+        row.client = keyRowClient
+        row.sendKey = { [weak self] vk, down in self?.onTouchEvent?(.key(vk, down: down)) }
+        row.sendText = { [weak self] text in
+            text.unicodeScalars.forEach { self?.onTouchEvent?(.text($0)) }
+        }
+        row.hide = { [weak self] in self?.setSoftKeyboardVisible(false) }
+        keyRow = row
+    }
+
+    /// The keyboard can go without `setSoftKeyboardVisible`, by its own hide key: the row goes
+    /// with it either way.
+    @discardableResult
+    override func resignFirstResponder() -> Bool {
+        let resigned = super.resignFirstResponder()
+        if resigned { summonKeyRow(false) }
+        return resigned
+    }
+    #endif
+
+    /// A key the row did not send lifted on the host, from a hardware keyboard
+    /// (`InputCapture.onKeyLifted`) or typed on the system one. It was the next key to any
+    /// modifier the row holds.
+    func hostKeyLifted() {
+        #if os(iOS)
+        keyRow?.keyLifted()
+        #endif
+    }
+
+    /// Whether the keyboard the Keyboard action toggles is up.
+    var softKeyboardUp: Bool {
+        #if os(iOS)
+        keyboardSummoned
+        #else
+        isFirstResponder
+        #endif
     }
     #endif
 
@@ -1434,11 +1771,22 @@ final class StreamLayerUIView: UIView {
         super.init(frame: frame)
         displayLayer.videoGravity = .resizeAspect
         #if os(iOS) || os(visionOS)
+        focusEffect = nil // the picture is no control: no halo around it
         isMultipleTouchEnabled = true
         // Button-less mouse/trackpad movement (no lock) arrives as hover, not touches —
         // forward it as absolute cursor moves so the host cursor tracks without a click held.
-        addGestureRecognizer(
-            UIHoverGestureRecognizer(target: self, action: #selector(handleHover)))
+        // The Pencil hovers on a recognizer of its own, so neither has to guess the device.
+        let pointerHover = UIHoverGestureRecognizer(target: self, action: #selector(handleHover))
+        let pointerTypes: [UITouch.TouchType] = [.direct, .indirect, .indirectPointer]
+        pointerHover.allowedTouchTypes = pointerTypes.map { NSNumber(value: $0.rawValue) }
+        addGestureRecognizer(pointerHover)
+        let pencilHover = UIHoverGestureRecognizer(
+            target: self, action: #selector(handlePencilHover))
+        pencilHover.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.pencil.rawValue)]
+        #if os(iOS)
+        pencilHover.delegate = self // runs beside a pointer that is already hovering
+        #endif
+        addGestureRecognizer(pencilHover)
         // Trackpad two-finger / wheel scroll → scroll-ONLY pans: allowedTouchTypes = []
         // rejects finger drags (those stay host touches). One recognizer per scroll type so
         // UIKit itself says which device this is: a continuous trackpad delta is a measured
@@ -1460,6 +1808,18 @@ final class StreamLayerUIView: UIView {
         let pencilInteraction = UIPencilInteraction()
         pencilInteraction.delegate = pencil
         addInteraction(pencilInteraction)
+        // The trackpad's pinch and rotation. The delegate admits transform events alone, so a
+        // finger pinch never reaches them, and they never cancel the view's touches.
+        let transforms: [UIGestureRecognizer] = [
+            UIPinchGestureRecognizer(target: self, action: #selector(handleTrackpadTransform)),
+            UIRotationGestureRecognizer(target: self, action: #selector(handleTrackpadTransform)),
+        ]
+        for recognizer in transforms {
+            recognizer.delegate = self
+            recognizer.cancelsTouchesInView = false
+            addGestureRecognizer(recognizer)
+        }
+        transformRecognizers = transforms
         #endif
         backgroundColor = .black
     }
@@ -1513,11 +1873,21 @@ final class StreamLayerUIView: UIView {
         if !fingers.isEmpty { forwardFingers(fingers, kind: kind) }
     }
 
+    /// The fingers' touch-input model: the gesture's latch, else the setting, with `touch`
+    /// falling back to the trackpad engine toward a host that injects no touches.
+    private var fingerMode: TouchInputMode {
+        let mode = fingerRoute ?? TouchInputMode.current(settings)
+        return mode == .touch && !touchPassthroughEnabled ? .trackpad : mode
+    }
+
     /// Route direct fingers by the touch-input model, latched for the whole gesture:
-    /// passthrough → real wire touches; trackpad/pointer/off → a TouchMouse gesture engine.
+    /// passthrough → real wire touches; trackpad/pointer/off → a TouchMouse gesture engine. In
+    /// frame mode every event also sends the fingers down as contacts, after the engine.
     private func forwardFingers(_ touches: Set<UITouch>, kind: TouchKind) {
-        var mode = fingerRoute ?? TouchInputMode.current(settings)
-        if mode == .touch, !touchPassthroughEnabled { mode = .trackpad }
+        #if os(iOS)
+        if fingerRoute == nil { syncTouchpadFrames() } // a mode switch applies from a gesture's start
+        #endif
+        let mode = fingerMode
         fingerRoute = mode
         switch mode {
         case .touch:
@@ -1534,11 +1904,103 @@ final class StreamLayerUIView: UIView {
             case .down: mouse.began(touches, in: self, trackpad: mode != .pointer)
             case .move: mouse.moved(touches, in: self)
             case .up: mouse.ended(touches, in: self)
-            case .cancel: mouse.cancelled(touches)
+            case .cancel:
+                #if os(iOS)
+                // A cancelled touch is no tap on the host either: core takes the gesture back.
+                if frames.on { sendTouchpadFrame(at: touches, keep: true) }
+                #endif
+                mouse.cancelled(touches)
             }
+            #if os(iOS)
+            if frames.on { sendTouchpadFrame(at: touches, keep: touchMouse.holdsFingers) }
+            #endif
         }
         if touchIDs.isEmpty, touchMouse.isIdle, mutedMouse.isIdle { fingerRoute = nil }
     }
+
+    #if os(iOS)
+    /// Reads the host's touchpad again (session start, each change of the scroll inversion) and
+    /// follows it. Gone, a pinch under way is forgotten: core lifted what was down.
+    func refreshTouchpad() {
+        let host = touchpadHost?() ?? (presents: false, taps: false)
+        frames.refresh(presents: host.presents, taps: host.taps)
+        if !host.presents { trackpadPinch = nil }
+        syncTouchpadFrames()
+    }
+
+    /// Frame mode: Trackpad mode toward a touchpad host, touch trusted, the view in a window. An
+    /// edge sends one frame with no touches, the announce or the lift, while the host has a pad.
+    func syncTouchpadFrames() {
+        if frames.sync(trusted: touchTrusted, inWindow: window != nil, mode: fingerMode) {
+            surface([], keep: false, at: ProcessInfo.processInfo.systemUptime)
+        }
+    }
+
+    /// Every finger the touch mouse holds, as fractions of the view, at the batch's capture time.
+    private func sendTouchpadFrame(at touches: Set<UITouch>, keep: Bool) {
+        let size = bounds.size
+        guard size.width > 0, size.height > 0 else { return }
+        let contacts = touchMouse.fingers.map { key, point in
+            TouchpadContacts.touch(id: UInt64(UInt(bitPattern: key)), at: point, in: size)
+        }
+        let time = touches.map(\.timestamp).max() ?? ProcessInfo.processInfo.systemUptime
+        surface(contacts, keep: keep, at: time)
+    }
+
+    /// One surface update. A refused call hands the fingers and the trackpad back to their
+    /// ordinary paths until `refreshTouchpad`, so no finger stays muted while core takes nothing.
+    private func surface(_ touches: [PunktfunkSurfaceTouch], keep: Bool, at time: TimeInterval) {
+        let answer = onTouchpadSurface?(
+            touches, keep, !frames.touchpad.taps, touchpadSize, TouchpadContacts.micros(time))
+        if answer == nil { dropTouchpad() }
+    }
+
+    private func dropTouchpad() {
+        frames.refused()
+        trackpadPinch = nil
+    }
+
+    /// The view in tenths of a millimetre, at its idiom's screen density.
+    private var touchpadSize: (width: UInt16, height: UInt16) {
+        let ppi = TouchpadContacts.screenPointsPerInch(
+            pad: UIDevice.current.userInterfaceIdiom == .pad)
+        return (
+            TouchpadContacts.dmm(bounds.width, pointsPerInch: ppi),
+            TouchpadContacts.dmm(bounds.height, pointsPerInch: ppi))
+    }
+
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        syncTouchpadFrames() // a view leaves nothing down on the host's pad
+    }
+
+    /// The trackpad's pinch and rotation as one pinch on the host's touchpad, each cumulative
+    /// since it began. It ends when both recognizers have. A refusal drops the touchpad.
+    @objc private func handleTrackpadTransform(_ g: UIGestureRecognizer) {
+        guard frames.touchpad.presents else { return }
+        let live = { (r: UIGestureRecognizer) in r.state == .began || r.state == .changed }
+        var now = trackpadPinch ?? (scale: 1, rotation: 0)
+        if live(g), let pinch = g as? UIPinchGestureRecognizer { now.scale = pinch.scale }
+        if live(g), let turn = g as? UIRotationGestureRecognizer { now.rotation = turn.rotation }
+        let phase: UInt8
+        if transformRecognizers.contains(where: live) {
+            phase = UInt8(trackpadPinch == nil ? PUNKTFUNK_PINCH_BEGIN : PUNKTFUNK_PINCH_UPDATE)
+            trackpadPinch = now
+        } else {
+            guard trackpadPinch != nil else { return }
+            phase = UInt8(PUNKTFUNK_PINCH_END)
+            trackpadPinch = nil
+        }
+        if onTouchpadPinch?(phase, Float(now.scale), Float(now.rotation)) == false { dropTouchpad() }
+    }
+
+    /// Lifts the trackpad pinch under way: capture released, session stop.
+    func endTouchpadPinch() {
+        guard let pinch = trackpadPinch else { return }
+        trackpadPinch = nil
+        _ = onTouchpadPinch?(UInt8(PUNKTFUNK_PINCH_END), Float(pinch.scale), Float(pinch.rotation))
+    }
+    #endif
 
     /// An indirect-pointer touch is a button-held click/drag session: forward its position as
     /// an absolute cursor move and its button as a mouse button (down on begin, up on end).
@@ -1636,11 +2098,18 @@ final class StreamLayerUIView: UIView {
         return nil
     }
 
-    /// Button-less mouse/trackpad movement (no lock) → absolute cursor move — unless it is a
-    /// hovering PENCIL (`zOffset > 0`) on a pen-capable host, which becomes in-range pen
-    /// samples (hover preview with distance/tilt/azimuth) instead of a cursor move.
+    /// A hovering Pencil → in-range pen samples (distance, tilt, azimuth) on a pen-capable
+    /// host. Toward any other host it moves the cursor, like a pointer.
+    @objc private func handlePencilHover(_ recognizer: UIHoverGestureRecognizer) {
+        if penEnabled {
+            pencil.hover(recognizer, in: self)
+        } else {
+            handleHover(recognizer)
+        }
+    }
+
+    /// Button-less mouse/trackpad movement (no lock) → absolute cursor move.
     @objc private func handleHover(_ recognizer: UIHoverGestureRecognizer) {
-        if penEnabled, pencil.maybeHover(recognizer, in: self) { return }
         switch recognizer.state {
         case .began, .changed:
             if let h = hostPoint(from: recognizer.location(in: self)) { onPointerMoveAbs?(h) }
@@ -1650,15 +2119,14 @@ final class StreamLayerUIView: UIView {
     }
 
     /// Trackpad / wheel scroll → host scroll deltas. The translation is consumed each callback so
-    /// the next is a fresh delta, and scales at ≈ one WHEEL notch per 10 pt of pan.
+    /// the next is a fresh delta, sent in points and unscaled.
     ///
     /// Both axes pass through with their sign intact, which is what makes the stream follow the
     /// system's Natural Scrolling switch: UIKit has already applied that preference by the time it
     /// hands us a translation (it is what makes every UIScrollView on the device turn the right
     /// way), so the sign we get IS the user's choice, and the host's WHEEL convention agrees with
-    /// it — +y is a wheel-forward notch, the one that moves content down. Negating y here, as this
-    /// did, pinned the stream to traditional scrolling and inverted the setting for everyone on the
-    /// default. macOS passes `NSEvent.scrollingDeltaY` through for exactly the same reason.
+    /// it — +y is a wheel-forward notch, the one that moves content down. macOS passes
+    /// `NSEvent.scrollingDeltaY` through for exactly the same reason.
     /// A continuous (trackpad) recognizer is a measured distance in points — DIP on the
     /// wire — with the recognizer's state as the gesture boundary.
     @objc private func handlePreciseScroll(_ g: UIPanGestureRecognizer) {
@@ -1681,8 +2149,16 @@ final class StreamLayerUIView: UIView {
         case .cancelled, .failed: phase = PUNKTFUNK_SCROLL_PHASE_CANCEL
         default: return // .possible — nothing yet
         }
-        let t = g.translation(in: self)
+        var t = g.translation(in: self)
         g.setTranslation(.zero, in: self)
+        #if os(iOS)
+        // A trackpad pinch under way owns the fingers: its scroll moves nothing, a stop still closes.
+        if trackpadPinch != nil {
+            guard phase == PUNKTFUNK_SCROLL_PHASE_END || phase == PUNKTFUNK_SCROLL_PHASE_CANCEL
+            else { return }
+            t = .zero
+        }
+        #endif
         // A stop's last translation rides out as movement first (ScrollCapture splits it);
         // the discrete fallback claims no boundary at all.
         let wirePhase = source == PUNKTFUNK_SCROLL_SOURCE_CONTINUOUS
@@ -1715,8 +2191,7 @@ final class StreamLayerUIView: UIView {
     ///
     /// The mask is 1-based over the HID button order — 1 primary, 2 secondary, 3 middle, 4/5 the
     /// side buttons — while the wire numbers middle and right the other way round (1 left,
-    /// 2 middle, 3 right, 4 X1/back, 5 X2/forward), so only those two swap. Without the 3…5 arms
-    /// every button past the first two fell into the `else` and clicked LEFT on the host.
+    /// 2 middle, 3 right, 4 X1/back, 5 X2/forward), so only those two swap.
     ///
     /// `.primary`/`.secondary` are spelled out because they are the only two named cases; the rest
     /// come from `.button(_:)`, which takes the same 1-based number.
@@ -1816,12 +2291,11 @@ extension StreamLayerUIView {
 #endif
 
 #if os(iOS) || os(visionOS)
-// The soft keyboard's output → wire key events. UIKeyInput is deliberately minimal (no
-// UITextInput): the stream needs keystrokes, not an editing buffer — insertions map through
-// `SoftKeyMap` to US-positional VKs (with a VK_LSHIFT wrap for shifted characters) and
-// characters outside the map (emoji, non-Latin scripts) are dropped, matching the wire's VK
-// contract. Events ride the same `onTouchEvent` path as the touch-driven mouse, so they're
-// gated on captureEnabled with everything else and can't leak past a trust prompt.
+// The soft keyboard's output → wire events. UIKeyInput is deliberately minimal (no UITextInput):
+// the stream needs keystrokes, not an editing buffer. Toward a text-capable host each character
+// goes as committed text, typed in the host's layout; Return and Tab stay keys. Otherwise
+// `SoftKeyMap` gives US-positional VKs, a capital wrapped in VK_LSHIFT, and drops the rest.
+// Events ride `onTouchEvent`, so the trust prompt gates them with the touch mouse.
 extension StreamLayerUIView: UIKeyInput {
     // Keep the IME literal — no autocorrect/smart substitutions; a remote desktop is not prose,
     // and the host does its own text handling.
@@ -1840,20 +2314,48 @@ extension StreamLayerUIView: UIKeyInput {
         // UIKeyInput insertions while we're first responder — forwarding both would double
         // every character, so the HID path owns keys whenever a hardware keyboard is attached.
         guard GCKeyboard.coalesced == nil else { return }
+        #if os(iOS)
+        // Text carries no modifiers: under one the keyboard row holds, the row sends this.
+        if textInputEnabled, keyRow?.typed(text) == true { return }
+        #endif
+        var sentKey = false
         for ch in text {
+            let control = ch.asciiValue.map { $0 < 0x20 } ?? false // Return, Tab
+            if textInputEnabled, !control {
+                ch.unicodeScalars.forEach { onTouchEvent?(.text($0)) }
+                continue
+            }
             guard let key = SoftKeyMap.vk(for: ch) else { continue }
             if key.shift { onTouchEvent?(.key(0xA0, down: true)) } // VK_LSHIFT
             onTouchEvent?(.key(key.vk, down: true))
             onTouchEvent?(.key(key.vk, down: false))
             if key.shift { onTouchEvent?(.key(0xA0, down: false)) }
+            sentKey = true
         }
+        if sentKey { hostKeyLifted() }
     }
 
     func deleteBackward() {
         guard GCKeyboard.coalesced == nil else { return } // see insertText
         onTouchEvent?(.key(0x08, down: true)) // VK_BACK
         onTouchEvent?(.key(0x08, down: false))
+        hostKeyLifted()
     }
+}
+#endif
+
+#if os(iOS)
+extension StreamLayerUIView: UIGestureRecognizerDelegate {
+    /// The Pencil's hover recognizer takes every event. The pinch and rotation recognizers see
+    /// the trackpad's transform events alone (iPadOS 13.4+), and only toward a touchpad host.
+    func gestureRecognizer(_ g: UIGestureRecognizer, shouldReceive event: UIEvent) -> Bool {
+        g is UIHoverGestureRecognizer || (frames.touchpad.presents && event.type == .transform)
+    }
+
+    /// Pinch, rotation and the Pencil's hover run beside every other recognizer on the view.
+    func gestureRecognizer(
+        _ g: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer
+    ) -> Bool { true }
 }
 #endif
 #endif

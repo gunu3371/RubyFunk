@@ -1,11 +1,13 @@
 //! The window, presenter, overlay and pads the run loop owns.
 
 use super::*;
+use pf_client_core::overlay_actions::SlotId;
+use pf_client_core::shortcuts::{Action, Device, Shortcuts};
 
 impl Shell {
-    /// SDL, the window and its presenter, the overlay and the pads: everything the loop
-    /// owns across streams. Browse needs the console, so its init failure is fatal there.
-    pub(super) fn open(mut opts: SessionOpts, browse: bool) -> Result<Shell> {
+    /// SDL, the window and its presenter, the pads' service and the shortcuts: what a stream
+    /// needs to dial. [`Self::finish_open`] builds the rest while the dial runs.
+    pub(super) fn open(opts: SessionOpts, browse: bool) -> Result<Shell> {
         // Before any window exists: unpackaged runs adopt the shell's AppUserModelID so
         // shell⇄session windows group as one taskbar app (MSIX identity wins).
         #[cfg(windows)]
@@ -24,6 +26,9 @@ impl Shell {
         // The keyboard grab exists only while shortcut capture is on, and then Alt+Tab
         // belongs to the host. SDL's default minimizes a grabbed fullscreen window on it.
         sdl3::hint::set("SDL_ALLOW_ALT_TAB_WHILE_GRABBED", "0");
+        // The console draws an input method's text in progress in its field. Unclaimed,
+        // Windows, XIM, IBus and Fcitx draw it in a window of their own and send none.
+        sdl3::hint::set("SDL_IME_IMPLEMENTED_UI", "composition");
         // Wayland `app_id` and X11 WM_CLASS name the desktop entry a task manager groups and
         // pins this window under. The console has its own entry, so it carries that one's id.
         let app_id = if browse {
@@ -32,7 +37,7 @@ impl Shell {
             "io.unom.punktfunk"
         };
         sdl3::hint::set("SDL_APP_ID", app_id);
-        // SDL picks XWayland where the compositor lacks `wp_fifo_v1` (KWin before 6.4, Mutter
+        // SDL picks XWayland where the compositor lacks `fifo-v1` (KWin before 6.4, Mutter
         // before 48); the native lane and colour management need the Wayland surface. SDL
         // refuses the hint when the environment names a driver. Gamescope's socket is left to
         // SDL. Another compositor's inside gamescope, where the session's restart failed, never is.
@@ -66,7 +71,7 @@ impl Shell {
             } else {
                 tracing::warn!(
                     card,
-                    "PUNKTFUNK_DRM_CARD must be a card NUMBER (e.g. 0) — ignoring"
+                    "PUNKTFUNK_DRM_CARD must be a card number such as 0 — ignoring"
                 );
             }
         }
@@ -87,7 +92,7 @@ impl Shell {
                 Some((x, y)) => b.position(x, y),
                 None => b.position_centered(),
             };
-            // HIGH_PIXEL_DENSITY: backbuffer in the panel's real pixels. Without it SDL
+            // HIGH_PIXEL_DENSITY: backbuffer in the panel's real pixels. Without it SDL 3.4
             // leaves a Wayland surface at buffer scale 1, so a fractionally scaled output
             // builds the swapchain in points. The flag only widens `size_in_pixels()`;
             // `size()` stays logical (persisted size and SDL mouse coords).
@@ -143,44 +148,24 @@ impl Shell {
 
         let osd_scale_pref = knobs.osd_scale.unwrap_or(1.0);
 
-        let mut overlay = opts.overlay.take();
-        if let Some(o) = overlay.as_mut() {
-            let init = match presenter.shared_device() {
-                Some(shared) => o.init(&shared),
-                None => Err(anyhow::anyhow!(
-                    "console overlay needs the Vulkan presenter; stats stay on stdout"
-                )),
-            };
-            if let Err(e) = init {
-                if browse {
-                    return Err(e).context("console UI init (required for --browse)");
-                }
-                tracing::warn!(error = %format!("{e:#}"),
-                    "console-UI overlay init failed — continuing without it");
-                overlay = None;
-            }
-        }
-
-        let gamepad_subsystem = sdl.gamepad().context("SDL gamepad")?;
-        let (gamepad, pump) = GamepadService::pumped(gamepad_subsystem);
-        let escape_rx = gamepad.escape_events();
-        let chord_rx = gamepad.chord_events();
-        // A Select chord eats the button pressed with Select, so it is only worth claiming where
-        // the overlay it drives exists — a build without the console UI leaves A and X to the game.
-        gamepad.set_chords_live(overlay.is_some());
-        let disconnect_rx = gamepad.disconnect_events();
+        // The service before its SDL subsystem: a dial's params read it, and Auto reads no pad
+        // until the loop pumps the first event either way.
+        let (gamepad, pump) = GamepadService::pumped();
+        let shortcut_rx = gamepad.shortcut_events();
+        // With the ring the overlay will carry; `finish_open` adopts again if it does not.
+        let (shortcuts, keys) =
+            super::shortcuts::adopt(&opts.shortcuts, &gamepad, opts.overlay.is_some());
         let menu_rx = gamepad.menu_events();
         if browse {
             // Menu mode for the launcher's lifetime (an attached session supersedes translation).
             gamepad.set_menu_mode(true);
         }
-        #[cfg(target_os = "linux")]
-        let overlay_focus = pf_client_core::overlay_focus::OverlayFocus::start();
 
         let native = native_mode_of(&window).unwrap_or(Mode {
             width: 1920,
             height: 1080,
             refresh_hz: 60,
+            refresh_mhz: 0,
         });
 
         let event_pump = sdl
@@ -190,19 +175,25 @@ impl Shell {
         Ok(Shell {
             overlay_damage: OverlayDamage::default(),
             ring_keyboard: false,
+            typed_key: None,
             text_input_on: None,
             overlay_frame: None,
             stats_verbosity: opts.stats_verbosity,
             fullscreen: opts.fullscreen,
+            pad_left_fullscreen: false,
             mouse,
             event_pump,
             native,
             focus_lost: false,
             mask_applied: false,
             #[cfg(target_os = "linux")]
-            overlay_focus,
+            overlay_focus: None,
             menu_rx,
-            disconnect_rx,
+            shortcut_rx,
+            shortcuts,
+            keys,
+            capture_hint: None,
+            armed: None,
             audio_mute_at: Instant::now(),
             audio_mute_seen: 0,
             mic_muted_seen: false,
@@ -210,11 +201,10 @@ impl Shell {
             ring_opener: None,
             ring_was_open: false,
             screen_held: true,
-            chord_rx,
-            escape_rx,
+            let_go: false,
             pump,
             gamepad,
-            overlay,
+            overlay: None,
             osd_scale_pref,
             pacing_active: !arrival_override,
             knobs,
@@ -225,11 +215,44 @@ impl Shell {
             window,
             sdl_events: events,
             sdl_video: video,
-            _sdl: sdl,
+            sdl,
             opts,
             browse,
             pad_absence: PadAbsence::default(),
         })
+    }
+
+    /// The console overlay, the SDL gamepad subsystem and the overlay focus watch: the loop
+    /// needs them, a dial does not. Pads the subsystem finds wait in SDL's queue for the
+    /// loop's first pass. Browse needs the console, so its init failure is fatal there.
+    pub(super) fn finish_open(&mut self) -> Result<()> {
+        if let Some(mut o) = self.opts.overlay.take() {
+            let init = match self.presenter.shared_device() {
+                Some(shared) => o.init(&shared),
+                None => Err(anyhow::anyhow!(
+                    "console overlay needs the Vulkan presenter; stats stay on stdout"
+                )),
+            };
+            match init {
+                Ok(()) => self.overlay = Some(o),
+                Err(e) if self.browse => {
+                    return Err(e).context("console UI init (required for --browse)");
+                }
+                Err(e) => {
+                    tracing::warn!(error = %format!("{e:#}"),
+                        "console-UI overlay init failed — continuing without it");
+                    let shortcuts = &self.opts.shortcuts;
+                    (self.shortcuts, self.keys) =
+                        super::shortcuts::adopt(shortcuts, &self.gamepad, false);
+                }
+            }
+        }
+        self.pump.bind(self.sdl.gamepad().context("SDL gamepad")?);
+        #[cfg(target_os = "linux")]
+        {
+            self.overlay_focus = pf_client_core::overlay_focus::OverlayFocus::start();
+        }
+        Ok(())
     }
 
     /// Lock and grab for an engaged capture, in its mouse model and within its grants.
@@ -251,33 +274,29 @@ impl Shell {
         apply_capture(&mut self.window, &self.mouse, false, false, inhibit, 0);
     }
 
-    /// Resize the window to `mode` within the display's usable area, before the stream
-    /// starts. Match-window and fullscreen keep the size they own.
-    pub(super) fn size_to_stream(&mut self, mode: Mode) {
+    /// Resize the window to `picture`, the size the stream is shown at (its view, else its
+    /// mode), within the display's usable area, before the stream starts. Returns the pixel
+    /// size asked for, which X11 applies later. Match-window and fullscreen keep the size they
+    /// own and return `None`.
+    pub(super) fn size_to_stream(&mut self, picture: (u32, u32)) -> Option<(u32, u32)> {
         if self.fullscreen || self.opts.match_window {
-            return;
+            return None;
         }
-        let Ok(area) = self
+        let area = self
             .window
             .get_display()
             .and_then(|d| d.get_usable_bounds())
-        else {
-            return;
-        };
+            .ok()?;
         // Windows and X11 report the frame; Wayland reports none.
         let frame = self.window.border_size().unwrap_or_default();
-        let (w, h, x, y) = stream_window_rect(
-            (mode.width, mode.height),
-            self.window.pixel_density(),
-            frame,
-            area,
-            self.opts.window_pos,
-        );
+        let density = self.window.pixel_density();
+        let (w, h, x, y) = stream_window_rect(picture, density, frame, area, self.opts.window_pos);
         tracing::info!(w, h, "window sized to the stream");
-        if self.window.set_size(w, h).is_ok() {
-            use sdl3::video::WindowPos::Positioned;
-            self.window.set_position(Positioned(x), Positioned(y));
-        }
+        self.window.set_size(w, h).ok()?;
+        use sdl3::video::WindowPos::Positioned;
+        self.window.set_position(Positioned(x), Positioned(y));
+        let px = |v: u32| (v as f32 * density).round().max(1.0) as u32;
+        Some((px(w), px(h)))
     }
 }
 
@@ -319,9 +338,10 @@ fn stream_window_rect(
 }
 
 impl Shell {
-    /// This pass's overlay: expire the access toast, settle an End game, hold or release the
+    /// This pass's overlay: expire the session notice, settle an End game, hold or release the
     /// screen saver, gather the console's facts once and render its frame, then tell the
     /// damage tracker what changed. Browse needs the console, so a frame error is fatal there.
+    /// While a title plays here the console only ticks: no frame is asked for.
     pub(super) fn overlay_tick(&mut self, stream: &mut Option<StreamState>) -> Result<()> {
         if let Some(st) = stream.as_mut() {
             if st
@@ -330,6 +350,10 @@ impl Shell {
                 .is_some_and(|(_, at)| at.elapsed() >= Duration::from_secs(ACCESS_NOTICE_S))
             {
                 st.session_notice = None;
+            }
+            if let Some(said) = st.host_notice.as_ref().and_then(|rx| rx.try_recv().ok()) {
+                st.host_notice = None;
+                st.session_notice = Some((said, Instant::now()));
             }
             // The game is gone (or already was): leave as End stream does. Anything else
             // keeps the stream and says why.
@@ -350,6 +374,12 @@ impl Shell {
             }
         }
         self.screen_saver_tick(stream.as_ref());
+        if self.let_go {
+            if let Some(o) = self.overlay.as_mut() {
+                o.tick();
+            }
+            return Ok(());
+        }
         if self.overlay.is_some() {
             let facts = self.overlay_facts(stream.as_ref());
             if let Some(o) = self.overlay.as_mut() {
@@ -361,8 +391,9 @@ impl Shell {
                         }
                         tracing::warn!(error = %format!("{e:#}"),
                             "overlay frame failed — disabling the console UI");
-                        // The overlay's drop frees images the last present may still sample.
-                        self.presenter.wait_idle();
+                        // The overlay's drop frees images its submits and the last present may
+                        // still use. The pump decodes on: no device-wide idle.
+                        self.presenter.quiesce_queue();
                         self.overlay = None;
                         self.overlay_frame = None;
                     }
@@ -379,13 +410,15 @@ impl Shell {
 
     /// SDL holds the screen saver off while the window lives. A stream whose player turned
     /// "Keep screen awake" off gives it back once their input goes quiet, so the desktop's
-    /// own saver runs over a game left alone. No stream holds.
+    /// own saver runs over a game left alone. No stream holds, unless a title plays here:
+    /// the game is what holds the screen then.
     fn screen_saver_tick(&mut self, stream: Option<&StreamState>) {
-        let hold = stream
-            .and_then(|st| Some((st, st.connector.as_ref()?)))
-            .is_none_or(|(st, c)| {
-                punktfunk_core::client::holds_screen_awake(st.params.keep_awake, c.input_idle())
-            });
+        let hold = !self.let_go
+            && stream
+                .and_then(|st| Some((st, st.connector.as_ref()?)))
+                .is_none_or(|(st, c)| {
+                    punktfunk_core::client::holds_screen_awake(st.params.keep_awake, c.input_idle())
+                });
         if hold != self.screen_held {
             self.screen_held = hold;
             let set = if hold {
@@ -404,12 +437,16 @@ impl Shell {
     /// Present the overlay alone when no video frame carried it: every pass across a
     /// resize scrim (the host's rebuild gap), and once per change while browsing or
     /// after a mid-stream picture has gone still. An idle console hands back the same
-    /// image, so browsing presents only what the overlay re-rendered.
+    /// image, so browsing presents only what the overlay re-rendered. Nothing while a title
+    /// plays here: its window is in front.
     pub(super) fn present_overlay_alone(
         &mut self,
         stream: &Option<StreamState>,
         presented_video: bool,
     ) -> Result<()> {
+        if self.let_go {
+            return Ok(());
+        }
         let resize_scrim = stream.as_ref().is_some_and(|s| s.resize_overlay.active());
         let browse_idle = self.browse && stream.as_ref().is_none_or(|s| s.connector.is_none());
         let still_picture = stream.as_ref().is_some_and(|s| s.last_video.is_some())
@@ -442,6 +479,23 @@ pub(super) fn native_mode_of(window: &sdl3::video::Window) -> Option<Mode> {
         .ok()
         .map(|m| native_mode(m.w, m.h, m.pixel_density, m.refresh_rate))
         .filter(|m| m.width > 0 && m.height > 0)
+        .map(|m| at_stated_rate(window, m))
+}
+
+/// `mode` at the rate Windows states for the window's monitor, where that is within a hertz
+/// of SDL's: SDL reads whole hertz there and snaps it to the nearest DXGI mode.
+#[cfg(windows)]
+fn at_stated_rate(window: &sdl3::video::Window, mode: Mode) -> Mode {
+    match crate::win32::window_refresh_mhz(window) {
+        Some(mhz) if mhz.abs_diff(mode.millihz()) < 1000 => mode.at_millihz(mhz),
+        _ => mode,
+    }
+}
+
+/// Elsewhere SDL states the rate itself.
+#[cfg(not(windows))]
+fn at_stated_rate(_window: &sdl3::video::Window, mode: Mode) -> Mode {
+    mode
 }
 
 /// Apply capture to the window: pointer lock (relative mouse + hidden cursor) and a
@@ -478,7 +532,7 @@ pub(super) fn apply_capture(
     if !window.set_keyboard_grab(grab) && grab {
         // The one refusal SDL reports is a missing mechanism. Said once per process: the
         // answer never changes mid-session. Under gamescope that is expected (it has no
-        // shortcuts of its own) so it stays at debug rather than warning once per stream.
+        // shortcuts of its own) so it stays at debug rather than a warning.
         static SAID: AtomicBool = AtomicBool::new(false);
         if !SAID.swap(true, Ordering::Relaxed) {
             let err = sdl3::get_error();
@@ -514,20 +568,60 @@ pub(super) fn overlay_scale(display_scale: f32, pref: f32) -> f32 {
     (base * pref).clamp(0.5, 4.0)
 }
 
-/// How long an access toast holds the pill slot. The chip keeps the standing truth.
+/// How long a session notice (an access change, a host action's answer) holds the pill
+/// slot. The chip keeps the standing truth.
 pub(super) const ACCESS_NOTICE_S: u64 = 6;
 
-/// Capture hints (`ui_stream` parity — the words the user reads while released).
-pub(super) const HINT_KEYBOARD: &str =
-    "Click the stream to capture input · Ctrl+Alt+Shift+Q releases · \
-     Ctrl+Alt+Shift+M mouse mode · Ctrl+Alt+Shift+D disconnects · Ctrl+Alt+Shift+S stats";
-pub(super) const HINT_WITH_PAD: &str =
-    "Click the stream to capture input · Ctrl+Alt+Shift+Q releases · \
-     Ctrl+Alt+Shift+D disconnects · hold L1 + R1 + Start + Select to leave";
+/// Capture hint, the words the user reads while released: one field per keyboard shortcut
+/// that moves the capture or ends the stream, the pad's way out in place of mouse mode and
+/// stats. An action with no key has no field.
+pub(super) fn capture_hint(pad: bool, shortcuts: &Shortcuts) -> String {
+    use pf_l10n::desktop as d;
+    let key = |slot| shortcuts.hint(&Action::Slot(slot), Device::Keyboard);
+    let mut fields = vec![pf_l10n::client::notice_capture_click().to_string()];
+    fields.extend(key(SlotId::ReleaseInput).map(d::desktop_capture_release));
+    if pad {
+        fields.extend(key(SlotId::EndStream).map(d::desktop_capture_disconnect));
+        fields.extend(crate::overlay::leave_line(shortcuts, Device::Pad));
+    } else {
+        fields.extend(key(SlotId::MouseMode).map(d::desktop_capture_mouse_mode));
+        fields.extend(key(SlotId::EndStream).map(d::desktop_capture_disconnect));
+        fields.extend(key(SlotId::Stats).map(d::desktop_capture_stats));
+    }
+    fields.join(" · ")
+}
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The desktop's defaults read as the default chords in the capture hint.
+    #[test]
+    fn the_default_capture_hint_names_the_default_chords() {
+        use pf_l10n::{client as c, desktop as d};
+        let s = pf_client_core::shortcuts::defaults(
+            pf_client_core::shortcuts::Client::Desktop,
+            false,
+            "auto",
+        );
+        let pad = [
+            c::notice_capture_click().to_string(),
+            d::desktop_capture_release("Ctrl+Alt+Shift+Q"),
+            d::desktop_capture_disconnect("Ctrl+Alt+Shift+D"),
+            c::notice_exit_hold("L1 + R1 + Start + Select"),
+        ];
+        assert_eq!(capture_hint(true, &s), pad.join(" · "));
+        let keys = [
+            c::notice_capture_click().to_string(),
+            d::desktop_capture_release("Ctrl+Alt+Shift+Q"),
+            d::desktop_capture_mouse_mode("Ctrl+Alt+Shift+M"),
+            d::desktop_capture_disconnect("Ctrl+Alt+Shift+D"),
+            d::desktop_capture_stats("Ctrl+Alt+Shift+S"),
+        ];
+        assert_eq!(capture_hint(false, &s), keys.join(" · "));
+        let leave = crate::overlay::leave_line(&s, Device::Keyboard);
+        assert_eq!(leave, Some(c::notice_exit_keys("Ctrl+Alt+Shift+D")));
+    }
 
     #[test]
     fn stream_window_fits_the_usable_area() {

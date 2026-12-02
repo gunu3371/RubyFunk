@@ -24,13 +24,13 @@ import java.util.concurrent.ConcurrentHashMap
  *   Xbox 360 pad) still gets a playable controller.
  * - **Raw return:** the host's hidraw writes (Steam's `0x80` rumble output reports, lizard/IMU
  *   feature settings) arrive via [GamepadFeedback.onHidRaw] → [onHidRaw] → the link, landing on
- *   the real controller's motors/firmware.
+ *   the real controller's motors/firmware unless [hostWriteRefused] names them.
  *
  * **UI mode** (`router == null`, owned by MainActivity while NOT streaming): the lizard-mode
  * kb/mouse never produces gamepad events, so an uncaptured SC2 can't drive the console UI at
  * all. Here the first pad's parsed state is edge-detected into [onUiKey] navigation transitions
- * instead (D-pad + face buttons + Start/Select; the left stick synthesizes one D-pad step per
- * push, mirroring MainActivity's stick-to-focus behavior for ordinary pads).
+ * instead (D-pad, face buttons, shoulders, Start/Select; the left stick synthesizes one D-pad
+ * step per push, mirroring MainActivity's stick-to-focus behavior for ordinary pads).
  *
  * Each pad's wire slot is claimed lazily on its FIRST state report — a Puck slot with no
  * controller powered on stays invisible to the host — and released (with a wireless-disconnect
@@ -60,7 +60,7 @@ class Sc2Capture(
 
     /** True when the USB link is a dongle — the only transport whose wireless-status
      *  reports are authoritative. A WIRED pad also emits them, truthfully reporting "no radio
-     *  link" — acting on that tore the slot down 255 ms after creation (first on-glass run). */
+     *  link", and acting on that would tear its slot down. */
     @Volatile private var dongleLink = false
 
     /** One pad the link carries, by the interface its reports come in on. */
@@ -102,6 +102,17 @@ class Sc2Capture(
     var onUiKey: ((keyCode: Int, down: Boolean) -> Unit)? = null
 
     /**
+     * UI-mode sink for the input test, which draws every control: the menu pad's parsed state
+     * each time it changes, and whether it is a 2015 pad. A copy the sink may keep, handed over
+     * on the LINK thread.
+     */
+    @Volatile
+    var onUiState: ((state: Sc2Device.State, classic: Boolean) -> Unit)? = null
+
+    /** The state [onUiState] last saw; null re-arms it after the menu pad changes or drops. */
+    private var uiLast: Sc2Device.State? = null
+
+    /**
      * Fired (link thread) when the capture engages or drops — lets the app surface "SC2
      * connected" in the console-UI gate and the Controllers screen.
      */
@@ -114,8 +125,8 @@ class Sc2Capture(
     fun findUsbDevice(): UsbDevice? = usb.findDevice()
 
     /**
-     * The first already-bonded BLE Steam Controller's address, or null. The caller checks
-     * BLUETOOTH_CONNECT first (without it the bonded list reads as empty anyway).
+     * The first already-bonded BLE Steam Controller's address, or null — also null, with a log
+     * line, when [Sc2BleLink.CONNECT_PERMISSION] is not granted.
      */
     fun pairedBleAddress(): String? = ble.pairedControllers().firstOrNull()?.address
 
@@ -144,9 +155,17 @@ class Sc2Capture(
         return ok
     }
 
-    /** Replay a host raw write on the physical pad — wire to [GamepadFeedback.onHidRaw]. */
+    /**
+     * Replay a host raw write on the physical pad — wire to [GamepadFeedback.onHidRaw]. A write
+     * [hostWriteRefused] names stays off the pad.
+     */
     fun onHidRaw(padIndex: Int, kind: Int, data: ByteArray) {
         val pad = pads.values.firstOrNull { it.wire?.index == padIndex } ?: return // another pad's
+        hostWriteRefused(classic, kind, data)?.let { reason ->
+            val head = data.take(2).joinToString(" ") { "%02x".format(it) }
+            Log.d(TAG, "host write refused (kind=$kind, head $head): $reason")
+            return
+        }
         writeLink(kind, data, pad.iface)
     }
 
@@ -249,7 +268,15 @@ class Sc2Capture(
         }
         if (router == null) {
             if (uiIface == NO_IFACE) uiIface = iface
-            if (iface == uiIface) mirrorUi(pad.state)
+            if (iface == uiIface) {
+                mirrorUi(pad.state)
+                val sink = onUiState
+                if (sink != null && pad.state != uiLast) {
+                    val seen = pad.state.copy()
+                    uiLast = seen
+                    sink(seen.copy(), classic)
+                }
+            }
             return
         }
         val wire = pad.wire ?: return claim(router, pad)
@@ -384,6 +411,7 @@ class Sc2Capture(
         uiHeld = HashSet()
         uiStickDir = 0
         uiIface = NO_IFACE
+        uiLast = null
     }
 
     private fun onLinkClosed() {
@@ -463,4 +491,27 @@ class Sc2Capture(
             Sc2Device.VIEW, android.view.KeyEvent.KEYCODE_BUTTON_SELECT,
         )
     }
+}
+
+/** The feature commands a host may send a 2015 pad after its report id 0. */
+private val CLASSIC_HOST_COMMANDS = setOf(0x87, 0x8F, 0x9F, 0xB6, 0xC1, 0xCE)
+
+/** What a host never sends a Steam Controller 2: lizard mode off and on, the factory settings. */
+internal val TRITON_HELD_BACK = setOf(0x81, 0x85, 0x8E)
+
+/**
+ * Why a host write must not reach the pad, or null to write it. [kind] 1 is a feature report; a
+ * Steam Controller 2's command is its first byte from `0x80`, else its second. pf-client-core
+ * `sc2_capture.rs` refuses the same (`clients/shared/pad-write-vectors.json`).
+ */
+internal fun hostWriteRefused(classic: Boolean, kind: Int, data: ByteArray): String? {
+    if (kind != 1) return if (classic) "a 2015 pad takes feature reports only" else null
+    val bytes = data.map { it.toInt() and 0xFF }
+    if (classic) {
+        if (bytes.size < 2 || bytes[0] != 0) return "not a feature frame with report id 0"
+        return if (bytes[1] in CLASSIC_HOST_COMMANDS) null else "command is not one the host forwards"
+    }
+    val first = bytes.firstOrNull() ?: return null
+    val cmd = if (first >= 0x80) first else bytes.getOrNull(1) ?: return null
+    return if (cmd in TRITON_HELD_BACK) "lizard mode and factory settings stay on the host" else null
 }

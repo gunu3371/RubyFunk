@@ -11,6 +11,7 @@
 //! is readable. Windows cannot: the cert is SYSTEM/Admins-DACL'd. Platform
 //! trays: `linux.rs`, `win.rs`.
 
+use pf_l10n::tools;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -25,7 +26,7 @@ pub enum ServiceState {
     Failed(String),
 }
 
-/// `GET /api/v1/local/summary` (`LocalSummary` in mgmt.rs). Unknown fields are ignored.
+/// `GET /api/v1/local/summary` (`LocalSummary` in mgmt/host.rs). Unknown fields are ignored.
 #[derive(Clone, Debug, PartialEq, serde::Deserialize)]
 pub struct Summary {
     pub version: String,
@@ -42,6 +43,9 @@ pub struct Summary {
     /// Lingering/pinned virtual displays; 0 when omitted.
     #[serde(default)]
     pub kept_displays: u32,
+    /// A newer host this install can update to. Absent when current or from an older host.
+    #[serde(default)]
+    pub update_version: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, serde::Deserialize)]
@@ -67,25 +71,21 @@ pub enum TrayStatus {
 impl TrayStatus {
     pub fn headline(&self) -> String {
         match self {
-            TrayStatus::NotInstalled => "punktfunk host — not installed".into(),
-            TrayStatus::Stopped => "punktfunk host — stopped".into(),
-            TrayStatus::Starting => "punktfunk host — starting…".into(),
-            TrayStatus::Degraded => "punktfunk host — running (status unavailable)".into(),
-            TrayStatus::Error(_) => "punktfunk host — stopped unexpectedly".into(),
+            TrayStatus::NotInstalled => tools::tray_status_not_installed().into(),
+            TrayStatus::Stopped => tools::tray_status_stopped().into(),
+            TrayStatus::Starting => tools::tray_status_starting().into(),
+            TrayStatus::Degraded => tools::tray_status_degraded().into(),
+            TrayStatus::Error(_) => tools::tray_status_failed().into(),
             TrayStatus::Running(s) => match (&s.session, self.is_streaming()) {
-                (Some(sess), true) => format!(
-                    "punktfunk host {} — streaming {}×{}@{}",
-                    s.version, sess.width, sess.height, sess.fps
-                ),
-                (_, true) => format!("punktfunk host {} — streaming", s.version),
+                (Some(sess), true) => {
+                    tools::tray_status_streaming_mode(&s.version, sess.width, sess.height, sess.fps)
+                }
+                (_, true) => tools::tray_status_streaming(&s.version),
                 // A kept display can hold physical monitors dark (exclusive topology).
-                _ if s.kept_displays > 0 => format!(
-                    "punktfunk host {} — idle · {} display{} kept",
-                    s.version,
-                    s.kept_displays,
-                    if s.kept_displays == 1 { "" } else { "s" }
-                ),
-                _ => format!("punktfunk host {} — idle", s.version),
+                _ if s.kept_displays > 0 => {
+                    tools::tray_status_idle_kept(&s.version, u64::from(s.kept_displays))
+                }
+                _ => tools::tray_status_idle(&s.version),
             },
         }
     }
@@ -130,25 +130,37 @@ impl TrayStatus {
     pub fn release_label(&self) -> Option<String> {
         match self.kept_displays() {
             0 => None,
-            1 => Some("Release kept display…".into()),
-            n => Some(format!("Release {n} kept displays…")),
+            n => Some(tools::tray_release_displays(u64::from(n))),
+        }
+    }
+
+    /// The update menu entry, `None` when the host offers none. It opens [`UPDATE_PAGE`].
+    pub fn update_label(&self) -> Option<String> {
+        match self {
+            TrayStatus::Running(s) => s.update_version.as_deref().map(tools::tray_update_to),
+            _ => None,
         }
     }
 }
 
+/// The console page whose Updates card applies an update.
+pub const UPDATE_PAGE: &str = "host";
+
 /// Always shown: a dead console changes the label, never hides the row.
 pub fn console_label(responding: bool) -> &'static str {
     if responding {
-        "Open web console"
+        tools::tray_open_console()
     } else {
-        "Open web console (not responding)"
+        tools::tray_open_console_down()
     }
 }
 
 /// The service restart. Clients' host-power "Restart host" reboots the machine
 /// (`design/host-actions.md`), so one phrase must not mean both.
 #[cfg(windows)]
-pub const RESTART_LABEL: &str = "Restart Punktfunk";
+pub fn restart_label() -> &'static str {
+    pf_l10n::host::host_power_restart_service()
+}
 
 /// Unreachable-summary window before Starting becomes Degraded. Re-armed while
 /// Running so a child restart shows Starting, not Degraded.
@@ -226,8 +238,8 @@ fn poll_loop(
             format!("https://{mgmt_addr}:{port}/api/v1/local/summary")
         }
     };
-    // `/login`, not `/`: `/` 302s, and `max_redirects(0)` does not follow it.
-    let console_url = format!("https://127.0.0.1:{web_port}/login");
+    // A static public file: any answer proves the console is up, and it costs no server render.
+    let console_url = format!("https://127.0.0.1:{web_port}/manifest.webmanifest");
     // Not `agent`: that name shadows the fn and the next call would bind this value.
     let mut pin = load_pin();
     let mut mgmt_agent = agent(pin);
@@ -317,8 +329,11 @@ fn fetch_summary(agent: &ureq::Agent, url: &str, token: Option<&str>) -> Option<
     if let Some(token) = token {
         req = req.header("Authorization", format!("Bearer {token}"));
     }
-    let body = req.call().ok()?.body_mut().read_to_string().ok()?;
-    serde_json::from_str(&body).ok()
+    const MAX: u64 = 10 << 20;
+    let mut resp = req.call().ok()?;
+    // `limit` counts bytes received, `take` what gzip inflates them to. A cut body fails to parse.
+    let body = resp.body_mut().with_config().limit(MAX).reader();
+    serde_json::from_reader(std::io::Read::take(body, MAX)).ok()
 }
 
 /// SHA-256 of the host identity cert when readable (Linux, same-user file).
@@ -358,7 +373,7 @@ fn agent(pin: Option<[u8; 32]>) -> ureq::Agent {
     )
 }
 
-/// SCM name written by `punktfunk-host service install` (`windows/service.rs`).
+/// SCM name written by `punktfunk-host service install` (`windows/service/mod.rs`).
 #[cfg(windows)]
 pub const SERVICE_NAME: &str = "PunktfunkHost";
 
@@ -400,13 +415,52 @@ pub fn probe_service() -> ServiceState {
     }
 }
 
-/// Systemd user units the Linux packages install (`scripts/punktfunk-*.service`), with their
-/// menu names: the host, then its companions.
+/// A service the Linux tray watches. The id picks the menu text; `UNITS` holds the systemd name.
 #[cfg(target_os = "linux")]
-pub const UNITS: [(&str, &str); 3] = [
-    ("punktfunk-host.service", "Host service"),
-    ("punktfunk-web.service", "Web console"),
-    ("punktfunk-scripting.service", "Plugin runner"),
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Unit {
+    Host,
+    Web,
+    Runner,
+}
+
+#[cfg(target_os = "linux")]
+impl Unit {
+    /// "<service> — <state>": one whole message per service and state.
+    pub fn label(self, st: &TrayStatus) -> &'static str {
+        match (self, st) {
+            (Unit::Host, TrayStatus::NotInstalled) => tools::tray_unit_host_not_installed(),
+            (Unit::Host, TrayStatus::Stopped) => tools::tray_unit_host_stopped(),
+            (Unit::Host, TrayStatus::Starting) => tools::tray_unit_host_starting(),
+            (Unit::Host, TrayStatus::Running(_) | TrayStatus::Degraded) => {
+                tools::tray_unit_host_running()
+            }
+            (Unit::Host, TrayStatus::Error(_)) => tools::tray_unit_host_failed(),
+            (Unit::Web, TrayStatus::NotInstalled) => tools::tray_unit_web_not_installed(),
+            (Unit::Web, TrayStatus::Stopped) => tools::tray_unit_web_stopped(),
+            (Unit::Web, TrayStatus::Starting) => tools::tray_unit_web_starting(),
+            (Unit::Web, TrayStatus::Running(_) | TrayStatus::Degraded) => {
+                tools::tray_unit_web_running()
+            }
+            (Unit::Web, TrayStatus::Error(_)) => tools::tray_unit_web_failed(),
+            (Unit::Runner, TrayStatus::NotInstalled) => tools::tray_unit_runner_not_installed(),
+            (Unit::Runner, TrayStatus::Stopped) => tools::tray_unit_runner_stopped(),
+            (Unit::Runner, TrayStatus::Starting) => tools::tray_unit_runner_starting(),
+            (Unit::Runner, TrayStatus::Running(_) | TrayStatus::Degraded) => {
+                tools::tray_unit_runner_running()
+            }
+            (Unit::Runner, TrayStatus::Error(_)) => tools::tray_unit_runner_failed(),
+        }
+    }
+}
+
+/// Systemd user units the Linux packages install (`scripts/punktfunk-*.service`): the host,
+/// then its companions.
+#[cfg(target_os = "linux")]
+pub const UNITS: [(&str, Unit); 3] = [
+    ("punktfunk-host.service", Unit::Host),
+    ("punktfunk-web.service", Unit::Web),
+    ("punktfunk-scripting.service", Unit::Runner),
 ];
 
 /// The host's state and its companions', from one `systemctl show` over [`UNITS`].
@@ -477,6 +531,7 @@ mod tests {
             pin_pending: false,
             pending_approvals: 0,
             kept_displays: 0,
+            update_version: None,
         }
     }
 
@@ -524,7 +579,7 @@ mod tests {
         let s: Summary = serde_json::from_str(json).expect("unknown fields are ignored");
         assert_eq!(
             TrayStatus::Running(s).headline(),
-            "punktfunk host 0.5.1 — idle"
+            "Punktfunk host 0.5.1 — idle"
         );
     }
 
@@ -532,11 +587,11 @@ mod tests {
     fn headline_shows_session_and_reason() {
         assert_eq!(
             TrayStatus::Running(summary(true)).headline(),
-            "punktfunk host 0.5.1 — streaming 2560×1440@120"
+            "Punktfunk host 0.5.1 — streaming 2560×1440@120"
         );
         assert_eq!(
             TrayStatus::Running(summary(false)).headline(),
-            "punktfunk host 0.5.1 — idle"
+            "Punktfunk host 0.5.1 — idle"
         );
         assert!(TrayStatus::Error("exit code 3".into())
             .headline()
@@ -555,7 +610,7 @@ mod tests {
         assert!(st.is_streaming());
         assert_eq!(
             st.headline(),
-            "punktfunk host 0.5.1 — streaming 2560×1440@120"
+            "Punktfunk host 0.5.1 — streaming 2560×1440@120"
         );
         assert!(!TrayStatus::Running(summary(false)).is_streaming());
     }
@@ -620,6 +675,19 @@ mod tests {
         assert_eq!(with(1).as_deref(), Some("Release kept display…"));
         assert_eq!(with(3).as_deref(), Some("Release 3 kept displays…"));
         assert_eq!(TrayStatus::Stopped.release_label(), None);
+    }
+
+    /// A host that predates the field offers nothing; so does a tray with no summary.
+    #[test]
+    fn update_label_names_the_offered_version() {
+        assert_eq!(TrayStatus::Running(summary(false)).update_label(), None);
+        let mut s = summary(true);
+        s.update_version = Some("0.49.0".into());
+        assert_eq!(
+            TrayStatus::Running(s).update_label().as_deref(),
+            Some("Update to 0.49.0…")
+        );
+        assert_eq!(TrayStatus::Degraded.update_label(), None);
     }
 
     #[test]

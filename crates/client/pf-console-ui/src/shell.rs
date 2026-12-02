@@ -1,7 +1,7 @@
 //! Console shell: the screen stack, shared chrome, and modal overlays.
 //!
 //! Screens draw content. This module owns push/pop, the pinned title, controller
-//! chip, hint bar, and connecting/wake/toast takeovers.
+//! chip, hint bar, toasts, and the connect, wake and speed takeovers.
 //!
 //! A transition is one sprung 0→1 scalar; both layers composite through
 //! `save_layer_alpha` so a screen fades as a unit. The backdrop crossfades when
@@ -63,7 +63,8 @@ const BOTTOM_BAND: f64 = 86.0;
 /// A tab switch slides the new root this share of the width.
 pub(crate) const TAB_SLIDE: f64 = 0.25;
 /// Seconds OK stays down on a remote before it opens the focused card's menu instead.
-/// UIKit's default long press, so a hold here lasts as long as one anywhere on the TV.
+/// UIKit's default long press (`minimumPressDuration`), so a hold here lasts as long as one
+/// anywhere on the TV.
 const HOLD_S: f64 = 0.5;
 
 /// Top-level tabs, in strip order.
@@ -90,11 +91,21 @@ impl Tab {
 
     pub(crate) fn name(self) -> &'static str {
         match self {
-            Tab::Hosts => "Hosts",
-            Tab::Games => "Games",
-            // Named for what it lists today; a players feature would rename it back.
-            Tab::Players => "Controllers",
-            Tab::Settings => "Settings",
+            Tab::Hosts => pf_l10n::client::hosts_tab(),
+            Tab::Games => pf_l10n::console::console_tab_games(),
+            // Labelled Controllers: the tab lists the connected pads.
+            Tab::Players => pf_l10n::console::console_tab_controllers(),
+            Tab::Settings => pf_l10n::client::hosts_tab_settings(),
+        }
+    }
+
+    /// What a screen reader speaks for the focused tab.
+    fn announcement(self) -> &'static str {
+        match self {
+            Tab::Hosts => pf_l10n::console::console_tab_hosts_a11y(),
+            Tab::Games => pf_l10n::console::console_tab_games_a11y(),
+            Tab::Players => pf_l10n::console::console_tab_controllers_a11y(),
+            Tab::Settings => pf_l10n::console::console_tab_settings_a11y(),
         }
     }
 
@@ -169,7 +180,7 @@ impl ToastKind {
         match self {
             ToastKind::Info => (ui.fg(0.55), ToastMark::Dot),
             ToastKind::Success => (ui.accent(1.0), ToastMark::Check),
-            // Fixed RGB: `moss` accent is green, `ember` is orange — either
+            // Fixed RGB: the `emerald` accent is green, `copper` is orange — either
             // would paint a failure in the "this is fine" colour.
             ToastKind::Error => (Color4f::new(0.93, 0.31, 0.28, 1.0), ToastMark::Bang),
         }
@@ -180,7 +191,7 @@ struct Toast {
     text: String,
     at: f64,
     kind: ToastKind,
-    /// Slide-in 0 → 1. Same spring spec as the keyboard tray.
+    /// Slide-in 0 → 1 on `springs::MODAL`.
     seat: Spring,
 }
 
@@ -192,6 +203,9 @@ const DOWNLOADS_POLL: f64 = 2.0;
 pub struct ConsoleOptions {
     /// Hostname registered as the default pairing device name.
     pub device_name: String,
+    /// This device's code, as [`punktfunk_core::fp::device_code`] spells it. The host's web
+    /// console shows the same one beside a request for access. `None` shows no code.
+    pub device_code: Option<String>,
     /// The About row's version, verbatim. `None` shows this kit's version: right where the
     /// app ships from this workspace.
     pub version: Option<String>,
@@ -215,6 +229,9 @@ pub struct ConsoleOptions {
     /// `CODEC_AV1` advertisement (`pf_client_core::video::av1_advertised`). A host
     /// that learns it only once its GPU exists starts `true` and corrects it.
     pub av1_ok: bool,
+    /// The display lists HDR10, and the OS lights nothing above SDR white: an HDR stream
+    /// comes out darker than SDR. The HDR row then asks once before it turns on.
+    pub hdr_no_headroom: bool,
     /// Settings and preset catalog. `None` uses the desktop file store
     /// (`pf_client_core::trust`); every other host must supply one.
     pub store: Option<Arc<dyn SettingsStore>>,
@@ -222,7 +239,7 @@ pub struct ConsoleOptions {
     pub platform: Platform,
     /// Skia GPU resource-cache budget, bytes. Desktop default is
     /// [`DEFAULT_GPU_CACHE_BYTES`]; a memory-tight box may go down to
-    /// [`MIN_GPU_CACHE_BYTES`] but never below it.
+    /// [`MIN_GPU_CACHE_BYTES`] and should not go below it.
     pub gpu_cache_bytes: usize,
     /// This device's own screen, for the Aspect row. `None` where streams go to a window or a
     /// TV: only a panel of an unusual shape (a phone) changes what the row offers.
@@ -234,6 +251,12 @@ pub struct ConsoleOptions {
     /// `ProfileLocked` close before its failure, so the console asks for a locked profile's
     /// password. False dials a locked profile as it stands.
     pub prompts_unlock: bool,
+    /// The host answers [`ConsoleCmd::SetHidden`] and [`ConsoleCmd::FetchHidden`], so a title
+    /// offers Hide for me where the box says this device may. False offers it nowhere.
+    pub hides: bool,
+    /// The OS's preferred languages, BCP-47, most preferred first. A non-empty list sets the
+    /// process's language ([`pf_l10n::set_languages`]) when the console is built; empty leaves it.
+    pub languages: Vec<String>,
 }
 
 /// A built-in screen in landscape pixels, whole and clear of its cutout.
@@ -247,6 +270,7 @@ impl ConsoleOptions {
     pub fn desktop(device_name: String, system_keyboard: bool) -> ConsoleOptions {
         ConsoleOptions {
             device_name,
+            device_code: None,
             version: None,
             system_keyboard,
             tv: false,
@@ -258,39 +282,55 @@ impl ConsoleOptions {
             // AV1 is not that safe an assumption, so the overlay corrects this from the
             // presenter's device (`SkiaOverlay::init`) before the first frame.
             av1_ok: true,
+            hdr_no_headroom: false,
             store: None,
             platform: Platform::Desktop,
             gpu_cache_bytes: DEFAULT_GPU_CACHE_BYTES,
             screen: None,
             profiles: true,
             prompts_unlock: true,
+            hides: true,
+            languages: Vec::new(),
         }
     }
 }
 
 /// Skia GPU resource-cache ceiling (not an allocation), bytes.
 ///
-/// 160 MB. 64 MB sat under a full-grid working set (~100 MB of covers), so
-/// `GrResourceCache` evicted a third every submit and the next frame
-/// re-decoded JPEG on the render thread. A TV box passes its own through
-/// [`ConsoleOptions::gpu_cache_bytes`].
+/// 160 MB, above a 1440p screenful (~107 MB of covers plus ~25 MB of render targets): a
+/// budget under that set evicts covers the next frame draws again, and the render thread
+/// re-decodes them. A TV box passes its own through [`ConsoleOptions::gpu_cache_bytes`].
 pub const DEFAULT_GPU_CACHE_BYTES: usize = 160 << 20;
 
-/// The floor under [`ConsoleOptions::gpu_cache_bytes`], bytes.
+/// The floor a host should keep [`ConsoleOptions::gpu_cache_bytes`] above, bytes. Nothing
+/// clamps to it; the bridge's `CreateOptions` only floors at 16 MB.
 ///
 /// A screenful of covers plus the render targets is ~74 MB at `k` 1.35, the
 /// scale a 1080p surface gives. Under that the cache evicts covers it is about
 /// to draw again and the next frame re-decodes them on the render thread, which
 /// on a television costs more than the frame. 96 MB leaves that ~30% of room.
-/// It is a ceiling, not an allocation, and the shell hands its covers back
-/// before a stream takes the GPU.
+/// It is a ceiling, not an allocation.
 pub const MIN_GPU_CACHE_BYTES: usize = 96 << 20;
+
+/// The desktop overlay's budget for a surface drawn at `k`: `base` through 1080p (`k` 1.35),
+/// then growing with the surface's area, as covers and offscreens do, to 4× at 4K (`k` 2.7).
+/// A taller surface gets no more.
+#[cfg(any(
+    test,
+    all(any(target_os = "linux", windows), feature = "vulkan-overlay")
+))]
+pub(crate) fn gpu_cache_budget(base: usize, k: f64) -> usize {
+    let grow = (k / 1.35).powi(2).clamp(1.0, 4.0);
+    (base as f64 * grow) as usize
+}
 
 /// The full-screen card that owns input: the connect's phase, else the wake card, else the
 /// speed test. A woken host goes on to connect.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Takeover {
     Launching,
+    /// A title plays on this device: nothing to press until the card is up.
+    PlayingHere,
     Asking,
     SeatWait,
     Connecting,
@@ -335,8 +375,8 @@ pub(crate) struct Shell {
     /// The `host_sort` / `host_grouping` values `hosts` was last arranged by.
     hosts_order: (Option<serde_json::Value>, Option<serde_json::Value>),
     pub(crate) in_stream: bool,
-    /// Where the connect is, from the press to the stream. Input waits while it is past
-    /// [`Connect::Idle`].
+    /// Where the connect is, from the press to the stream. Input waits while it raises a
+    /// takeover.
     connect: Connect,
     /// How far a connect is from asking its profiles a second time.
     reask: Reask,
@@ -349,6 +389,9 @@ pub(crate) struct Shell {
     /// Host title of the last connect. [`Self::session_reconnecting`] has no
     /// `Launch` of its own, so nothing else can name the host.
     last_connect_title: Option<String>,
+    /// How far a takeover's field was up in the last frame drawn, 0 with none. The next
+    /// phase of a connect starts from it.
+    field_up: f64,
     /// The wake card, as the shared slot holds it. [`Self::send_cmd`] raises the slot with
     /// the `Wake`, so input is gated in the same press.
     wake: Option<WakeStatus>,
@@ -380,8 +423,9 @@ pub(crate) struct Shell {
     /// Full surface of the last layout, insets included. A backdrop paints here,
     /// not in the safe rect, or it seams at the cutout edge.
     last_full: (f32, f32),
-    /// Design-unit scale of the last frame. Touch slop and drag ticks grow with it.
-    last_k: f64,
+    /// Design-unit scale of the last frame. Touch slop, drag ticks and the overlay's cache
+    /// budget grow with it.
+    pub(crate) last_k: f64,
     /// Finger state. The stream overlay resets it while the ring owns the pointer.
     pub(crate) touch: Touch,
     pub(crate) gpu_cache_bytes: usize,
@@ -389,6 +433,9 @@ pub(crate) struct Shell {
     last_frame: Option<Instant>,
     /// Last menu, pointer, key or text input — the idle clock ([`crate::console::IDLE_AFTER`]).
     last_input: Instant,
+    /// An input method's text in progress for the open field ([`Self::preedit`]). Non-empty,
+    /// the input method owns the keys.
+    preedit: String,
     /// The last frame's ink, motion and inset: what the next frame follows on from, what
     /// input between frames reads, and what a host's chrome over a stream draws in.
     pub(crate) ui: crate::theme::Frame,
@@ -412,7 +459,7 @@ impl Shell {
             None => {
                 #[cfg(any(target_os = "linux", windows))]
                 {
-                    Arc::new(crate::store::FileSettingsStore)
+                    Arc::new(crate::store::FileSettingsStore::new())
                 }
                 #[cfg(not(any(target_os = "linux", windows)))]
                 {
@@ -454,9 +501,12 @@ impl Shell {
                 tv: opts.tv,
                 spatial: opts.spatial,
                 fallback_ui: opts.fallback_ui,
+                hides: opts.hides,
                 pyrowave_ok: opts.pyrowave_ok,
                 av1_ok: opts.av1_ok,
+                hdr_no_headroom: opts.hdr_no_headroom,
                 name: opts.device_name,
+                code: opts.device_code,
                 version: opts.version.unwrap_or_else(|| crate::VERSION.into()),
             },
             hosts: Vec::new(),
@@ -470,6 +520,7 @@ impl Shell {
             locked: None,
             profiles: crate::screens::profiles::ProfileBook::new(opts.profiles),
             last_connect_title: None,
+            field_up: 0.0,
             wake: None,
             speed: None,
             speed_view: overlays::SpeedView::default(),
@@ -489,6 +540,7 @@ impl Shell {
             t0: Instant::now(),
             last_frame: None,
             last_input: Instant::now(),
+            preedit: String::new(),
             ui: crate::theme::Frame::default(),
             #[cfg(test)]
             fake_clock: None,
@@ -546,10 +598,21 @@ impl Shell {
         self.touch = touch;
     }
 
-    /// Host session edge. `Connecting` is a no-op: the shell already showed
-    /// the takeover when it raised Launch.
+    /// A session's phase. A stream plays from its first frame until it ends or fails; the end
+    /// nudges the binary. `Connecting` needs nothing: the shell showed the takeover when it
+    /// raised Launch.
     pub(crate) fn session_phase(&mut self, phase: pf_client_core::console::SessionPhase) {
         use pf_client_core::console::SessionPhase;
+        match phase {
+            SessionPhase::Streaming | SessionPhase::Reconnecting(_) => {
+                self.console.set_streaming(true)
+            }
+            SessionPhase::Ended(_) | SessionPhase::Failed(_) => {
+                self.console.set_streaming(false);
+                self.bus.nudge();
+            }
+            SessionPhase::Connecting | SessionPhase::AwaitingApproval => {}
+        }
         match phase {
             SessionPhase::Connecting => {}
             SessionPhase::AwaitingApproval => self.session_awaiting_approval(),
@@ -601,16 +664,14 @@ impl Shell {
     /// What a screen reader should speak for the focused row. `None` while a takeover owns
     /// the input, or on a screen that names no focus.
     /// `&mut` only to hand `Ctx` the settings it wants by `&mut`; nothing on this
-    /// path writes them. A host polls this once per frame, so cloning the settings
-    /// to get an `&self` here would be ~9 string allocations per frame on a still
-    /// screen — the per-frame-work-that-changes-nothing shape this shell has
-    /// already paid to remove once.
+    /// path writes them. A host polls this once per frame, so an `&self` that cloned
+    /// the settings would allocate their strings every frame of a still screen.
     pub(crate) fn focus_announcement(&mut self) -> Option<String> {
         if self.in_stream || self.takeover().is_some() {
             return None;
         }
         if self.strip_focus && self.stack.len() == 1 {
-            return Some(format!("{} tab", self.tab.name()));
+            return Some(self.tab.announcement().into());
         }
         let (ctx, screen) = self.ctx_and_top();
         screen.view().announcement(&ctx)
@@ -634,9 +695,23 @@ impl Shell {
     }
 
     /// The console is covering a live stream — a launch hold — and wants the
-    /// pad as menu events, masked off the wire.
+    /// pad as menu events, masked off the wire. A hold on this device covers none.
     pub(crate) fn holds_stream(&self) -> bool {
-        self.connect.launching().is_some()
+        self.connect.launching().is_some_and(|l| !l.local)
+    }
+
+    /// A title plays on this device and the console has let go: no frame, no pad.
+    pub(crate) fn playing_here(&self) -> bool {
+        self.connect.playing_here().is_some_and(|p| !p.card)
+    }
+
+    /// Focus left or came back. Only while a title plays here does it matter: back after
+    /// leaving puts the card up, and leaving again takes it down.
+    pub(crate) fn focus(&mut self, gained: bool) {
+        if let Some(p) = self.connect.playing_here_mut() {
+            p.card = gained && (p.left || p.card);
+            p.left = !gained;
+        }
     }
 
     /// No input for [`crate::console::IDLE_AFTER`].
@@ -670,13 +745,19 @@ impl Shell {
         });
     }
 
-    fn sync(&mut self) {
+    /// What the service reported since the last frame, taken into the shell. A host that
+    /// draws no frame (a title playing here) calls it on its own.
+    pub(crate) fn sync(&mut self) {
         self.backdrop.sync(&self.settings);
         self.sync_hosts();
         if let Some(text) = self.console.take_notice() {
             self.show_toast(text);
         }
+        if let Some(code) = self.console.take_device_code() {
+            self.device.code = Some(code);
+        }
         self.feed_top();
+        self.apply_hides();
         self.sync_pair();
         self.open_first_paired_library();
         self.sync_wake();
@@ -685,16 +766,19 @@ impl Shell {
         self.collect_profiles();
         self.collect_pictures();
         self.home_shelf();
+        self.games_follow_pick();
+        self.hold_once_listed();
         self.tick_launch();
         self.tick_downloads();
         self.settle_focus();
     }
 
-    /// While the shelf on top shows a live download and no launch hold polls already, re-read
-    /// `/status` every [`DOWNLOADS_POLL`] so its tile's percentage moves.
+    /// While the shelf on top shows a live download and no launch hold or watch polls already,
+    /// re-read `/status` every [`DOWNLOADS_POLL`] so its tile's percentage moves.
     fn tick_downloads(&mut self) {
         let t = self.t();
-        if self.holds_stream() || t - self.downloads_polled < DOWNLOADS_POLL {
+        let polls = matches!(self.connect, Connect::Launching(_) | Connect::Watching(_));
+        if polls || t - self.downloads_polled < DOWNLOADS_POLL {
             return;
         }
         if !self.library.any_live_download() {
@@ -711,29 +795,32 @@ impl Shell {
         });
     }
 
-    /// The row's order is a setting too: re-arrange when either the list or it moves.
+    /// The row's order is a setting too: re-arrange when either the list or it moves. The
+    /// stored order is copied only when it moved.
     fn sync_hosts(&mut self) {
+        let extra = &self.settings.extra;
         let order = (
-            self.settings
-                .extra
-                .get(crate::screens::home::HOST_SORT_KEY)
-                .cloned(),
-            self.settings
-                .extra
-                .get(crate::screens::home::HOST_GROUPING_KEY)
-                .cloned(),
+            extra.get(crate::screens::home::HOST_SORT_KEY),
+            extra.get(crate::screens::home::HOST_GROUPING_KEY),
         );
-        if self.console.hosts_gen() != self.hosts_gen || order != self.hosts_order {
+        let moved = order != (self.hosts_order.0.as_ref(), self.hosts_order.1.as_ref());
+        if self.console.hosts_gen() != self.hosts_gen || moved {
+            self.hosts_order = (order.0.cloned(), order.1.cloned());
             (self.hosts, self.hosts_gen) = self.console.hosts_snapshot();
             crate::screens::home::arrange(&mut self.hosts, &self.settings);
-            self.hosts_order = order;
         }
     }
 
-    /// Feeds the top screen what the service reported: pad test, other players, licences.
-    /// The host's test mode follows the test screen, whatever took it off the top.
+    /// Feeds the top screen what the service reported: pad test, other devices, licences,
+    /// profiles and hidden titles.
+    /// The host's test mode follows the test screen or a recording shortcut, whatever took
+    /// it off the top.
     fn feed_top(&mut self) {
-        let testing = matches!(self.stack.last(), Some(Screen::InputTest(_))) && !self.in_stream;
+        let testing = match self.stack.last() {
+            Some(Screen::InputTest(_)) => true,
+            Some(Screen::ShortcutRow(r)) => r.recording(),
+            _ => false,
+        } && !self.in_stream;
         if testing != self.pad_testing {
             self.pad_testing = testing;
             self.bus.send(ConsoleCmd::PadTest { on: testing });
@@ -751,9 +838,18 @@ impl Shell {
         if let Some(Screen::Players(p)) = self.stack.last_mut() {
             p.others = self.console.other_devices();
         }
-        if let Some(Screen::Controls(c)) = self.stack.last_mut() {
+        if testing && matches!(self.stack.last(), Some(Screen::ShortcutRow(_))) {
+            if let Some(state) = self.console.take_pad_test() {
+                let mut fx = crate::screens::Outbox::default();
+                if let (mut ctx, Screen::ShortcutRow(r)) = self.ctx_and_top() {
+                    r.pad_test(&state, &mut ctx, &mut fx);
+                }
+                self.apply(fx);
+            }
+        }
+        if let Some(Screen::Shortcuts(p)) = self.stack.last_mut() {
             let devices = self.console.other_devices();
-            c.set_keyboard(devices.iter().any(|d| d.kind == "keyboard"));
+            p.set_keyboard(devices.iter().any(|d| d.kind == "keyboard"));
         }
         if let Some(Screen::Licenses(l)) = self.stack.last_mut() {
             if l.waiting() {
@@ -770,6 +866,41 @@ impl Shell {
                 }
             }
         }
+        if let Some(Screen::Library(l)) = self.stack.last_mut() {
+            let answer = (l.hidden_profile())
+                .and_then(|p| self.console.take_hidden_list(l.host_fp_hex(), p));
+            if let Some(answer) = answer {
+                l.set_hidden_list(answer);
+            }
+        }
+    }
+
+    /// What the host made of each hide or show: its line as a toast, and where it took one,
+    /// the title leaves that shelf or comes back to it, and leaves a hidden shelf it was on.
+    fn apply_hides(&mut self) {
+        for a in self.console.take_hide_answers() {
+            let kind = match a.done {
+                true => ToastKind::Success,
+                false => ToastKind::Error,
+            };
+            self.show_toast_kind(a.notice.clone(), kind);
+            let shelf = self.stack.iter_mut().rev().find_map(|s| match s {
+                Screen::Library(l) if l.host_fp_hex() == a.fp_hex => {
+                    (l.hidden_profile() == Some(a.profile.as_str())).then_some(l)
+                }
+                _ => None,
+            });
+            match (a.done, a.hidden, shelf) {
+                (false, _, Some(l)) => l.keep_hidden(&a.app_id),
+                (true, true, _) => drop(self.library.drop_title(&a.fp_hex, &a.app_id)),
+                (true, false, Some(l)) => {
+                    if let Some(game) = l.drop_hidden(&a.app_id) {
+                        self.library.put_title(&a.fp_hex, game);
+                    }
+                }
+                _ => {}
+            }
+        }
     }
 
     /// A pairing phase reaches the Pair screen on top only when that screen sent its request.
@@ -780,12 +911,11 @@ impl Shell {
         match &phase {
             PairPhase::Idle => {}
             PairPhase::Paired { key } => {
-                let name = self
-                    .hosts
-                    .iter()
-                    .find(|h| &h.key == key)
-                    .map_or_else(|| "the host".to_string(), |h| h.name.clone());
-                self.show_toast_kind(format!("Paired with {name}"), ToastKind::Success);
+                let toast = self.hosts.iter().find(|h| &h.key == key).map_or_else(
+                    || pf_l10n::console::console_pair_paired_unnamed().into(),
+                    |h| pf_l10n::client::pair_paired(&h.name),
+                );
+                self.show_toast_kind(toast, ToastKind::Success);
                 self.console.settle_pair(&req);
                 if top_is_ours {
                     self.apply_nav(Nav::Pop);
@@ -826,11 +956,6 @@ impl Shell {
                 self.wake = None;
                 if let Some(Some(intent)) = intent {
                     self.start_connect(intent);
-                    // Wake takeover was already full-screen; skip the connect
-                    // fade so home does not flash through.
-                    if let Some(c) = self.connect.card_mut() {
-                        c.appear = 1.0;
-                    }
                 }
             }
         }
@@ -851,9 +976,12 @@ impl Shell {
         }
     }
 
-    /// Fetch the games under the Hosts row once it rests on a host. Lives here: a screen
-    /// cannot send while it draws.
+    /// Fetch the games under the Hosts row once it rests on a host and no connect is up.
+    /// Lives here: a screen cannot send while it draws.
     fn home_shelf(&mut self) {
+        if self.dialing() {
+            return;
+        }
         let Some(Screen::Home(home)) = self.stack.last_mut() else {
             return;
         };
@@ -864,6 +992,29 @@ impl Shell {
         home.set_shelf(crate::screens::library::LibraryScreen::embedded(&host));
         self.send_cmd(ConsoleCmd::fetch_library(&host));
         self.ask_profiles(&host);
+    }
+
+    /// A Games root whose card now remembers another profile is that profile's shelf.
+    fn games_follow_pick(&mut self) {
+        if self.dialing() {
+            return;
+        }
+        let [Screen::Library(l)] = self.stack.as_slice() else {
+            return;
+        };
+        let Some(host) = self.hosts.iter().find(|h| h.key == l.host_key()) else {
+            return;
+        };
+        if !l.shelf_of(host) {
+            let host = host.clone();
+            let root = self.shelf_root(&host);
+            self.stack[0] = root;
+        }
+    }
+
+    /// A connect or a stream is up: the shelf under it stays the one the hold flies from.
+    fn dialing(&self) -> bool {
+        self.in_stream || self.connect.takeover().is_some()
     }
 
     /// This pairing is what turned its host into the default one. False for a second or
@@ -984,15 +1135,16 @@ impl Shell {
                 Screen::Settings(crate::screens::settings::SettingsScreen::new(&*self.store))
             })),
             Tab::Games => {
-                let Some(host) = self.games_host() else {
+                let Some(host) = self.games_host().cloned() else {
                     self.parked[tab.index()] = parked;
                     return None;
                 };
-                // The shared list is one host's: a root whose host is not the last fetched
-                // would show another host's games.
-                let mine = self.library.req().host == host.fp_hex;
+                // The shared list is one host's: a root whose host is not the last fetched,
+                // or whose card now remembers another profile, would show other games.
+                let mine = self.library.req().host == host.fp_hex
+                    && self.games_key.as_deref() == Some(host.key.as_str());
                 match parked {
-                    Some(root) if mine && self.games_key.as_deref() == Some(host.key.as_str()) => {
+                    Some(root) if mine && root.shelf().is_none_or(|l| l.shelf_of(&host)) => {
                         Some(root)
                     }
                     _ => Some(self.shelf_root(&host)),
@@ -1074,7 +1226,7 @@ impl Shell {
 
     /// The host Games shows: the one focused on Hosts when it is paired, else the first
     /// paired one.
-    fn games_host(&self) -> Option<HostRow> {
+    fn games_host(&self) -> Option<&HostRow> {
         let home = self
             .stack
             .first()
@@ -1089,7 +1241,6 @@ impl Shell {
             .and_then(|k| self.hosts.iter().find(|h| h.key == k))
             .filter(usable)
             .or_else(|| self.hosts.iter().find(usable))
-            .cloned()
     }
 
     /// A fresh shelf for `host`, its fetch sent.
@@ -1222,10 +1373,38 @@ impl Shell {
     }
 
     /// A menu event while takeover `t` owns the input. B drops every card; the launch
-    /// hold before its dial lands and the connect card also cancel the dial. After the
-    /// dial lands, A or B on the launch hold shows the stream.
+    /// hold before its dial lands and the connect card also cancel the dial. A dropped
+    /// connect takes its re-ask along, so the next connect may ask again. After the dial
+    /// lands, A or B on the launch hold shows the stream. A hold on this device dialed
+    /// nothing and cancels nothing: B takes its screen down and the launch is still watched;
+    /// once it gave up, A or B leaves it. The card over a title playing here has one action,
+    /// End game.
     fn takeover_menu(&mut self, t: Takeover, ev: MenuEvent) -> Option<MenuPulse> {
+        // A hold on this device: whether it gave up.
+        let here = (self.connect.launching())
+            .filter(|l| l.local)
+            .map(|l| l.failed.is_some());
         match (t, ev) {
+            (Takeover::Launching, MenuEvent::Back) if here == Some(false) => {
+                if let Connect::Launching(l) = std::mem::take(&mut self.connect) {
+                    self.connect = Connect::Watching(l);
+                }
+            }
+            (Takeover::Launching, MenuEvent::Confirm | MenuEvent::Back) if here == Some(true) => {
+                self.connect = Connect::Idle;
+            }
+            (Takeover::Launching, _) if here.is_some() => return None,
+            (Takeover::PlayingHere, MenuEvent::Confirm) => {
+                let p = self.connect.playing_here().filter(|p| p.card)?;
+                let end = ConsoleCmd::EndGame {
+                    addr: p.hold.host.addr.clone(),
+                    mgmt: p.hold.host.mgmt,
+                    fp_hex: p.hold.host.fp_hex.clone(),
+                    app_id: p.hold.host.id.clone(),
+                    title: p.hold.title.clone(),
+                };
+                self.bus.send(end);
+            }
             (Takeover::Launching, MenuEvent::Confirm | MenuEvent::Back)
                 if self.connect.launching().is_some_and(|l| l.connected) =>
             {
@@ -1235,11 +1414,13 @@ impl Shell {
             // never sends one. Hosts handle a dial that lands after the cancel.
             (Takeover::Launching | Takeover::Connecting, MenuEvent::Back) => {
                 self.connect = Connect::Idle;
+                self.reask = Reask::None;
                 self.actions.push_back(OverlayAction::CancelConnect);
             }
             // Nothing has dialed yet: no cancel to send.
             (Takeover::Asking | Takeover::SeatWait, MenuEvent::Back) => {
                 self.connect = Connect::Idle;
+                self.reask = Reask::None;
             }
             (Takeover::Wake, MenuEvent::Back) => {
                 self.bus.send(ConsoleCmd::CancelWake);
@@ -1279,14 +1460,32 @@ impl Shell {
         };
         // A takeover swallows every pointer event: clicking through a connect card onto
         // the library would start a second session. Right button is its B.
+        let here = self.connect.launching().is_some_and(|l| l.local);
         match self.takeover() {
+            // A hold on this device: the right button is its B, a press its A.
+            Some(Takeover::Launching) if here => {
+                if p.kind == PointerKind::Back {
+                    self.takeover_menu(Takeover::Launching, MenuEvent::Back);
+                } else if p.press() {
+                    self.takeover_menu(Takeover::Launching, MenuEvent::Confirm);
+                }
+                return true;
+            }
+            // The card's End game takes a click on its hint, never one anywhere.
+            Some(Takeover::PlayingHere) => {
+                let on_end = (self.hint_rects.iter())
+                    .any(|(key, r)| *key == crate::glyphs::HintKey::Confirm && p.hits(*r));
+                if p.press() && on_end {
+                    self.handle_menu(MenuEvent::Confirm);
+                }
+                return true;
+            }
             Some(Takeover::Launching) => {
                 let connected = self.connect.launching().is_some_and(|l| l.connected);
                 if connected && (p.press() || p.kind == PointerKind::Back) {
                     self.reveal_stream();
                 } else if !connected && p.kind == PointerKind::Back {
-                    self.connect = Connect::Idle;
-                    self.actions.push_back(OverlayAction::CancelConnect);
+                    self.takeover_menu(Takeover::Launching, MenuEvent::Back);
                 }
                 return true;
             }
@@ -1397,11 +1596,15 @@ impl Shell {
 
     /// Keyboard fallback. Arrows and Enter/Esc are menu events; Space confirms and Y/X
     /// mirror Secondary/Tertiary (suppressed while editing — those keys are text).
-    /// `shift` only affects Tab.
+    /// `shift` only affects Tab. While an input method composes, every key is its own: a
+    /// backend that still delivers Backspace or Return then is not editing the field.
     pub(crate) fn key(&mut self, key: crate::input::Key, shift: bool, repeat: bool) -> bool {
         use crate::input::Key as S;
         self.last_input = Instant::now();
         self.input_source = Some(crate::console::InputSource::Keys);
+        if self.editing() && !self.preedit.is_empty() {
+            return true;
+        }
         if self.editing() {
             let (mut ctx, top) = self.ctx_and_top();
             if top.view_mut().edit_key(key, &mut ctx) {
@@ -1432,10 +1635,22 @@ impl Shell {
         true
     }
 
+    /// Committed text for the open field. It replaces any text in progress.
     pub(crate) fn text_input(&mut self, text: &str) {
         self.last_input = Instant::now();
+        self.preedit.clear();
         if let Some(top) = self.stack.last_mut() {
             top.view_mut().text_input(text);
+        }
+    }
+
+    /// An input method's text in progress, replacing the last: drawn in the open field and
+    /// kept out of its value. Empty ends the composition. A password field never shows one.
+    pub(crate) fn preedit(&mut self, text: &str) {
+        self.last_input = Instant::now();
+        self.preedit.clear();
+        if self.edit_field().is_some_and(|f| !f.secure) {
+            self.preedit.push_str(text);
         }
     }
 
@@ -1521,10 +1736,8 @@ impl Shell {
         let ceiling = crate::screens::settings::rows::bitrate_ceiling_kbps(self.device.platform);
         self.settings.bitrate_kbps = kbps.min(ceiling);
         self.store.save(&self.settings);
-        format!(
-            "{} Mb/s set as the default",
-            self.settings.bitrate_kbps / 1_000
-        )
+        let rate = pf_l10n::common::common_mbits(self.settings.bitrate_kbps / 1_000);
+        pf_l10n::client::speedtest_applied_default(rate)
     }
 
     fn apply(&mut self, fx: Outbox) {
@@ -1632,10 +1845,10 @@ impl Shell {
     }
 
     /// Back on the tab strip. The same button backs out of every screen, so exit is a
-    /// question, not a press. Where the app cannot quit the press does nothing, and a TV
+    /// question, not a press. Where the device cannot quit the press does nothing, and a TV
     /// remote's Menu is the system's (`at_root`).
     fn ask_exit(&mut self) -> Option<MenuPulse> {
-        if !self.device.platform.can_quit() {
+        if !self.device.can_quit() {
             return Some(MenuPulse::Boundary);
         }
         let exit = crate::screens::prompt::PromptScreen::exit();
@@ -1788,6 +2001,7 @@ fn stand_in_games() -> Vec<crate::library::LibraryGame> {
         running: i == 1,
         endable: false,
         install: None,
+        overrides: None,
     };
     let stores = ["steam", "lutris", "gog", "epic", "custom", "heroic"];
     let mut out: Vec<_> = (0..12)

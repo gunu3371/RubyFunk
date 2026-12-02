@@ -8,8 +8,9 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
- * The reachability sweep behind the online pips. A device that moved from Wi-Fi to Ethernet
- * probed only the address the old browse had resolved, and read a live host as dead.
+ * The reachability sweep behind the online pips. A host is probed at its saved address, then the
+ * live advert's and the addresses it left, so a host that moved from Wi-Fi to Ethernet still
+ * reads as live.
  */
 class PresenceTest {
     private val fp = "ab".repeat(32)
@@ -72,6 +73,23 @@ class PresenceTest {
     fun a_host_saved_by_address_is_asked_only_there() {
         val typed = KnownHost("192.168.1.9", 9777, "Desk", "", paired = false, id = "typed", prevAddresses = listOf("10.0.0.5"))
         assertEquals(listOf(HostAddr("192.168.1.9", 9777)), Presence.candidates(typed, advert("192.168.1.20")))
+    }
+
+    /** A kept address is the only one asked: no advert, no address the host left. */
+    @Test
+    fun a_kept_address_is_asked_alone() {
+        val kept = desk.copy(keepAddress = true, prevAddresses = listOf("100.64.0.7"))
+        assertEquals(listOf(HostAddr("192.168.1.9", 9777)), Presence.candidates(kept, advert("192.168.1.20")))
+        val asked = mutableListOf<String>()
+        val up = Presence.sweep(listOf(kept), liveFor = { advert("192.168.1.20") }) { addr, _ ->
+            asked += addr
+            fp.takeIf { addr != "192.168.1.9" }
+        }
+        assertNull(up["desk"])
+        assertEquals(listOf("192.168.1.9"), asked)
+        asked.clear()
+        assertFalse(Presence.probeSelf(kept, advert("192.168.1.20")) { addr, _ -> asked += addr; null })
+        assertEquals(listOf("192.168.1.9"), asked)
     }
 
     /**

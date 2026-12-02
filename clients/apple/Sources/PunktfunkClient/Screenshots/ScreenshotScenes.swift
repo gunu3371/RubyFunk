@@ -33,6 +33,10 @@ enum ShotScenes {
             ShotScene(name: "03-pair", orientation: .natural, colorScheme: .dark) {
                 AnyView(ShotPair())
             },
+            // A locked profile's PIN prompt, with the line a wrong shape leaves.
+            ShotScene(name: "03b-unlock-pin", orientation: .natural, colorScheme: .dark) {
+                AnyView(ShotUnlockPin())
+            },
             ShotScene(name: "04-trust", orientation: .landscape, colorScheme: .dark) {
                 AnyView(ShotTrust())
             },
@@ -152,6 +156,10 @@ enum ShotScenes {
         })
         #endif
         #if os(tvOS)
+        // The PIN pad with three digits in, as dots.
+        scenes.append(ShotScene(name: "03c-unlock-pin-typed", orientation: .natural, colorScheme: .dark) {
+            AnyView(ShotUnlockPin(typed: 3))
+        })
         // The TV's tab bar: the hosts, and the Library tab on the mock catalog.
         scenes.append(ShotScene(name: "20-tv-hosts-tab", orientation: .natural, colorScheme: .dark) {
             AnyView(ShotTVTabs(tab: .hosts))
@@ -238,6 +246,30 @@ enum ShotScenes {
             AnyView(ShotTVCustomizeMoved())
         })
         #endif
+        #if os(iOS) || os(tvOS)
+        // Hide for me: a title's menu with its entry, a shelf that offers the hidden titles,
+        // those titles, and a shelf without the action.
+        scenes.append(ShotScene(name: "15g-library-hide-menu", orientation: .natural, colorScheme: .dark) {
+            AnyView(ShotHideForMe(opensMenu: true))
+        })
+        scenes.append(ShotScene(name: "15h-library-hidden-entry", orientation: .natural, colorScheme: .dark) {
+            #if os(iOS)
+            AnyView(ShotHideForMe(opensCustomize: true))
+            #else
+            AnyView(ShotHideForMe())
+            #endif
+        })
+        scenes.append(ShotScene(name: "15j-library-no-hide", orientation: .natural, colorScheme: .dark) {
+            AnyView(ShotHideForMe(hides: false))
+        })
+        scenes.append(ShotScene(name: "15i-library-hidden", orientation: .natural, colorScheme: .dark) {
+            AnyView(NavigationStack {
+                HiddenTitlesView(
+                    host: ShotMock.host, profile: ShotHideForMe.kid, artLoader: ShotPosterArt.source,
+                    onShown: { _ in }, shotHidden: Array(ShotMock.games.prefix(3)))
+            })
+        })
+        #endif
         return scenes
     }
 }
@@ -279,9 +311,9 @@ enum ShotMock {
 
     private static var presetsInstalled = false
 
-    /// A populated saved-host grid: the most-recent host bound to a preset (its chip), a second
-    /// paired machine, and one asleep box we hold a MAC for (so its card offers Wake-on-LAN). OS
-    /// chains give every tile its real vendor mark instead of a letter monogram.
+    /// A populated saved-host grid: the most-recent host bound to a preset (its chip), other paired
+    /// machines, and quiet boxes we hold a MAC for (so their cards offer Wake-on-LAN). OS chains
+    /// give every tile its real vendor mark instead of a letter monogram.
     ///
     /// No PINNED host+preset card: it renders a second tile for the SAME host, which is the
     /// feature working as designed but reads as a duplicate to anyone meeting the app in a store
@@ -326,7 +358,7 @@ enum ShotMock {
     /// reachable set above), "Workshop" stays quiet so the grid shows an asleep machine, and one
     /// genuinely new host populates the "On this network" section.
     ///
-    /// A live browse made the shot non-deterministic AND leaked whatever was on the capturing
+    /// A live browse would make the shot non-deterministic AND put whatever is on the capturing
     /// machine's LAN into the App Store listing.
     static func discovery() -> HostDiscovery {
         let discovery = HostDiscovery()
@@ -355,8 +387,7 @@ enum ShotMock {
         pinnedSHA256: fingerprint, osChain: "windows/11")
 
     /// What the pairing sheet calls THIS device. Taken from the platform, not from
-    /// `UIDevice.current.name` — on a capture simulator that is the harness's own throwaway name
-    /// (`pf-shot-iphone-6.9` went out on the store listing that way).
+    /// `UIDevice.current.name` — on a capture simulator that is the harness's own throwaway name.
     static var clientDeviceName: String {
         #if os(tvOS)
         "Apple TV"
@@ -381,7 +412,7 @@ enum ShotMock {
     static let fingerprint = hostFingerprint(0)
 
     /// Distinct per host — `StoredHost.matches` prefers a fingerprint comparison, so sharing one
-    /// across the mock grid made a single advert light up every card.
+    /// across the mock grid would make a single advert light up every card.
     static func hostFingerprint(_ seed: Int) -> Data {
         Data((0..<32).map { UInt8((($0 &* 37) &+ 0x1d &+ (seed &* 91)) & 0xff) })
     }
@@ -420,7 +451,6 @@ private struct ShotHome: View {
             store: store, model: model, discovery: discovery,
             showAddHost: .constant(false), pairingTarget: .constant(nil),
             speedTestTarget: .constant(nil), libraryTarget: .constant(nil),
-            showSettings: .constant(false),
             connect: { _, _ in }, connectDiscovered: { _ in },
             onPaired: { _, _ in }, onLaunchTitle: { _, _ in }, onConnectShelf: { _ in },
             wake: { _ in })
@@ -429,7 +459,8 @@ private struct ShotHome: View {
 }
 
 #if os(iOS) || os(visionOS)
-/// Hosts and Library as ContentView's tabs: a tab bar on iPhone, a sidebar-able bar on iPad.
+/// Hosts, Library and Settings as ContentView's tabs: a tab bar on iPhone, a sidebar-able bar
+/// on iPad. Settings opens on Display.
 struct ShotTouchTabs<Hosts: View, Library: View>: View {
     let selection: TouchTab
     @ViewBuilder let hosts: Hosts
@@ -438,18 +469,25 @@ struct ShotTouchTabs<Hosts: View, Library: View>: View {
     var body: some View {
         if #available(iOS 18, *) {
             TabView(selection: .constant(selection)) {
-                Tab("Hosts", systemImage: "desktopcomputer", value: TouchTab.hosts) { hosts }
-                Tab("Library", systemImage: "square.grid.2x2", value: TouchTab.library) { library }
+                Tab(String(localized: L10n.hostsTab), systemImage: "desktopcomputer", value: TouchTab.hosts) { hosts }
+                Tab(String(localized: L10n.hostsTabLibrary), systemImage: "square.grid.2x2", value: TouchTab.library) { library }
+                Tab(String(localized: L10n.hostsTabSettings), systemImage: "gearshape", value: TouchTab.settings) {
+                    SettingsView(initialCategory: .display)
+                }
+                Tab(value: TouchTab.search, role: .search) { Color.clear }
             }
             .tabViewStyle(.sidebarAdaptable)
         } else {
             TabView(selection: .constant(selection)) {
                 hosts
-                    .tabItem { Label("Hosts", systemImage: "desktopcomputer") }
+                    .tabItem { Label(L10n.hostsTab, systemImage: "desktopcomputer") }
                     .tag(TouchTab.hosts)
                 library
-                    .tabItem { Label("Library", systemImage: "square.grid.2x2") }
+                    .tabItem { Label(L10n.hostsTabLibrary, systemImage: "square.grid.2x2") }
                     .tag(TouchTab.library)
+                SettingsView(initialCategory: .display)
+                    .tabItem { Label(L10n.hostsTabSettings, systemImage: "gearshape") }
+                    .tag(TouchTab.settings)
             }
         }
     }
@@ -471,10 +509,10 @@ private struct ShotTVTabs: View {
                 .tabItem { TouchTab.hostsLabel }
                 .tag(TouchTab.hosts)
             ShotLibraryFilter()
-                .tabItem { Label("Library", systemImage: "square.grid.2x2") }
+                .tabItem { Label(L10n.hostsTabLibrary, systemImage: "square.grid.2x2") }
                 .tag(TouchTab.library)
             NavigationStack { settings }
-                .tabItem { Label("Settings", systemImage: "gearshape") }
+                .tabItem { Label(L10n.hostsTabSettings, systemImage: "gearshape") }
                 .tag(TouchTab.settings)
         }
         .onAppear { ShotMock.installPresets() }
@@ -510,8 +548,7 @@ private struct ShotTVCards: View {
             ForEach(Array(ShotMock.games.prefix(4))) { game in
                 Button {} label: {
                     GameCard(
-                        game: game, artLoader: ShotPosterArt.source, caption: "2 hr ago",
-                        host: ShotMock.pageStore.hosts[0])
+                        game: game, artLoader: ShotPosterArt.source, caption: "2 hr ago")
                 }
                 .buttonStyle(TVCardButtonStyle())
                 .frame(width: 220)
@@ -664,7 +701,7 @@ private struct ShotConsole: View {
     @StateObject private var model = SessionModel()
     @StateObject private var discovery = ShotMock.discovery()
     @StateObject private var waker = HostWaker()
-    /// Mounted once the scene has turned: a console built before the rotation kept its
+    /// Mounted once the scene has turned: a console built before the rotation keeps its
     /// portrait width.
     @State private var mounted = false
 
@@ -744,11 +781,9 @@ private struct ShotSettings: View {
         #if os(macOS)
         ShotMacSettingsWindow()
         #elseif os(iOS) || os(visionOS)
-        // SettingsView owns its NavigationSplitView (sidebar + detail) and Done button, so it is
-        // rendered directly — a wrapping NavigationStack would nest a split view in a stack. Open
-        // on Display rather than the bare category list: resolution, frame rate, bitrate, HDR and
-        // codec are what someone reads a streaming app's settings shot to find out.
-        SettingsView(initialCategory: .display)
+        // The Settings tab, on Display rather than the bare category list: resolution, frame
+        // rate, bitrate, HDR and codec are what a streaming app's settings shot is read for.
+        ShotTouchTabs(selection: .settings) { Color.clear } library: { Color.clear }
         #else
         NavigationStack { SettingsView() }
         #endif
@@ -815,9 +850,8 @@ private struct ShotPair: View {
         #if os(iOS) || os(visionOS)
         // PRESENT it, don't rebuild it. `PairSheet` is a bottom sheet on iOS — it carries its own
         // `.presentationDetents([.medium, .large])` and the system's Liquid Glass background, both
-        // of which only exist inside a real `.sheet`. Composed into a ZStack instead (what this
-        // scene used to do), the detents were inert, the grouped Form stretched to the full height
-        // of the screen, and the capture was a thin strip of content over a huge black void.
+        // of which only exist inside a real `.sheet`. In a ZStack the detents are inert and the
+        // grouped Form stretches to the full height of the screen.
         ShotHome()
             .sheet(isPresented: .constant(true)) {
                 // Pinned to one detent. The sheet ships `[.medium, .large]` so it can grow over
@@ -829,10 +863,43 @@ private struct ShotPair: View {
         // tvOS pushes the ceremony as a full screen (HomeView's `navigationDestination`).
         NavigationStack { sheet }
         #else
-        // macOS: the window-modal sheet the app presents. It is a window of its own, which the
-        // driver's capture of the window's rect takes in.
+        // macOS: the window-modal sheet the app presents. It is a window of its own, which
+        // `MacSelfCapture` puts in the shot.
         ShotHome().sheet(isPresented: .constant(true)) { sheet }
         #endif
+    }
+}
+
+// MARK: - Unlock (a locked profile's PIN)
+
+private struct ShotUnlockPin: View {
+    /// Digits on the TV's pad; with none, the line a wrong shape leaves.
+    var typed = 0
+
+    /// The TV holds no key, so its switch stays signed in.
+    private var switchTitle: String {
+        #if os(tvOS)
+        String(localized: L10n.unlockStaySignedIn)
+        #else
+        L10n.unlockWithBiometry(method: Biometry.faceID.name)
+        #endif
+    }
+
+    private var sheet: some View {
+        let ask = UnlockAsk(
+            hostName: ShotMock.host.displayName, profileName: "Mia", pin: true,
+            error: typed == 0 ? ProfileUnlock.PinProblem.shape.line : nil,
+            switchTitle: switchTitle) { _ in }
+        #if os(tvOS)
+        return UnlockPromptView(ask: ask, shotTyped: typed)
+        #else
+        return UnlockPromptView(ask: ask)
+        #endif
+    }
+
+    /// Presented as the app presents it: a sheet over the hosts.
+    var body: some View {
+        ShotHome().sheet(isPresented: .constant(true)) { sheet }
     }
 }
 
@@ -845,7 +912,7 @@ private struct ShotTrust: View {
                 .blur(radius: 32)
                 .overlay(Color.black.opacity(0.45))
             TrustCardView(
-                fingerprint: ShotMock.fingerprint, hostName: "Battlestation",
+                fingerprint: ShotMock.fingerprint,
                 onCancel: {}, onTrust: {}, onPairInstead: {})
         }
     }
@@ -897,7 +964,7 @@ private struct ShotHUD: View {
     let width: Int
     let height: Int
 
-    /// 812.4 Mb/s at 5120×1440@240: the bitrate scales with pixel rate at this density.
+    /// 812.2 Mb/s at 5120×1440@240: the bitrate scales with pixel rate at this density.
     private static let bitsPerPixelFrame = 0.459
 
     /// The display's max refresh rate. `PUNKTFUNK_SHOT_FPS` overrides it: a Simulator reports

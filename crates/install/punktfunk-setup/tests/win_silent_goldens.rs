@@ -55,13 +55,13 @@ fn transcript(
         web_password: None,
         subst: Subst::default(),
     };
-    let outcome =
-        silent::run(&exec, facts, artifact, uninstall, args, &Env::default()).map_err(|f| f.0);
+    let env = Env::of(&[("COMPUTERNAME", "PUNKT-PC")]);
+    let outcome = silent::run(&exec, facts, artifact, uninstall, args, &env).map_err(|f| f.0);
     let text = buf.borrow().clone();
     (outcome, text)
 }
 
-// The fielded spawn, dry: the subcommand lines the runner smoke (WP3.3) will assert on.
+// The fielded spawn, dry: the subcommand lines the smoke in `windows-host.yml` asserts on.
 #[test]
 fn golden_silent_fresh_is_the_updater_spawn() {
     let (outcome, text) = transcript(&fresh(), Artifact::Host, false, &args(&UPDATER_ARGS), true);
@@ -84,13 +84,14 @@ fn golden_silent_public_warns_and_never_touches_the_profile() {
     );
     assert_eq!(outcome, Ok(()));
     golden("win-silent-public", &text);
-    assert!(text.contains("!! network 'Netzwerk 2' is set to Public"));
+    assert!(text.contains("!! Network 'Netzwerk 2' is set to Public"));
     assert!(!text.contains("would set network"));
     assert!(!text.contains("--allow-public-network=on"));
 }
 
-// The troubleshooting docs' exact reconfigure line, on an installed box: the explicit task
-// reaches the plan, the deselect removes the tray key, and /DIR is ignored with a warning.
+// The reconfigure form `windows-host.mdx` documents (`/MERGETASKS` with bare and `!` names),
+// on an installed box: the explicit task reaches the plan, the deselect removes the tray key,
+// and /DIR is ignored with a warning.
 #[test]
 fn golden_silent_mergetasks_reconfigures_an_upgrade() {
     let (outcome, text) = transcript(

@@ -4,7 +4,7 @@ use crate::screens::Screen;
 use crate::theme::{contrast, over};
 use art::{
     art_cache_size, decode_poster, decode_poster_off_thread, placeholder_face, ART_CACHE_H,
-    ART_CACHE_W,
+    ART_CACHE_W, DECODE_QUEUE,
 };
 use skia_safe::{Color4f, Point};
 
@@ -65,6 +65,7 @@ fn live_shelf() -> (LibraryScreen, LibraryShared) {
                 running: false,
                 endable: false,
                 install: None,
+                overrides: None,
             })
             .collect(),
     );
@@ -116,6 +117,11 @@ fn a_search_keeps_only_the_matching_titles() {
     assert_eq!(titles.len(), 4, "{titles:?}");
     assert!(titles.iter().all(|t| t.to_lowercase().contains('a')));
     assert!(!s.no_match());
+
+    // A full-width query finds what its ASCII twin finds.
+    let (mut s, _library) = live_shelf();
+    s.set_query("Ａ");
+    assert_eq!(s.len(), 4);
 
     let (mut s, _library) = live_shelf();
     s.set_query("xyz");
@@ -337,7 +343,7 @@ fn up_reaches_the_pills_from_the_grids_top_row_only() {
         library_view: LibraryView::Grid.id().to_string(),
         ..Default::default()
     };
-    // No test draws a frame; navigation reads this.
+    // This test draws no frame; navigation reads the last drawn column count.
     s.grid_cols_last = Some(3);
     press(&mut s, &library, &mut settings, down());
     assert_eq!(s.view_mode, LibraryView::Grid);
@@ -520,6 +526,43 @@ fn a_loading_list_keeps_focus_on_the_desktops_row() {
     assert_eq!(s.zone, Zone::Chip(0));
 }
 
+/// Favorites takes the grid's order, then the titles a band keeps out of the grid in catalog
+/// order.
+#[test]
+fn favorites_follow_the_grid_then_the_banded_titles() {
+    crate::screens::settings::tests::fake_home();
+    let library = LibraryShared::default();
+    let mut list = games(&[
+        ("Steam", None),
+        ("Zed", None),
+        ("Alpha", None),
+        ("Mid", None),
+    ]);
+    list[0].launcher = true;
+    library.set_games(&library.req(), list);
+    let mut s = LibraryScreen::new(&host());
+    s.sync(&library);
+    let mut settings = pf_client_core::trust::Settings {
+        library_sort: "title".into(),
+        ..Default::default()
+    };
+    for id in ["g0", "g1", "g2"] {
+        crate::library::toggle_favorite(&mut settings, &s.host.fp_hex, id);
+    }
+    s.adopt_settings(&Ctx::test(&mut settings, &library));
+    let (bands, _) = s.bands(&Ctx::test(&mut settings, &library));
+    let favorites = (bands.iter())
+        .find(|b| b.section == crate::library::Section::Favorites)
+        .expect("a favorites band");
+    let titles: Vec<&str> = (favorites.items.iter())
+        .map(|it| match it {
+            games::Item::Game(i) => s.games[*i].title.as_str(),
+            _ => "",
+        })
+        .collect();
+    assert_eq!(titles, ["Alpha", "Zed", "Steam"]);
+}
+
 /// A band holds its titles out of the grid only while it shows; Recently played is
 /// newest first and skips what was never played.
 #[test]
@@ -622,23 +665,26 @@ fn a_plain_shelf_offers_no_pills_until_its_field_shows() {
 fn waiting_shelf() -> LibraryScreen {
     let mut s = LibraryScreen::new(&host());
     s.phase = LibraryPhase::Ready;
-    s.games = (0..6)
-        .map(|i| LibraryGame {
-            id: format!("g{i}"),
-            title: format!("Game {i}"),
-            store: "steam".into(),
-            launcher: false,
-            icon: String::new(),
-            platform: None,
-            developer: None,
-            year: None,
-            genres: Vec::new(),
-            stats: None,
-            running: false,
-            endable: false,
-            install: None,
-        })
-        .collect();
+    s.games = std::sync::Arc::new(
+        (0..6)
+            .map(|i| LibraryGame {
+                id: format!("g{i}"),
+                title: format!("Game {i}"),
+                store: "steam".into(),
+                launcher: false,
+                icon: String::new(),
+                platform: None,
+                developer: None,
+                year: None,
+                genres: Vec::new(),
+                stats: None,
+                running: false,
+                endable: false,
+                install: None,
+                overrides: None,
+            })
+            .collect(),
+    );
     s.recollate();
     s
 }
@@ -753,7 +799,8 @@ fn a_cached_poster_is_bounded_by_the_size_it_is_drawn_at() {
     }
 }
 
-/// 8-col clamp × ~3 visible rows; 6 is generous. `k` is height/800, so row count is stable.
+/// 8 columns at 16:9 × ~3 visible rows; 6 is generous. `k` is height/800, so the row count
+/// is stable.
 const SCREENFUL: usize = 8 * 6;
 
 /// What one screen of covers plus the render targets holds at `k`, bytes.
@@ -781,11 +828,31 @@ fn a_screenful_of_covers_fits_the_gpu_budget() {
     }
 }
 
+/// The desktop overlay keeps its slots out of the budget and grows it with the surface: a 4K
+/// screenful of the largest art fits, and 1080p keeps the budget it had.
+#[test]
+fn a_4k_screenful_of_covers_fits_the_grown_budget() {
+    use crate::shell::{gpu_cache_budget, DEFAULT_GPU_CACHE_BYTES as BASE};
+    let k = 2160.0 / 800.0;
+    let (w, h) = art_cache_size((1000, 1500), k);
+    let covers = w as usize * h as usize * 4 * 4 / 3 * SCREENFUL;
+    let budget = gpu_cache_budget(BASE, k);
+    assert!(
+        covers < budget,
+        "{} MB of covers over {} MB",
+        covers >> 20,
+        budget >> 20
+    );
+    assert_eq!(gpu_cache_budget(BASE, 1.35), BASE);
+    assert_eq!(gpu_cache_budget(BASE, 0.75), BASE);
+    assert_eq!(gpu_cache_budget(BASE, 3.0), 4 * BASE);
+}
+
 /// The floor a memory-tight host may pass, pinned to what 1080p actually needs.
 ///
-/// A television is `k` 1.35, and this is the number a TV client copies instead of
-/// guessing a fraction of the desktop default — a guess that put webOS on 64 MB,
-/// under the working set, re-decoding covers on the render thread every frame.
+/// A television is `k` 1.35. A TV client should copy this number, not a fraction of the
+/// desktop default: a cache under the working set re-decodes covers on the render thread
+/// every frame.
 #[test]
 fn the_gpu_budget_floor_covers_a_1080p_screenful() {
     for src in [(600, 900), (1000, 1500)] {
@@ -814,8 +881,7 @@ fn never_drawn_posters_are_evicted_before_merely_old_ones() {
     assert!(dropped.contains(&"g9".to_string()));
 }
 
-/// Platform-less Steam collates as store: `[None, None]` is one collection, `[Some, None]` two.
-/// 200 titles in the grid, the desktop tile's band above them.
+/// 200 titles in the grid, the desktop tile leading them.
 fn long_grid() -> (
     LibraryScreen,
     LibraryShared,
@@ -892,6 +958,43 @@ fn a_long_grid_draws_only_the_rows_in_view() {
     let drawn = grid_frames(&mut s, &library, &mut settings, 90, "grid-end");
     assert_eq!(drawn.last(), Some(&200), "the last title in view");
     assert!(drawn.len() < 40, "{drawn:?}");
+}
+
+/// The covers asked for from the frames' stamps are the ones a look at every title finds.
+#[test]
+fn the_stamps_ask_for_what_every_title_would() {
+    let (mut s, library, mut settings) = long_grid();
+    grid_frames(&mut s, &library, &mut settings, 10, "stamps-top");
+    s.cursor = 120;
+    s.seat_grid_col();
+    grid_frames(&mut s, &library, &mut settings, 2, "stamps-mid");
+    s.keep_cover("g7");
+    let stamped = s.art_wanted();
+    assert!(stamped.contains(&"g7".to_string()), "{stamped:?}");
+    s.stamps_from = u64::MAX;
+    assert_eq!(stamped, s.art_wanted());
+
+    // A title that starts leads the list, so every index moves. The frames after the re-sort
+    // ask for the same covers as the full look, the ones with stamps from before it included.
+    library.set_running(&[pf_client_core::library::RunningGame {
+        app_id: Some("g150".into()),
+        title: String::new(),
+        state: "running".into(),
+        awaiting_window: false,
+        session_id: None,
+        endable: false,
+        plane: String::new(),
+        outcome: None,
+    }]);
+    s.sync(&library);
+    assert!(s.stamps_from > s.frame, "the re-sort restarted the stamps");
+    for after in 1..=4 {
+        grid_frames(&mut s, &library, &mut settings, 1, "stamps-resort");
+        let stamped = s.art_wanted();
+        let from = std::mem::replace(&mut s.stamps_from, u64::MAX);
+        assert_eq!(stamped, s.art_wanted(), "frame {after} after the re-sort");
+        s.stamps_from = from;
+    }
 }
 
 /// Under Reduce Motion a jump lands at once, and the row it lands on is drawn in that frame:
@@ -974,6 +1077,7 @@ fn a_finger_pans_the_grid_until_the_pad_moves_focus() {
     assert!(!s.geom[focus].is_empty(), "focus {focus} back in view");
 }
 
+/// Platform-less Steam collates as store: `[None, None]` is one collection, `[Some, None]` two.
 fn games(spec: &[(&str, Option<&str>)]) -> Vec<LibraryGame> {
     spec.iter()
         .enumerate()
@@ -991,8 +1095,116 @@ fn games(spec: &[(&str, Option<&str>)]) -> Vec<LibraryGame> {
             running: false,
             endable: false,
             install: None,
+            overrides: None,
         })
         .collect()
+}
+
+/// A title hidden in place is no new list: the next title takes its cell, no entrance replays,
+/// and one shown again leaves focus where it is.
+#[test]
+fn a_hidden_title_hands_focus_to_its_neighbour() {
+    let (mut s, library) = live_shelf();
+    let mut settings = pf_client_core::trust::Settings {
+        library_view: LibraryView::Grid.id().to_string(),
+        ..Default::default()
+    };
+    s.grid_cols_last = Some(3);
+    press(&mut s, &library, &mut settings, down());
+    press(&mut s, &library, &mut settings, right());
+    assert_eq!(s.focused().map(|g| g.title.as_str()), Some("Alpha"));
+    let entrance = s.entrance_armed;
+    let host = library.req().host;
+    let alpha = library.drop_title(&host, "g1").expect("on the shelf");
+    s.sync(&library);
+    s.place_zone(&Ctx::test(&mut settings, &library));
+    assert_eq!((s.zone, s.cursor), (Zone::Grid, 1));
+    assert_eq!(s.focused().map(|g| g.title.as_str()), Some("Nimbus"));
+    assert_eq!(
+        s.entrance_armed, entrance,
+        "the shelf does not arrive again"
+    );
+
+    library.put_title(&host, alpha);
+    s.sync(&library);
+    assert_eq!(s.focused().map(|g| g.title.as_str()), Some("Nimbus"));
+}
+
+/// A band its last title leaves hands focus to the line that takes its place, not the top.
+#[test]
+fn an_emptied_band_hands_focus_down_not_up() {
+    let (mut s, library) = live_shelf();
+    let mut settings = pf_client_core::trust::Settings {
+        library_view: LibraryView::Grid.id().to_string(),
+        ..Default::default()
+    };
+    crate::library::toggle_favorite(&mut settings, &s.host.fp_hex, "g2");
+    s.grid_cols_last = Some(3);
+    press(&mut s, &library, &mut settings, down());
+    let Zone::Band { band, .. } = s.zone else {
+        panic!("Down from Desktops reaches Favorites: {:?}", s.zone);
+    };
+    let (bands, _) = s.bands(&Ctx::test(&mut settings, &library));
+    assert_eq!(bands[band].section, crate::library::Section::Favorites);
+    // A frame places the moved focus, as one always does before the host answers.
+    s.place_zone(&Ctx::test(&mut settings, &library));
+
+    library.drop_title(&library.req().host, "g2");
+    s.sync(&library);
+    s.place_zone(&Ctx::test(&mut settings, &library));
+    assert_eq!(s.zone, Zone::Grid, "the grid took the band's place");
+}
+
+/// A hidden shelf lists the host's answer; OK asks once to show the focused title, and once
+/// the host takes it the next one slides into its place.
+#[test]
+fn a_hidden_shelf_shows_a_title_again() {
+    crate::screens::settings::tests::fake_home();
+    let library = LibraryShared::default();
+    let mut s = LibraryScreen::hidden(&host(), "kid", "Kid");
+    s.sync(&library);
+    assert!(matches!(
+        s.fetch_hidden(),
+        Some(ConsoleCmd::FetchHidden { ref profile, .. }) if profile == "kid"
+    ));
+    let list = games(&[("Alpha", None), ("Bravo", None), ("Charlie", None)]);
+    s.set_hidden_list(crate::model::HiddenAnswer::Listed(list));
+    let mut settings = shelf_settings();
+    press(&mut s, &library, &mut settings, right());
+    assert_eq!(s.focused().map(|g| g.title.as_str()), Some("Bravo"));
+    let hints = s.hints(&Ctx::test(&mut settings, &library));
+    assert_eq!(hints[0].label, "Show for Kid");
+
+    let (_, fx) = press(&mut s, &library, &mut settings, MenuEvent::Confirm);
+    match fx.cmds.as_slice() {
+        [ConsoleCmd::SetHidden {
+            profile,
+            app_id,
+            hidden: false,
+            ..
+        }] => assert_eq!((profile.as_str(), app_id.as_str()), ("kid", "g1")),
+        other => panic!("one show, got {other:?}"),
+    }
+    let (pulse, fx) = press(&mut s, &library, &mut settings, MenuEvent::Confirm);
+    assert!(fx.cmds.is_empty(), "asked once until the host answers");
+    assert!(matches!(pulse, Some(MenuPulse::Boundary)));
+
+    let back = s.drop_hidden("g1").expect("listed");
+    assert_eq!(back.title, "Bravo");
+    assert_eq!(s.focused().map(|g| g.title.as_str()), Some("Charlie"));
+    let (_, fx) = press(&mut s, &library, &mut settings, MenuEvent::Secondary);
+    assert!(
+        matches!(fx.cmds.as_slice(), [ConsoleCmd::SetHidden { app_id, .. }] if app_id == "g2"),
+        "Y, as the legend says, shows the focused title too"
+    );
+    s.drop_hidden("g0");
+    s.drop_hidden("g2");
+    assert!(matches!(s.phase, LibraryPhase::Empty));
+    assert_eq!(
+        s.state_action(),
+        None,
+        "nothing to stream from an empty hidden shelf"
+    );
 }
 
 /// Covers already held do not push the decode-ahead further down the library.
@@ -1019,6 +1231,10 @@ fn decode_ahead_is_a_window_of_places() {
         s.art.insert(id, poster.clone());
     }
     assert_eq!(s.art_wanted(), Vec::<String>::new());
+    // A launch hold's cover is wanted wherever its tile sits.
+    let far = s.games[s.view[299]].id.clone();
+    s.keep_cover(&far);
+    assert_eq!(s.art_wanted().first(), Some(&far));
 }
 
 /// First list is always "fresh" on an empty screen; adopted art must survive that, not a later one.
@@ -1039,9 +1255,75 @@ fn handed_over_posters_survive_the_first_list_and_only_that_one() {
     s.sync(&library);
     assert_eq!(s.art.len(), 1, "the hand-over was wiped by the first list");
 
+    library.begin(&crate::model::RequestKey::new("bb"));
     library.set_games(&library.req(), games(&[("Rez", Some("PS2"))]));
     s.sync(&library);
-    assert!(s.art.is_empty(), "a different library kept the old covers");
+    assert!(
+        s.art.is_empty(),
+        "another host's library kept the old covers"
+    );
+    assert_eq!(s.cursor, 0, "another host's library starts at the front");
+}
+
+/// The same host's list again, with titles added and gone, is no new list: the focused title
+/// keeps the focus, its cover stays, and the shelf does not arrive again.
+#[test]
+fn a_refreshed_list_keeps_the_focused_title_and_the_covers() {
+    let (mut s, library) = plain_shelf();
+    let bravo = s.view.iter().position(|&i| s.games[i].title == "Bravo");
+    s.cursor = bravo.expect("Bravo is listed") as i32;
+    let poster = skia_safe::surfaces::raster_n32_premul((4, 6))
+        .expect("a raster surface")
+        .image_snapshot();
+    s.art.insert("g3".into(), poster);
+    let entrance = s.entrance_armed;
+
+    // Zeta (g0) leaves, Echo joins ahead of Bravo in every order.
+    let mut list = games(&[
+        ("Alpha", None),
+        ("Nimbus", None),
+        ("Bravo", None),
+        ("Kilo", None),
+        ("Delta", None),
+        ("Echo", None),
+    ]);
+    for (g, id) in list.iter_mut().zip(["g1", "g2", "g3", "g4", "g5", "g6"]) {
+        g.id = id.into();
+    }
+    library.set_games(&library.req(), list);
+    s.sync(&library);
+
+    assert_eq!(s.focused().map(|g| g.title.as_str()), Some("Bravo"));
+    assert!(
+        s.art.contains_key("g3"),
+        "the focused title's cover was dropped"
+    );
+    assert_eq!(s.entrance_armed, entrance, "the shelf arrived again");
+}
+
+/// A refresh that drops the focused title hands the focus to the title now in its place.
+#[test]
+fn a_title_gone_from_a_refresh_hands_focus_to_its_neighbour() {
+    let (mut s, library) = plain_shelf();
+    let nimbus = s.view.iter().position(|&i| s.games[i].title == "Nimbus");
+    let at = nimbus.expect("Nimbus is listed") as i32;
+    s.cursor = at;
+
+    let mut list = games(&[
+        ("Zeta", None),
+        ("Alpha", None),
+        ("Bravo", None),
+        ("Kilo", None),
+        ("Delta", None),
+    ]);
+    for (g, id) in list.iter_mut().zip(["g0", "g1", "g3", "g4", "g5"]) {
+        g.id = id.into();
+    }
+    library.set_games(&library.req(), list);
+    s.sync(&library);
+
+    assert_eq!(s.cursor, at, "the focus left its place");
+    assert!(s.focused().is_some_and(|g| g.title != "Nimbus"));
 }
 
 /// The tile is the host, not a title: Confirm streams it with no launch id, and Y
@@ -1148,6 +1430,27 @@ fn screens_on_one_host_share_a_cover() {
     second.sync(&library);
     assert!(second.art.contains_key("g0"), "shared, not decoded");
     assert!(!second.decoder.pending("g0"));
+}
+
+/// The decoder has room for [`DECODE_QUEUE`] covers and then none until some finish, so a
+/// scroll's covers wait behind a bounded queue and not behind every cover it passed.
+#[test]
+fn the_decoder_queue_is_bounded() {
+    let mut decoder = art::ArtDecoder::default();
+    let bytes: std::sync::Arc<[u8]> = poster_png(0).into();
+    assert_eq!(decoder.room(), DECODE_QUEUE);
+    for i in 0..DECODE_QUEUE {
+        decoder.want(format!("g{i}"), bytes.clone(), 1.0);
+    }
+    assert_eq!(decoder.room(), 0, "full");
+    decoder.want("over".into(), bytes, 1.0);
+    assert_eq!(decoder.room(), 0, "never negative");
+    assert_eq!(decoder.finished().len(), DECODE_QUEUE + 1);
+    assert_eq!(
+        decoder.room(),
+        DECODE_QUEUE,
+        "finished covers free their places"
+    );
 }
 
 /// A 2:3 poster, PNG-encoded: a two-hue gradient with a pale disc, colour from `seed`.
@@ -1259,6 +1562,7 @@ fn dump_library() {
                 running: i == 1,
                 endable: false,
                 install: None,
+                overrides: None,
             })
             .collect();
         for (i, hours) in [(2, 2), (3, 30), (5, 80)] {
@@ -1556,4 +1860,43 @@ fn the_plate_lands_on_a_band_item() {
         off.0.abs() < 1.0 && off.1.abs() < 1.0 && off.2.abs() < 1.0 && off.3.abs() < 1.0,
         "plate {plate:?} vs tile {item:?}: off by {off:?}"
     );
+}
+
+/// Once a move's glide lands, the grid rests: the offset and the focused card hold still. A
+/// reveal started from the moving offset aimed at the last frame's position and swapped
+/// between two offsets a fraction of a pixel apart, every frame, for as long as it showed.
+#[test]
+fn a_landed_grid_rests() {
+    let (mut s, library, mut settings) = long_grid();
+    let fonts = crate::theme::build_fonts().unwrap();
+    let mut surface = skia_safe::surfaces::raster_n32_premul((1280, 800)).unwrap();
+    let rect = Rect::from_xywh(0.0, 0.0, 1280.0, 800.0);
+    for step in 0..6 {
+        let mut fx = Outbox::default();
+        s.menu(
+            MenuEvent::Move(MenuDir::Down),
+            &mut Ctx::test(&mut settings, &library),
+            &mut fx,
+        );
+        let mut seen = Vec::new();
+        for f in 0..150 {
+            s.render(
+                surface.canvas(),
+                rect,
+                1.0,
+                1.0 / 60.0,
+                &fonts,
+                &mut Ctx::test(&mut settings, &library),
+            );
+            if f >= 120 {
+                let card = s.geom[s.cursor.max(0) as usize];
+                seen.push((s.grid.borrow().offset(Id::new(GRID, 0)), card));
+            }
+        }
+        assert!(
+            seen.iter().all(|f| *f == seen[0]),
+            "move {step} still moving after 2 s: {:?}",
+            &seen[..4]
+        );
+    }
 }

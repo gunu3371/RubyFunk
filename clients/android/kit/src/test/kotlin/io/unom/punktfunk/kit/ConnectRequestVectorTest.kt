@@ -26,6 +26,7 @@ class ConnectRequestVectorTest {
         width = getInt("width"),
         height = getInt("height"),
         refreshHz = getInt("refreshHz"),
+        refreshMilliHz = getInt("refreshMilliHz"),
         certPem = getString("certPem"),
         keyPem = getString("keyPem"),
         pinHex = getString("pinHex"),
@@ -55,6 +56,11 @@ class ConnectRequestVectorTest {
         profile = text("profile"),
         pyrowaveBppX100 = getInt("pyrowaveBppX100"),
         studioRange = getBoolean("studioRange"),
+        viewWidth = getInt("viewWidth"),
+        viewHeight = getInt("viewHeight"),
+        hostScreen = getString("hostScreen"),
+        displayWidthMm = getInt("displayWidthMm"),
+        displayHeightMm = getInt("displayHeightMm"),
     )
 
     /** One JSON value, whatever the key order or number spelling. */

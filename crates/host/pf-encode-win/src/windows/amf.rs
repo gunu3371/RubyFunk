@@ -6,10 +6,10 @@
 //! per driver, not vtable changes. Loads `amfrt64.dll` at runtime — no build feature. Missing or
 //! old runtime fails [`AmfEncoder::open`] and the session.
 //!
-//! Input is a same-device D3D11 texture in NV12, P010 or BGRA: the caller's own when it
+//! Input is a same-device D3D11 texture in NV12, P010, BGRA or FP16: the caller's own when it
 //! declared a ring depth, else a `CopySubresourceRegion` into [`Inner::ring`], then
-//! `CreateSurfaceFromDX11Native`. BGRA is converted by VCN, so no pass of ours runs on the 3D
-//! engine. No readback: Rgb10a2 or CPU frames fail open/submit. VCN does not encode 4:4:4.
+//! `CreateSurfaceFromDX11Native`. BGRA and FP16 are converted by VCN, so no pass of ours runs on
+//! the 3D engine. No readback: Rgb10a2 or CPU frames fail open/submit. VCN does not encode 4:4:4.
 //! Evidence: `design/native-amf-encoder.md`.
 
 use super::policy::{intra_refresh_period, intra_refresh_requested, ltr_test_force_at};
@@ -222,12 +222,11 @@ fn load_factory() -> std::result::Result<AmfLib, String> {
             tracing::warn!(
                 amf_version = %amf_version_str(version),
                 dll = %dll_desc,
-                "AMF runtime is older than the validated 1.4.36 baseline — accepted (the core \
-                 encode ABI is stable), but advanced features (LTR / intra-refresh recovery, AV1 \
-                 coded-size alignment, in-band HDR metadata) validated on 1.4.36 may be \
-                 unavailable on this driver and will degrade individually (see the per-property \
-                 logs below). Update to AMD Adrenalin 25.1.1+ for the fully-validated path \
-                 (Polaris/Vega drivers stay on 1.4.31 and only get the core path)."
+                "AMF runtime is older than the validated 1.4.36 — the core encode works, but LTR \
+                 and intra-refresh recovery, AV1 coded-size alignment and in-band HDR metadata \
+                 may be unavailable (the per-property logs below say which). Update to AMD \
+                 Adrenalin 25.1.1 or newer; Polaris and Vega drivers stay on 1.4.31 and only get \
+                 the core path"
             );
         }
         Ok(AmfLib { factory, version })
@@ -308,8 +307,8 @@ struct CodecProps {
     out_color_profile: &'static HSTRING,
     out_transfer: &'static HSTRING,
     out_primaries: &'static HSTRING,
-    /// Input colour, set for a BGRA input only: VCN converts it, and AMF's defaults for an
-    /// RGB input do not describe a desktop.
+    /// Input colour, set for an RGB input only: VCN converts it. A BGRA input sets all four, as
+    /// AMF's defaults for it do not describe a desktop; FP16 sets transfer and primaries alone.
     in_color_profile: &'static HSTRING,
     in_transfer: &'static HSTRING,
     in_primaries: &'static HSTRING,
@@ -505,8 +504,8 @@ fn ltr_disabled() -> bool {
     crate::knobs::get().no_amf_ltr != 0
 }
 
-/// Frames between LTR marks. Default `fps/2` (~0.5 s); [`NUM_LTR_SLOTS`] then covers ~1 s of
-/// recent references. `PUNKTFUNK_LTR_INTERVAL_FRAMES` overrides.
+/// Frames between LTR marks while the client sends no confirmations. Default `fps/2` (~0.5 s);
+/// [`NUM_LTR_SLOTS`] then covers ~1 s of recent references. `PUNKTFUNK_LTR_INTERVAL_FRAMES` overrides.
 fn ltr_mark_interval(fps: u32) -> i64 {
     super::policy::ltr_interval().unwrap_or_else(|| (fps.max(2) / 2).max(1) as i64)
 }
@@ -866,7 +865,7 @@ fn input_formats(input: PixelFormat) -> Option<(i32, DXGI_FORMAT)> {
 }
 
 /// Input texture ring depth. AMF keeps reading a slot until its AU is retrieved, so at most
-/// `RING - 1` frames may be in flight. `submit` drains before reuse. Shallow enough that
+/// `RING - 1` frames may be in flight. `submit` waits for a free slot. Shallow enough that
 /// back-pressure starts after a few frames, not after AMF's 16-deep input queue.
 const RING: usize = 6;
 
@@ -916,7 +915,9 @@ const QUERY_TIMEOUT_MS: i64 = 50;
 /// What the retrieve thread and the encode thread share: `(pts_ns, forced-IDR, recovery-anchor)`
 /// per submitted frame. The component is deliberately not in here: AMF documents `SubmitInput` and
 /// `QueryOutput` as a thread pair, so only the queue needs a lock, and it is never held across a
-/// `QueryOutput`. The extra `bool` is "the component has answered EOF since the last Drain".
+/// `QueryOutput`. The extra `bool` keeps the retrieve thread querying with nothing pending: a
+/// Drain still waits for its EOF, or owed AUs went stale. `flush` sets it before a Drain, clears
+/// it if the Drain is refused, and sets it again if AUs went stale; an EOF clears it.
 type OutQueue = AuQueue<(u64, bool, bool), bool>;
 
 /// The retrieve thread and its queue. The thread owns every `QueryOutput` on the component, so
@@ -945,8 +946,9 @@ impl Retrieve {
     }
 }
 
-/// Block in `QueryOutput` and hand finished AUs to the encode thread. `QueryOutput` is the only
-/// call this thread makes on `comp`; its clone drops when the loop exits.
+/// Block in `QueryOutput` and hand finished AUs to the encode thread. With no submit pending and
+/// the queue's flag ([`OutQueue`]) clear, the thread parks until `try_submit` or `flush` wakes it. `QueryOutput` is the
+/// only call this thread makes on `comp`; its clone drops when the loop exits.
 fn retrieve_loop(
     comp: Arc<Component>,
     output_data_type: &'static HSTRING,
@@ -960,6 +962,15 @@ fn retrieve_loop(
     // submit, or a runtime that took the timeout and ignores it. Unpaced, that spins a core.
     const POLL: std::time::Duration = std::time::Duration::from_millis(1);
     while !stop.load(Ordering::Acquire) {
+        let idle = {
+            let g = q.lock();
+            g.pending.is_empty() && !g.extra
+        };
+        // A wake between the check and the park leaves the token set, so the park returns at once.
+        if idle {
+            std::thread::park();
+            continue;
+        }
         let asked = std::time::Instant::now();
         let pace = || {
             if !blocking || asked.elapsed() < POLL {
@@ -991,10 +1002,10 @@ fn retrieve_loop(
                 );
             }
             // `flush` owns the queue across a drain; a clear here could land on a frame queued
-            // behind the Drain. EOF repeats on every call while the component sits drained and
-            // the loop only exits on `stop`, so pace it like NotReady.
+            // behind the Drain. EOF repeats on every call while the component sits drained, so
+            // pace it like NotReady until the loop parks.
             Ok(DrainOutcome::Eof) => {
-                q.lock().extra = true;
+                q.lock().extra = false;
                 pace();
             }
             // Without `QueryTimeout` the call is a poll, sampled at this interval.
@@ -1049,7 +1060,8 @@ struct Live {
     hdr_pushed: Option<pf_frame::HdrMeta>,
     /// Driver accepted intra-refresh — gates [`EncoderCaps::intra_refresh`].
     ir_active: bool,
-    /// Driver accepted LTR. Mutually exclusive with intra-refresh; LTR wins.
+    /// Driver accepted LTR. Mutually exclusive with intra-refresh; a requested intra-refresh
+    /// wins ([`AmfEncoder::ltr_wanted`]).
     ltr_active: bool,
     /// The driver keeps the slots a force leaves out (`LTRMode` 1): a mark awaiting the
     /// client's confirmation survives the forces before it.
@@ -1085,6 +1097,8 @@ pub struct AmfEncoder {
     ltr_mark_interval: i64,
     /// The newest frame the client confirmed, while the host holds confirmed references.
     reference_floor: Option<crate::Acked>,
+    /// What the client confirmed it decoded clean, whatever the link: the kept pair's marks.
+    confirmed: Option<crate::Acked>,
     /// `PUNKTFUNK_LTR_FORCE_AT=N`: self-trigger [`Encoder::invalidate_ref_frames`] at that index.
     ltr_test_force_at: Option<i64>,
     /// Refuse this frame after the LTR decision, as a failed surface creation would.
@@ -1143,7 +1157,7 @@ impl AmfEncoder {
             );
         }
         if ten_bit && codec == Codec::H264 {
-            bail!("native AMF: 10-bit is HEVC-only (H.264 High10 is not a VCN mode)");
+            bail!("native AMF: 10-bit is HEVC/AV1-only (H.264 High10 is not a VCN mode)");
         }
         // VCN does not encode 4:4:4. `can_encode_444` is already false; degrade, don't fail.
         if chroma.is_444() {
@@ -1168,6 +1182,7 @@ impl AmfEncoder {
             hdr_meta: None,
             ltr_mark_interval: ltr_mark_interval(fps),
             reference_floor: None,
+            confirmed: None,
             ltr_test_force_at: ltr_test_force_at(),
             #[cfg(test)]
             fail_submit_at: None,
@@ -1328,7 +1343,7 @@ impl AmfEncoder {
             }
             Codec::Av1 => {
                 // Never B-frames: VCN5 can grow them (H.264 already did on RDNA3+). A B-frame
-                // adds a frame of latency and breaks FIFO on the codec with no LTR/IR. Pre-VCN5
+                // adds a frame of latency and breaks the FIFO pairing of AUs to submits. Pre-VCN5
                 // rejects the names (no-op). HEVC has no B-frame property at all.
                 comp.set_prop(h!("Av1BPicturesPattern"), AmfVariant::from_i64(0), false)?;
                 comp.set_prop(
@@ -1378,7 +1393,7 @@ impl AmfEncoder {
         }
         // BT.709 (SDR, either depth) or BT.2020 PQ (HDR), at `full_range`. Keyed on colour, not
         // depth: 10-bit SDR is Main10 under BT.709. Required for HDR — missing PQ washes out; for
-        // SDR the set is best-effort (the 8-bit arm always was), so the fatal flag is `hdr`.
+        // SDR the set is best-effort, so the fatal flag is `hdr`.
         let profile = match (self.hdr, self.full_range) {
             (true, true) => COLOR_PROFILE_FULL_2020,
             (true, false) => COLOR_PROFILE_2020,
@@ -1650,11 +1665,14 @@ fn drain_one_output(
     }
     // SAFETY: an encoder output is host memory AMF has filled: `native` addresses `size`
     // initialized bytes until `buf` is released, and they are copied out before that.
-    let data = unsafe { std::slice::from_raw_parts(native.cast::<u8>(), size) }.to_vec();
-    Ok(DrainOutcome::Frame { data, key_prop })
+    let bytes = unsafe { std::slice::from_raw_parts(native.cast::<u8>(), size) };
+    Ok(DrainOutcome::Frame {
+        data: crate::au_pool::copied(bytes),
+        key_prop,
+    })
 }
 
-/// How long `submit` drains for a free input slot before declaring a wedge. Above one frame's
+/// How long `submit` waits for a free input slot before declaring a wedge. Above one frame's
 /// encode time, far under the session watchdog's ~2 s floor.
 const INPUT_DRAIN_BUDGET: std::time::Duration = std::time::Duration::from_millis(200);
 
@@ -1740,7 +1758,9 @@ impl AmfEncoder {
         } = if live.ltr_active {
             let interval = self.ltr_mark_interval;
             let (floor, keep) = (self.reference_floor, live.ltr_keep);
-            live.ltr.step(forced, cur_idx, interval, floor, keep, true)
+            let confirmed = self.confirmed.as_ref();
+            live.ltr
+                .step(forced, cur_idx, interval, confirmed, floor, keep, true)
         } else {
             LtrStep::default()
         };
@@ -1768,8 +1788,8 @@ impl AmfEncoder {
             }
         }
         // Bound in-flight below RING before reuse: AMF keeps reading a slot until its AU is
-        // retrieved. Drain finished AUs into `ready` rather than overwrite or treat INPUT_FULL as
-        // a wedge. No progress for the whole budget is a genuine wedge.
+        // retrieved. Wait for the retrieve thread to drain finished AUs into `ready` rather than
+        // overwrite or treat INPUT_FULL as a wedge. No progress for the whole budget is a wedge.
         // In place, the caller's declared depth is the bound; copying, it is our own ring.
         let cap = in_place.unwrap_or(RING);
         inner
@@ -1884,13 +1904,14 @@ impl AmfEncoder {
             .lock()
             .pending
             .push_back((captured.pts_ns, forced, recovery_anchor));
+        inner.retrieve.thread.wake();
         let mut r = inner.comp.submit_input(&surf);
         // AMF_INPUT_FULL is "busy, drain and retry", not a wedge. Re-submit the same surface.
         if r == sys::AMF_INPUT_FULL {
             let deadline = std::time::Instant::now() + INPUT_DRAIN_BUDGET;
             loop {
                 // The retrieve thread drains; this only re-offers the same surface until a
-                // slot opens, on the same budget the drain loop used to run on.
+                // slot opens, within `INPUT_DRAIN_BUDGET`.
                 std::thread::sleep(std::time::Duration::from_micros(250));
                 r = inner.comp.submit_input(&surf);
                 if r != sys::AMF_INPUT_FULL || std::time::Instant::now() >= deadline {
@@ -1970,6 +1991,10 @@ impl Encoder for AmfEncoder {
 
     fn set_reference_floor(&mut self, acked: Option<crate::Acked>) {
         self.reference_floor = acked;
+    }
+
+    fn note_confirmed(&mut self, acked: Option<crate::Acked>) {
+        self.confirmed = acked;
     }
 
     /// Withdraw anchor trust from every live LTR and drop a queued force
@@ -2115,7 +2140,7 @@ impl Encoder for AmfEncoder {
     }
 
     /// `TargetBitrate` via `GetProperty`. `None` before lazy open or on decline — caller keeps
-    /// the requested rate. Without this, ABR never learns `encoder_ceiling_kbps` on AMD.
+    /// the requested rate. Without this, the host never sees the rate a VCN ceiling clamped to.
     fn applied_bitrate_bps(&self) -> Option<u64> {
         let inner = self.inner.as_ref()?;
         inner
@@ -2166,16 +2191,19 @@ impl Encoder for AmfEncoder {
         let Some(inner) = self.inner.as_mut() else {
             return Ok(());
         };
-        // Drain = EOS; remaining AUs surface until AMF_EOF.
-        inner.retrieve.q.lock().extra = false;
+        // Drain = EOS; remaining AUs surface until AMF_EOF. Set before the Drain so its EOF
+        // cannot land first; a refused Drain owes no EOF.
+        inner.retrieve.q.lock().extra = true;
         let r = inner.comp.drain();
         if r != sys::AMF_OK {
+            inner.retrieve.q.lock().extra = false;
             tracing::debug!(
                 result = result_name(r),
                 amf_code = r,
                 "AMF Drain returned non-OK at flush"
             );
         }
+        inner.retrieve.thread.wake();
         // The owed AUs surface on the retrieve thread; wait for the last of them here so no
         // frame submitted after this can be paired with one, and for the EOF behind them: the
         // component refuses input until `QueryOutput` has answered it. Past the budget what is
@@ -2183,12 +2211,19 @@ impl Encoder for AmfEncoder {
         let deadline = std::time::Instant::now() + INPUT_DRAIN_BUDGET;
         let draining = |q: &OutQueue| {
             let g = q.lock();
-            !g.pending.is_empty() || (r == sys::AMF_OK && !g.extra)
+            !g.pending.is_empty() || g.extra
         };
         while draining(&inner.retrieve.q) && std::time::Instant::now() < deadline {
             std::thread::sleep(std::time::Duration::from_micros(250));
         }
-        let stale = std::mem::take(&mut inner.retrieve.q.lock().pending).len();
+        let stale = {
+            let mut g = inner.retrieve.q.lock();
+            let stale = std::mem::take(&mut g.pending).len();
+            // A stale AU that surfaces after all must meet an empty queue on an awake thread,
+            // which fails the queue, never pair with the next submit.
+            g.extra |= stale > 0;
+            stale
+        };
         if stale > 0 {
             tracing::warn!(stale, "AMF drain left frames without an AU");
         }

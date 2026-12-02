@@ -1,14 +1,18 @@
-//! PAM for a person's account: the password check, and the login helper's transaction.
+//! PAM for a person's account: the password check, and the login helper's PAM transaction.
 //!
-//! The check's stack is the `login` service's, which `punktfunk-seat@.service` runs its unit
-//! under (`PAMName=login`), so an account that stack would refuse to log in is refused here:
-//! `pam_authenticate` takes the password, `pam_acct_mgmt` a locked, expired or must-change
-//! account. The daemon never loads libpam: [`check`] runs its own binary as
-//! `punktfunk-seats pam-check <account>` ([`run_check`]), hands it the password on stdin and
-//! reads one code back, and kills it after [`CHECK_TIMEOUT`]. The child's environment is empty
-//! and its argv holds the account alone. Nothing is kept: each side holds the password in one
-//! wiped buffer for the length of the check. [`Login`] is the login helper's whole transaction
-//! (`super::login`), in that process only.
+//! **The check** uses the PAM stack of the `login` service. `punktfunk-seat@.service` runs its
+//! unit under the same stack (`PAMName=login`), so an account that this stack would refuse to
+//! log in is refused here too. `pam_authenticate` checks the password. `pam_acct_mgmt` refuses
+//! an account that is locked, expired, or must change its password.
+//!
+//! The daemon never loads libpam. [`check`] runs the daemon's own binary as
+//! `punktfunk-seats pam-check <account>` ([`run_check`]), hands it the password on stdin, reads
+//! one code back, and kills it after [`CHECK_TIMEOUT`]. The child's environment is empty and
+//! its argv holds only the account. Nothing is kept: each side holds the password in one wiped
+//! buffer for the length of the check.
+//!
+//! **[`Login`]** is the whole PAM transaction of the login helper (`super::login`). It runs in
+//! the helper's process only.
 #![allow(unsafe_code)]
 
 use crate::backend::BackendError;
@@ -54,6 +58,7 @@ const PAM_CONV_ERR: c_int = 19;
 const PAM_PROMPT_ECHO_OFF: c_int = 1;
 const PAM_ERROR_MSG: c_int = 3;
 const PAM_TEXT_INFO: c_int = 4;
+const PAM_RHOST: c_int = 4;
 #[cfg(target_os = "linux")]
 const PAM_CONV: c_int = 5;
 #[cfg(target_os = "linux")]
@@ -62,6 +67,11 @@ const PAM_ESTABLISH_CRED: c_int = 0x2;
 const PAM_DELETE_CRED: c_int = 0x4;
 /// Keeps the modules from printing to the daemon's journal.
 const PAM_SILENT: c_int = 0x8000;
+
+/// `PAM_RHOST` while the password is checked: the typist is on a device, not at the machine, so
+/// a module that waits for a finger (`pam_fprintd`) steps aside. Not `localhost`, which it reads
+/// as local; `.invalid` never resolves to an address.
+const REMOTE_HOST: &CStr = c"punktfunk.invalid";
 
 #[repr(C)]
 struct Message {
@@ -314,8 +324,14 @@ fn read_code(stdout: std::process::ChildStdout) -> String {
 /// `punktfunk-seats pam-check <account>`: reads the password from stdin, at most
 /// [`MAX_PASSWORD`] bytes and one more to see a longer one, checks it and prints the code. stdin
 /// is read through its own descriptor, past std's buffer, so the password is in one wiped buffer.
+/// Core dumps are off before it is read.
 pub fn run_check(account: &str) {
     crate::logging::to_stderr();
+    #[cfg(target_os = "linux")]
+    if let Err(error) = super::login::no_core_dumps() {
+        println!("{}", unavailable(&format!("turn core dumps off: {error}")));
+        return;
+    }
     let mut password = Zeroizing::new([0_u8; MAX_PASSWORD + 1]);
     let code = match read_password(&mut password[..]) {
         Ok(length) => judge(account, &password[..length]),
@@ -344,6 +360,48 @@ fn takes(password: &[u8]) -> bool {
     !password.is_empty() && password.len() <= MAX_PASSWORD && !password.contains(&0)
 }
 
+/// `pam_start` on `service` for `user`, then what both transactions set before
+/// `pam_authenticate`: `env` in PAM's environment and [`REMOTE_HOST`] as `PAM_RHOST`. A step
+/// that fails ends the transaction; the cause is for the journal.
+///
+/// # Safety
+/// `conversation.data` stays valid until the returned handle's `pam_end`.
+unsafe fn begin(
+    pam: &Pam,
+    service: &CStr,
+    user: &CStr,
+    conversation: &Conversation,
+    env: &[CString],
+) -> Result<*mut c_void, String> {
+    let mut handle = std::ptr::null_mut();
+    // SAFETY: `service` and `user` are NUL-ended and outlive the call; PAM copies `conversation`,
+    // whose `data` the caller keeps until `pam_end`; `handle` is the slot for the new handle.
+    let started =
+        unsafe { (pam.start)(service.as_ptr(), user.as_ptr(), conversation, &mut handle) };
+    if started != PAM_SUCCESS || handle.is_null() {
+        return Err(format!("pam_start answered {started}"));
+    }
+    // SAFETY: a live handle, and NUL-ended strings PAM copies.
+    let put = |pair: &CString| ("pam_putenv", unsafe { (pam.putenv)(handle, pair.as_ptr()) });
+    let remote = || {
+        let host = REMOTE_HOST.as_ptr().cast();
+        // SAFETY: as above.
+        let set = unsafe { (pam.set_item)(handle, PAM_RHOST, host) };
+        ("pam_set_item", set)
+    };
+    let failed = env
+        .iter()
+        .map(put)
+        .chain(std::iter::once_with(remote))
+        .find(|&(_, status)| status != PAM_SUCCESS);
+    if let Some((step, status)) = failed {
+        // SAFETY: the live handle, not used again.
+        unsafe { (pam.end)(handle, status) };
+        return Err(format!("{step} answered {status}"));
+    }
+    Ok(handle)
+}
+
 /// Runs the `login` stack for `account` with `password` in this process and answers the code.
 fn judge(account: &str, password: &[u8]) -> &'static str {
     if !takes(password) {
@@ -364,15 +422,12 @@ fn judge(account: &str, password: &[u8]) -> &'static str {
         converse,
         data: secret.as_mut_ptr().cast(),
     };
-    let mut handle = std::ptr::null_mut();
-    // SAFETY: `SERVICE` and `user` are NUL-ended and outlive the call; `conversation` and the
-    // buffer `data` points at outlive `pam_end` below; `handle` is the slot for the new handle.
-    let started =
-        unsafe { (pam.start)(SERVICE.as_ptr(), user.as_ptr(), &conversation, &mut handle) };
-    if started != PAM_SUCCESS {
-        return unavailable(&format!("pam_start answered {started}"));
-    }
-    // SAFETY: `handle` is the live handle `pam_start` returned, ended exactly once below.
+    // SAFETY: the buffer `data` points at outlives `pam_end` below.
+    let handle = match unsafe { begin(pam, SERVICE, &user, &conversation, &[]) } {
+        Ok(handle) => handle,
+        Err(cause) => return unavailable(&cause),
+    };
+    // SAFETY: `handle` is the live handle `begin` returned, ended exactly once below.
     let mut status = unsafe { (pam.authenticate)(handle, PAM_SILENT) };
     let checking_account = status == PAM_SUCCESS;
     if checking_account {
@@ -425,9 +480,9 @@ pub(super) enum Refusal {
 
 #[cfg(target_os = "linux")]
 impl Login {
-    /// `pam_start` on `service` for `account`, `env` in PAM's environment, then
-    /// `pam_authenticate` with `password` and `pam_acct_mgmt`. Any prompt for something other
-    /// than the password fails the conversation.
+    /// [`begin`] on `service` for `account` with `env`, then `pam_authenticate` with `password`
+    /// and `pam_acct_mgmt`. Any prompt for something other than the password fails the
+    /// conversation.
     pub(super) fn authenticate(
         service: &CStr,
         account: &str,
@@ -447,17 +502,9 @@ impl Login {
             converse,
             data: secret.as_mut_ptr().cast(),
         };
-        let mut handle = std::ptr::null_mut();
-        // SAFETY: `service` and `user` are NUL-ended and outlive the call; PAM copies
-        // `conversation`, whose `data` is the heap buffer `secret` owns, which `Login` keeps until
-        // `pam_end`; `handle` is the slot for the new handle.
-        let started =
-            unsafe { (pam.start)(service.as_ptr(), user.as_ptr(), &conversation, &mut handle) };
-        if started != PAM_SUCCESS || handle.is_null() {
-            return Err(Refusal::Unavailable(format!(
-                "pam_start answered {started}"
-            )));
-        }
+        // SAFETY: `data` is the heap buffer `secret` owns, which `Login` keeps until `pam_end`.
+        let handle = unsafe { begin(pam, service, &user, &conversation, env) }
+            .map_err(Refusal::Unavailable)?;
         let mut login = Self {
             pam,
             handle,
@@ -466,15 +513,7 @@ impl Login {
             open: false,
             secret,
         };
-        for pair in env {
-            // SAFETY: a live handle and a NUL-ended `NAME=value`, which PAM copies.
-            let put = unsafe { (pam.putenv)(login.handle, pair.as_ptr()) };
-            if put != PAM_SUCCESS {
-                login.status = put;
-                return Err(Refusal::Unavailable(format!("pam_putenv answered {put}")));
-            }
-        }
-        // SAFETY: the live handle `pam_start` returned.
+        // SAFETY: the live handle `begin` returned.
         let mut status = unsafe { (pam.authenticate)(login.handle, PAM_SILENT) };
         let checking_account = status == PAM_SUCCESS;
         if checking_account {
@@ -490,10 +529,17 @@ impl Login {
     }
 
     /// `pam_setcred` and `pam_open_session`, as systemd's `PAMName=` runs them: a failed
-    /// `setcred` is only logged. The password is wiped here, and a later prompt gets no answer.
+    /// `setcred` is only logged. `PAM_RHOST` is unset first, so `pam_systemd` registers a local
+    /// session. The password is wiped here, and a later prompt gets no answer.
     pub(super) fn open(&mut self) -> Result<(), String> {
         let (pam, handle) = (self.pam, self.handle);
-        // SAFETY: the live handle of an authenticated transaction.
+        // SAFETY: the live handle of an authenticated transaction; a null item unsets it.
+        let unset = unsafe { (pam.set_item)(handle, PAM_RHOST, std::ptr::null()) };
+        if unset != PAM_SUCCESS {
+            self.status = unset;
+            return Err(format!("pam_set_item answered {unset}"));
+        }
+        // SAFETY: as above.
         let established = unsafe { (pam.setcred)(handle, PAM_ESTABLISH_CRED | PAM_SILENT) };
         self.established = established == PAM_SUCCESS;
         if !self.established {
@@ -568,16 +614,27 @@ impl Drop for Login {
 /// What `code`, a check's answer, means for `account`, with the console's sentence. A code this
 /// doesn't know is a check that didn't run.
 fn refusal(account: &str, code: &str) -> Result<(), BackendError> {
-    let sentence = match code {
+    let (said, sentence) = match code {
         PASSED => return Ok(()),
-        WRONG => format!("That isn't {account}'s password."),
-        MUST_CHANGE => format!(
-            "{account}'s password has expired. Choose a new one at the machine, then try again."
+        WRONG => (
+            "credential_wrong",
+            format!("That isn't {account}'s password."),
         ),
-        LOCKED => format!("{account}'s account is locked or has expired."),
+        MUST_CHANGE => (
+            "credential_must_change",
+            format!(
+                "{account}'s password has expired. Choose a new one at the machine, then try again."
+            ),
+        ),
+        LOCKED => (
+            "account_locked",
+            format!("{account}'s account is locked or has expired."),
+        ),
         _ => return Err(unanswered(account, &format!("the check answered {code:?}"))),
     };
-    Err(BackendError::new(code, sentence))
+    Err(BackendError::new(code, sentence)
+        .said(said)
+        .param("account", account))
 }
 
 /// The check couldn't run; `cause` is for the journal.
@@ -593,6 +650,7 @@ fn unanswered(account: &str, cause: &str) -> BackendError {
         UNAVAILABLE,
         "Couldn't check the password: this machine's login service didn't answer.",
     )
+    .said("pam_unavailable")
 }
 
 #[cfg(test)]
@@ -664,6 +722,134 @@ pub(super) mod tests {
         assert_eq!(check("pw"), "pam_unavailable", "a check that can't start");
     }
 
+    thread_local! {
+        /// What the fake libpam of [`fake`] was asked on this thread, in order.
+        static CALLS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    fn record(call: String) {
+        CALLS.with(|calls| calls.borrow_mut().push(call));
+    }
+
+    fn calls() -> Vec<String> {
+        CALLS.with(|calls| std::mem::take(&mut *calls.borrow_mut()))
+    }
+
+    unsafe extern "C" fn fake_start(
+        _: *const c_char,
+        _: *const c_char,
+        _: *const Conversation,
+        handle: *mut *mut c_void,
+    ) -> c_int {
+        record("start".into());
+        // SAFETY: `begin` passes its slot; the fakes never read through the handle.
+        unsafe { *handle = std::ptr::NonNull::<c_void>::dangling().as_ptr() };
+        PAM_SUCCESS
+    }
+
+    unsafe extern "C" fn fake_set_item(_: *mut c_void, item: c_int, value: *const c_void) -> c_int {
+        let value = match (item, value.is_null()) {
+            (_, true) => "null".into(),
+            // SAFETY: a `PAM_RHOST` value is a NUL-ended string.
+            (PAM_RHOST, false) => unsafe { CStr::from_ptr(value.cast()) }
+                .to_string_lossy()
+                .into_owned(),
+            _ => "set".into(),
+        };
+        record(format!("set_item {item} {value}"));
+        PAM_SUCCESS
+    }
+
+    unsafe extern "C" fn fake_putenv(_: *mut c_void, pair: *const c_char) -> c_int {
+        // SAFETY: `begin` passes a NUL-ended `NAME=value`.
+        let pair = unsafe { CStr::from_ptr(pair) }.to_string_lossy();
+        record(format!("putenv {pair}"));
+        PAM_SUCCESS
+    }
+
+    unsafe extern "C" fn fake_envlist(_: *mut c_void) -> *mut *mut c_char {
+        std::ptr::null_mut()
+    }
+
+    macro_rules! fake_step {
+        ($($name:ident),*) => {$(
+            unsafe extern "C" fn $name(_: *mut c_void, _: c_int) -> c_int {
+                record(stringify!($name).into());
+                PAM_SUCCESS
+            }
+        )*};
+    }
+    fake_step!(
+        authenticate,
+        account,
+        setcred,
+        open_session,
+        close_session,
+        end
+    );
+
+    /// A libpam that records each call and answers success, on this test process's own symbols.
+    fn fake() -> &'static Pam {
+        Box::leak(Box::new(Pam {
+            _library: libloading::os::unix::Library::this().into(),
+            start: fake_start,
+            authenticate,
+            account,
+            setcred,
+            open_session,
+            close_session,
+            end,
+            set_item: fake_set_item,
+            putenv: fake_putenv,
+            envlist: fake_envlist,
+        }))
+    }
+
+    /// Both transactions tell the stack the password comes from elsewhere before any module
+    /// judges it, so a fingerprint or face module at the machine steps aside.
+    #[test]
+    fn the_stack_hears_a_remote_typist() {
+        let conversation = Conversation {
+            converse,
+            data: std::ptr::null_mut(),
+        };
+        let env = [CString::new("XDG_SESSION_TYPE=wayland").unwrap()];
+        // SAFETY: the fake keeps no pointer.
+        let begun = unsafe { begin(fake(), c"login", c"alice", &conversation, &env) };
+        assert!(begun.is_ok());
+        assert_eq!(
+            calls(),
+            [
+                "start",
+                "putenv XDG_SESSION_TYPE=wayland",
+                "set_item 4 punktfunk.invalid"
+            ]
+        );
+    }
+
+    /// The login helper's session opens with no remote host, so `pam_systemd` registers a local
+    /// one, as a display manager's.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_helper_s_session_opens_local() {
+        let mut login = Login {
+            pam: fake(),
+            handle: std::ptr::NonNull::<c_void>::dangling().as_ptr(),
+            status: PAM_SUCCESS,
+            established: false,
+            open: false,
+            secret: Zeroizing::new(vec![0]),
+        };
+        assert_eq!(login.open(), Ok(()));
+        drop(login);
+        let calls = calls();
+        assert_eq!(
+            calls[..3],
+            ["set_item 4 null", "setcred", "open_session"],
+            "{calls:?}"
+        );
+    }
+
     /// `script` as an executable file in a fresh directory, which the caller keeps.
     fn child(script: &str) -> (tempfile::TempDir, std::path::PathBuf) {
         use std::os::unix::fs::PermissionsExt as _;
@@ -727,10 +913,13 @@ pub(super) mod tests {
         assert!(status.unwrap().success(), "{program} {args:?}");
     }
 
-    /// Against the box's own `login` stack, in this process and through the `pam-check` child of
-    /// the built `punktfunk-seats`, which must agree: the right password passes, a wrong one is
-    /// refused with the wrong-password code, and a locked, an expired and a must-change account
-    /// are each refused. Makes and removes the account `pfpamcheck`, so it needs root.
+    /// Checks a password against the box's own `login` stack in two ways, which must agree: in this
+    /// process, and through the `pam-check` child of the built `punktfunk-seats`.
+    ///
+    /// The right password passes. A wrong one is refused with the wrong-password code. A locked
+    /// account, an expired account and an account that must change its password are each refused.
+    ///
+    /// It makes and removes the account `pfpamcheck`, so it needs root.
     #[test]
     #[ignore = "needs root, libpam, the login service and a built punktfunk-seats; makes the account pfpamcheck"]
     fn the_login_stack_decides() {

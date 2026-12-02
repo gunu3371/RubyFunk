@@ -6,7 +6,7 @@
 //! follower; PipeWire would schedule the group on any running driver on the box.
 //!
 //! `=stream`: the capture stream itself is the `Audio/Sink`. Same routing, but
-//! the group borrows a driver. One-release escape hatch.
+//! the group borrows a driver. Escape hatch.
 //!
 //! `=0`: follow the default sink's monitor. Coupled to hardware-default churn.
 //! Both sink modes advertise the session channel count, so a game can produce
@@ -208,7 +208,15 @@ pub struct PwAudioCapturer {
     negotiated_rate: Arc<AtomicU32>,
     /// Settings this capturer opened under; see [`AudioCapturer::reusable`].
     policy: OpenPolicy,
+    /// Chunks back to the capture callback for reuse ([`AudioCapturer::recycle`]).
+    spares: std::sync::mpsc::SyncSender<Vec<f32>>,
+    /// What the capture callback has to log ([`CapNote`]).
+    notes: Receiver<CapNote>,
 }
+
+/// Chunks the capturer holds for the capture callback to refill. A few cover the chunks in
+/// flight; past that a returned chunk is freed on the capturer's thread.
+const SPARE_CHUNKS: usize = 8;
 
 impl PwAudioCapturer {
     pub fn open(channels: u32, rate_hz: u32) -> Result<PwAudioCapturer> {
@@ -217,8 +225,8 @@ impl PwAudioCapturer {
 
     /// [`open`](Self::open) with a caller-chosen sink `node.name` so isolation
     /// can pin nested apps (`PULSE_SINK`) to the same node it captures.
-    /// Must keep the `punktfunk-speaker` prefix (claim-staleness and the
-    /// graph-driver diagnostic match on it). Ignored in monitor mode.
+    /// Must keep the `punktfunk-speaker` prefix (the claim's staleness rule
+    /// matches on it). Ignored in monitor mode.
     ///
     /// `tap` taps that sink's monitor without minting it: the sink belongs to
     /// the session this one joined. The tap still claims it, so the owner's
@@ -265,6 +273,13 @@ impl PwAudioCapturer {
             target,
         };
         let (tx, rx) = sync_channel::<Vec<f32>>(64);
+        let (spares, spares_rx) = sync_channel::<Vec<f32>>(SPARE_CHUNKS);
+        let (notes_tx, notes) = sync_channel::<CapNote>(8);
+        let ends = CapEnds {
+            tx,
+            spares: spares_rx,
+            notes: notes_tx,
+        };
         let (quit_tx, quit_rx) = pipewire::channel::channel::<Terminate>();
         let (host_tx, host_rx) = pipewire::channel::channel::<Option<String>>();
         let sink_name = nodes.sink.clone().or_else(|| nodes.target.clone());
@@ -280,7 +295,7 @@ impl PwAudioCapturer {
             Duration::from_secs(5),
             move |ready| {
                 if let Err(e) = pw_thread(
-                    tx,
+                    ends,
                     quit_rx,
                     host_rx,
                     channels,
@@ -318,7 +333,16 @@ impl PwAudioCapturer {
             active,
             negotiated_rate,
             policy,
+            spares,
+            notes,
         })
+    }
+
+    /// Logs what the capture callback reported since the last chunk.
+    fn log_notes(&self) {
+        while let Ok(note) = self.notes.try_recv() {
+            note.log();
+        }
     }
 }
 
@@ -342,12 +366,21 @@ impl AudioCapturer for PwAudioCapturer {
     }
 
     fn next_chunk_within(&mut self, budget: Duration) -> Result<Vec<f32>> {
+        self.log_notes();
         match self.chunks.recv_timeout(budget) {
             Ok(c) => Ok(c),
             // Quiet sink is not a failure — empty chunk keeps the capturer alive.
             // Only a dead capture thread is Err (caller reopens).
             Err(RecvTimeoutError::Timeout) => Ok(Vec::new()),
             Err(RecvTimeoutError::Disconnected) => Err(anyhow!("pipewire audio thread ended")),
+        }
+    }
+
+    /// The callback clears and refills it. An empty `Vec` from a timeout holds nothing to
+    /// reuse.
+    fn recycle(&mut self, chunk: Vec<f32>) {
+        if chunk.capacity() > 0 {
+            let _ = self.spares.try_send(chunk);
         }
     }
 
@@ -368,7 +401,11 @@ impl AudioCapturer for PwAudioCapturer {
     }
 
     fn drain(&mut self) {
-        while self.chunks.try_recv().is_ok() {}
+        while let Ok(chunk) = self.chunks.try_recv() {
+            self.recycle(chunk);
+        }
+        // A parked capturer's notes are about no session.
+        while self.notes.try_recv().is_ok() {}
         // After the backlog drain, so the producer never counts a drop against
         // a channel this call is still emptying.
         self.active.store(true, Ordering::Relaxed);
@@ -450,14 +487,37 @@ fn capture_quantum_frames(rate_hz: u32) -> u32 {
     ((CAPTURE_QUANTUM_FRAMES as u64 * rate_hz as u64 / SAMPLE_RATE as u64) as u32).max(1)
 }
 
+/// Graph quantum while an app in `host_bridge::POW2_QUANTUM_APPS` plays, in frames at
+/// 48 kHz. pipewire-pulse asks a client for audio once its `minreq` is missing: 256 frames
+/// for an SDL2 stream of 1024-frame buffers. At [`CAPTURE_QUANTUM_FRAMES`] that is 480
+/// frames every other cycle; at 256 it is every cycle, the rhythm a 128-frame card gives.
+const POW2_QUANTUM_FRAMES: u32 = 256;
+
+/// [`POW2_QUANTUM_FRAMES`] at `rate_hz`: the same 5.3 ms.
+fn pow2_quantum_frames(rate_hz: u32) -> u32 {
+    ((POW2_QUANTUM_FRAMES as u64 * rate_hz as u64 / SAMPLE_RATE as u64) as u32).max(1)
+}
+
+/// Carry `frames` as this stream's `node.force-quantum`; `0` clears it. The newest forced
+/// value in a driver group wins, so this overrides the null sink's own while it is set.
+fn force_stream_quantum(stream: &pipewire::stream::Stream, frames: u32) {
+    let mut props = pipewire::properties::PropertiesBox::new();
+    props.insert("node.force-quantum", frames.to_string());
+    // SAFETY: `stream` and `props` are live across the call, and this runs on the loop
+    // thread that owns the stream. PipeWire copies the dict.
+    unsafe {
+        pipewire::sys::pw_stream_update_properties(stream.as_raw_ptr(), props.dict().as_raw_ptr());
+    }
+}
+
 /// Consecutive callbacks that must agree on a new buffer size before it
 /// replaces the one gaps are scored against. Three rejects a boundary
 /// artefact and still adopts a genuine re-plan within ~15 ms.
 const QUANTUM_CONFIRM: u8 = 3;
 
 /// Confirms a new capture quantum only once it holds for [`QUANTUM_CONFIRM`] callbacks, so
-/// one short buffer can't move the gap threshold. Per open: a host runs for days, and a
-/// process-wide latch reported the first capture then never again.
+/// one short buffer can't move the gap threshold. Per open, not process-wide: a host runs
+/// for days, and every capture reports its own quantum.
 #[derive(Default)]
 struct QuantumTracker {
     /// Frames per callback, `0` until confirmed.
@@ -489,9 +549,13 @@ impl QuantumTracker {
     }
 }
 
-/// The capture stream's state, owned by its PipeWire listener.
+/// The capture stream's data-thread state: only `process` touches it. In the sink modes that
+/// is libpipewire's realtime data thread, while `state_changed` and `param_changed` run on
+/// the main loop, so those two reach it through [`CapEvents`] and never take `ud`.
 struct CapUd {
-    tx: std::sync::mpsc::SyncSender<Vec<f32>>,
+    ends: CapEnds,
+    /// A chunk a full channel bounced back, refilled next instead of freed here.
+    spare: Option<Vec<f32>>,
     channels: u32,
     stats: crate::capture_policy::CaptureStats,
     last_stats: std::time::Instant,
@@ -503,28 +567,139 @@ struct CapUd {
     /// Negotiated quantum; a gap is measured against this. Seeded with the ask; corrected
     /// on first data. A 1024-frame clamp is the deal we got, not a fault.
     quantum: Duration,
+    active: Arc<AtomicBool>,
+    events: Arc<CapEvents>,
+    /// The `events.epoch` this thread last acted on.
+    seen_epoch: u32,
+    /// Denominator for every frames↔time conversion. At 96 kHz a hardcoded 48 000 would
+    /// report every quantum as twice as long. `param_changed` stores the grant.
+    negotiated_rate: Arc<AtomicU32>,
+}
+
+/// The capture callback's ends of its channels to the [`PwAudioCapturer`].
+struct CapEnds {
+    /// Filled chunks.
+    tx: std::sync::mpsc::SyncSender<Vec<f32>>,
+    /// Chunks the capturer is done with, to refill.
+    spares: Receiver<Vec<f32>>,
+    /// Lines for the capturer's thread to log.
+    notes: std::sync::mpsc::SyncSender<CapNote>,
+}
+
+/// What the capture callback has to say, logged by the thread that reads the chunks: on the
+/// realtime data thread nothing formats or writes a log line. A full channel drops the note.
+enum CapNote {
+    /// The scheduling of the thread that runs the callback, once per open.
+    Sched {
+        policy: &'static str,
+        rt_priority: i32,
+        nice: i32,
+    },
+    /// The quantum at first data (`was` 0), or after the graph re-planned it; `want` is the ask.
+    Quantum {
+        was: usize,
+        frames: usize,
+        want: usize,
+        rate_hz: u32,
+    },
+    /// A finished vitals window, its length and the rate it was captured at.
+    Vitals(crate::capture_policy::CaptureStats, Duration, u32),
+}
+
+impl CapNote {
+    fn log(&self) {
+        match *self {
+            CapNote::Sched {
+                policy,
+                rt_priority,
+                nice,
+            } => tracing::info!(
+                policy,
+                rt_priority,
+                nice,
+                "audio capture callback scheduling"
+            ),
+            CapNote::Quantum {
+                was,
+                frames,
+                want,
+                rate_hz,
+            } => {
+                let negotiated_ms = format!("{:.1}", frames as f32 * 1000.0 / rate_hz as f32);
+                if was != 0 {
+                    // Moves the gap threshold under a reader comparing windows.
+                    tracing::info!(
+                        previous_frames = was,
+                        negotiated_frames = frames,
+                        negotiated_ms,
+                        "the audio graph re-planned our quantum mid-stream"
+                    );
+                } else if frames > want {
+                    // Asked vs granted. Stock `pipewire.conf` (1.4, 1.6) raises
+                    // `default.clock.min-quantum` to 1024 in a VM (`cpu.vm.name` set), so a 5 ms
+                    // ask becomes 21.3 ms.
+                    tracing::warn!(
+                        requested_frames = want,
+                        negotiated_frames = frames,
+                        negotiated_ms,
+                        "the audio graph refused our low-latency quantum — capture \
+                         arrives in bursts this size, and the client must buffer at \
+                         least that much to play them smoothly. On a VM this is \
+                         PipeWire's `default.clock.min-quantum = 1024` rule; check \
+                         `pw-metadata -n settings`"
+                    );
+                } else {
+                    tracing::info!(
+                        requested_frames = want,
+                        negotiated_frames = frames,
+                        "audio capture quantum negotiated"
+                    );
+                }
+            }
+            CapNote::Vitals(ref window, elapsed, rate_hz) => {
+                window.log_window(elapsed, rate_hz, None)
+            }
+        }
+    }
+}
+
+/// What the main-loop callbacks hand the data thread. Atomics only: the data thread takes
+/// no lock.
+#[derive(Default)]
+struct CapEvents {
+    /// Bumped on every state change; the data thread drops its cadence stamp when it moves.
+    epoch: AtomicU32,
+    /// Spans away from `Streaming` that ended since the data thread last looked, and their µs.
+    pauses: AtomicU64,
+    paused_us: AtomicU64,
+    /// The quantum this stream forces right now, `0` for none: what a first callback is
+    /// judged against instead of the ask.
+    forced_frames: AtomicU32,
+}
+
+/// The main-loop half of the capture stream, owned by `state_changed` and `param_changed`.
+struct CapWatch {
+    events: Arc<CapEvents>,
+    negotiated_rate: Arc<AtomicU32>,
     /// Current format, so a resume to the same one is not a real change.
     negotiated: Option<(pipewire::spa::param::audio::AudioFormat, u32, u32)>,
-    active: Arc<AtomicBool>,
     /// When the stream last left `Streaming`, so the span is charged to the window it
     /// stretched. `None` while streaming.
     paused_since: Option<std::time::Instant>,
-    /// Denominator for every frames↔time conversion. At 96 kHz a hardcoded 48 000 would
-    /// report every quantum as twice as long.
-    rate_hz: u32,
-    negotiated_rate: Arc<AtomicU32>,
 }
 
 impl CapUd {
     fn new(
-        tx: std::sync::mpsc::SyncSender<Vec<f32>>,
+        ends: CapEnds,
         channels: u32,
         rate_hz: u32,
         active: Arc<AtomicBool>,
         negotiated_rate: Arc<AtomicU32>,
+        events: Arc<CapEvents>,
     ) -> CapUd {
         CapUd {
-            tx,
+            ends,
+            spare: None,
             channels,
             stats: Default::default(),
             last_stats: std::time::Instant::now(),
@@ -534,11 +709,105 @@ impl CapUd {
             quantum: Duration::from_micros(
                 capture_quantum_frames(rate_hz) as u64 * 1_000_000 / rate_hz as u64,
             ),
-            negotiated: None,
             active,
-            paused_since: None,
-            rate_hz,
+            events,
+            seen_epoch: 0,
             negotiated_rate,
+        }
+    }
+
+    fn rate_hz(&self) -> u32 {
+        self.negotiated_rate.load(Ordering::Relaxed)
+    }
+
+    /// Score a callback's arrival, before any early return: a callback that ran empty still
+    /// ran, which is different from one that never ran. A state change since the last one
+    /// drops the stamp, and a pause that ended is charged to the window flushed after it.
+    fn on_callback(&mut self, now: std::time::Instant) {
+        let epoch = self.events.epoch.load(Ordering::Acquire);
+        if epoch != self.seen_epoch {
+            self.seen_epoch = epoch;
+            self.last_cb = None;
+        }
+        self.stats.pauses += self.events.pauses.swap(0, Ordering::Relaxed);
+        self.stats.paused_us += self.events.paused_us.swap(0, Ordering::Relaxed);
+        let since_last = self.last_cb.map(|t| now.duration_since(t));
+        self.last_cb = Some(now);
+        self.stats.observe_callback(since_last, self.quantum);
+        if !self.reported_sched {
+            self.reported_sched = true;
+            // The thread that actually runs this callback, once per open. The mainloop
+            // boost never reaches here.
+            let (policy, rt_priority, nice) = pf_frame::thread_qos::current_thread_sched();
+            self.note(CapNote::Sched {
+                policy,
+                rt_priority,
+                nice,
+            });
+        }
+    }
+
+    fn note(&self, note: CapNote) {
+        let _ = self.ends.notes.try_send(note);
+    }
+
+    /// One dequeued buffer, negotiated as F32LE interleaved. The graph re-plans its quantum
+    /// when anything else asks for a different latency, so the size is tracked, not latched.
+    /// Allocates nothing once the capturer's spare chunks have grown to the quantum.
+    fn on_region(&mut self, region: &[u8]) {
+        let frames = region.len() / 4 / (self.channels.max(1) as usize);
+        if let Some(was) = self.quantum_frames.observe(frames) {
+            self.note_quantum(was, frames);
+        }
+        let mut samples = (self.spare.take())
+            .or_else(|| self.ends.spares.try_recv().ok())
+            .unwrap_or_default();
+        samples.clear();
+        samples.extend(
+            region
+                .chunks_exact(4)
+                .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])),
+        );
+        self.stats.observe(&samples, self.channels);
+        // Lossy and non-blocking. Count only while a session is reading: a full channel
+        // under a live consumer is a click plus a permanent shift; under a parked capturer
+        // it is nothing. The bounced chunk is kept, not freed here.
+        if let Err(e) = self.ends.tx.try_send(samples) {
+            if self.active.load(Ordering::Relaxed) {
+                self.stats.dropped_chunks += 1;
+            }
+            let (std::sync::mpsc::TrySendError::Full(back)
+            | std::sync::mpsc::TrySendError::Disconnected(back)) = e;
+            self.spare = Some(back);
+        }
+        if let Some((window, elapsed)) = self.stats.take_window(&mut self.last_stats) {
+            self.note(CapNote::Vitals(window, elapsed, self.rate_hz()));
+        }
+    }
+
+    fn note_quantum(&mut self, was: usize, frames: usize) {
+        let rate_hz = self.rate_hz().max(1);
+        self.quantum = Duration::from_micros(frames as u64 * 1_000_000 / rate_hz as u64);
+        let want = match self.events.forced_frames.load(Ordering::Relaxed) {
+            0 => capture_quantum_frames(rate_hz),
+            forced => forced,
+        } as usize;
+        self.note(CapNote::Quantum {
+            was,
+            frames,
+            want,
+            rate_hz,
+        });
+    }
+}
+
+impl CapWatch {
+    fn new(events: Arc<CapEvents>, negotiated_rate: Arc<AtomicU32>) -> CapWatch {
+        CapWatch {
+            events,
+            negotiated_rate,
+            negotiated: None,
+            paused_since: None,
         }
     }
 
@@ -546,10 +815,13 @@ impl CapUd {
     /// delivery: scoring it would bury the sub-10 ms holes. It is still reported, charged
     /// to the window flushed after the resume, since that window stretches by the span.
     fn on_state(&mut self, streaming: bool) {
-        self.last_cb = None;
+        self.events.epoch.fetch_add(1, Ordering::Release);
         if streaming {
             if let Some(since) = self.paused_since.take() {
-                self.stats.observe_pause(since.elapsed());
+                self.events.pauses.fetch_add(1, Ordering::Relaxed);
+                self.events
+                    .paused_us
+                    .fetch_add(since.elapsed().as_micros() as u64, Ordering::Relaxed);
             }
         } else {
             self.paused_since
@@ -577,7 +849,6 @@ impl CapUd {
         self.negotiated = Some(now);
         // Rate `0` means the pod carried none: "unstated" is not a claim that it changed.
         if now.1 != 0 {
-            self.rate_hz = now.1;
             self.negotiated_rate.store(now.1, Ordering::Relaxed);
         }
         // Sink modes: we own the sink, so this IS the format apps render into. Monitor mode:
@@ -590,83 +861,6 @@ impl CapUd {
             mode = mode.as_str(),
             "audio format negotiated"
         );
-    }
-
-    /// Score a callback's arrival, before any early return: a callback that ran empty still
-    /// ran, which is different from one that never ran.
-    fn on_callback(&mut self, now: std::time::Instant) {
-        let since_last = self.last_cb.map(|t| now.duration_since(t));
-        self.last_cb = Some(now);
-        self.stats.observe_callback(since_last, self.quantum);
-        if !self.reported_sched {
-            self.reported_sched = true;
-            // The thread that actually runs this callback, once per open. The mainloop
-            // boost never reaches here.
-            let (policy, rt_priority, nice) = pf_frame::thread_qos::current_thread_sched();
-            tracing::info!(
-                policy,
-                rt_priority,
-                nice,
-                "audio capture callback scheduling"
-            );
-        }
-    }
-
-    /// One dequeued buffer, negotiated as F32LE interleaved. The graph re-plans its quantum
-    /// when anything else asks for a different latency, so the size is tracked, not latched.
-    fn on_region(&mut self, region: &[u8]) {
-        let frames = region.len() / 4 / (self.channels.max(1) as usize);
-        if let Some(was) = self.quantum_frames.observe(frames) {
-            self.note_quantum(was, frames);
-        }
-        let samples: Vec<f32> = region
-            .chunks_exact(4)
-            .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-            .collect();
-        self.stats.observe(&samples, self.channels);
-        // Lossy and non-blocking. Count only while a session is reading: a full channel
-        // under a live consumer is a click plus a permanent shift; under a parked capturer
-        // it is nothing.
-        if self.tx.try_send(samples).is_err() && self.active.load(Ordering::Relaxed) {
-            self.stats.dropped_chunks += 1;
-        }
-        self.stats
-            .flush_window(&mut self.last_stats, self.rate_hz, None);
-    }
-
-    fn note_quantum(&mut self, was: usize, frames: usize) {
-        let rate = self.rate_hz.max(1);
-        self.quantum = Duration::from_micros(frames as u64 * 1_000_000 / rate as u64);
-        let want = capture_quantum_frames(self.rate_hz) as usize;
-        let negotiated_ms = format!("{:.1}", frames as f32 * 1000.0 / rate as f32);
-        if was != 0 {
-            // Moves the gap threshold under a reader comparing windows.
-            tracing::info!(
-                previous_frames = was,
-                negotiated_frames = frames,
-                negotiated_ms,
-                "the audio graph re-planned our quantum mid-stream"
-            );
-        } else if frames > want {
-            // Asked vs granted. Stock `pipewire.conf` raises `default.clock.min-quantum` to
-            // 1024 in a VM (`cpu.vm.name` set), so a 5 ms ask becomes 21.3 ms.
-            tracing::warn!(
-                requested_frames = want,
-                negotiated_frames = frames,
-                negotiated_ms,
-                "the audio graph refused our low-latency quantum — capture \
-                 arrives in bursts this size, and the client must buffer at \
-                 least that much to play them smoothly. On a VM this is \
-                 PipeWire's `default.clock.min-quantum = 1024` rule; check \
-                 `pw-metadata -n settings`"
-            );
-        } else {
-            tracing::info!(
-                requested_frames = want,
-                negotiated_frames = frames,
-                "audio capture quantum negotiated"
-            );
-        }
     }
 }
 
@@ -698,8 +892,8 @@ fn create_null_sink(
                 res,
                 message,
                 "the punktfunk stream sink was not created — no desktop audio \
-                 capture until it is. Set PUNKTFUNK_STREAM_SINK=stream for the 0.30 \
-                 topology (no created sink)"
+                 capture until it is. Set PUNKTFUNK_STREAM_SINK=stream to capture \
+                 through a stream instead (no created sink)"
             );
         })
         .register();
@@ -738,9 +932,8 @@ fn report_graph_driver(bridge: &host_bridge::HostBridge, expected: Option<&str>,
             "our audio capture group is being clocked by another \
              node — every hole in this stream is that node's \
              scheduling, not ours. Something has linked our sink to \
-             it (a loopback from its monitor is the usual cause); a \
-             USB or USB-over-IP sound card here is the 2026-08-18 \
-             defect"
+             it (a loopback from its monitor is the usual cause, a \
+             USB or USB-over-IP sound card another)"
         ),
         None => tracing::info!(
             driver,
@@ -784,8 +977,7 @@ fn capture_props(
                 "node.linger"                  => "true",
             };
             p.insert(*pw::keys::NODE_NAME, capture);
-            // Spelled out: pipewire-rs exposes `TARGET_OBJECT` only behind
-            // `v0_3_44`. WirePlumber matches this against `node.name`.
+            // WirePlumber matches this against `node.name`.
             p.insert("target.object", name);
             p
         }
@@ -834,7 +1026,7 @@ fn capture_props(
 /// Setup errors reach the opener through `ready`.
 #[allow(clippy::too_many_arguments)]
 fn pw_thread(
-    tx: std::sync::mpsc::SyncSender<Vec<f32>>,
+    ends: CapEnds,
     quit_rx: pipewire::channel::Receiver<Terminate>,
     host_rx: pipewire::channel::Receiver<Option<String>>,
     channels: u32,
@@ -907,8 +1099,8 @@ fn pw_thread(
         });
 
         // Core error ends this thread so the chunk channel disconnects and
-        // `next_chunk` returns Err (reopen-with-backoff). Without this, a
-        // restart left `next_chunk` returning quiet-sink empties forever.
+        // `next_chunk` returns Err (reopen-with-backoff). Without it, a daemon
+        // restart leaves `next_chunk` returning quiet-sink empties forever.
         let _core_listener = core
             .add_listener_local()
             .done({
@@ -964,6 +1156,44 @@ fn pw_thread(
             ours: None,
             driver: None,
         }));
+        let props = capture_props(
+            mode,
+            sink_name.as_deref(),
+            &capture_name,
+            target.as_deref(),
+            &node_latency,
+        )?;
+        // Rc, not Box: the registry callbacks below re-plan this stream's quantum.
+        let stream = pw::stream::StreamRc::new(core.clone(), "punktfunk-audio", props)
+            .context("pw audio Stream")?;
+        let events = Arc::new(CapEvents::default());
+
+        // Null-sink mode forces the group's quantum, so only there can this stream move it.
+        // Runs after every registry change; writes only when the answer changes.
+        let sync_quantum = Rc::new({
+            let bridge = bridge.clone();
+            let stream = stream.clone();
+            let events = events.clone();
+            let held = std::cell::Cell::new(false);
+            move || {
+                let want = mode == CaptureMode::NullSink && bridge.borrow().wants_pow2_quantum();
+                if held.replace(want) == want {
+                    return;
+                }
+                let frames = if want {
+                    pow2_quantum_frames(rate_hz)
+                } else {
+                    0
+                };
+                events.forced_frames.store(frames, Ordering::Relaxed);
+                force_stream_quantum(&stream, frames);
+                tracing::info!(
+                    forced_frames = frames,
+                    "audio capture quantum follows a playing app (0 = the sink's own)"
+                );
+            }
+        });
+
         let registry = core.get_registry_rc().context("pw audio registry")?;
         let _registry_listener = registry
             .add_listener_local()
@@ -973,12 +1203,14 @@ fn pw_thread(
                 let core = core.clone();
                 let registry = registry.clone();
                 let capture_name = capture_name.clone();
+                let sync_quantum = sync_quantum.clone();
                 move |global| {
                     {
                         let mut b = bridge.borrow_mut();
                         b.on_global(global, &registry);
                         b.sync(&core);
                     }
+                    sync_quantum();
                     if global.type_ != pw::types::ObjectType::Node {
                         return;
                     }
@@ -1024,42 +1256,48 @@ fn pw_thread(
                 let bridge = bridge.clone();
                 move |id| {
                     bridge.borrow_mut().on_remove(id);
+                    sync_quantum();
                 }
             })
             .register();
 
-        let props = capture_props(
-            mode,
-            sink_name.as_deref(),
-            &capture_name,
-            target.as_deref(),
-            &node_latency,
-        )?;
-        let stream = pw::stream::StreamBox::new(&core, "punktfunk-audio", props)
-            .context("pw audio Stream")?;
-
-        let ud = CapUd::new(tx, channels, rate_hz, active, negotiated_rate);
+        let ud = CapUd::new(
+            ends,
+            channels,
+            rate_hz,
+            active,
+            negotiated_rate.clone(),
+            events.clone(),
+        );
+        // `state_changed` and `param_changed` run on this thread while `process` may run on the
+        // data thread: they share `CapEvents` with it and never touch `ud`.
+        let watch = Rc::new(RefCell::new(CapWatch::new(events, negotiated_rate)));
         let _listener = stream
             .add_local_listener_with_user_data(ud)
             .state_changed({
                 let mainloop = mainloop.clone();
-                move |_s, ud, old, new| {
+                let watch = watch.clone();
+                move |_s, _ud, old, new| {
                     tracing::debug!(?old, ?new, "pipewire audio stream state");
-                    ud.on_state(matches!(new, pw::stream::StreamState::Streaming));
+                    watch
+                        .borrow_mut()
+                        .on_state(matches!(new, pw::stream::StreamState::Streaming));
                     // Unrecoverable — exit so sessions reopen a fresh instance.
                     if matches!(new, pw::stream::StreamState::Error(_)) {
                         mainloop.quit();
                     }
                 }
             })
-            .param_changed(move |_stream, ud, id, param| {
+            .param_changed(move |_stream, _ud, id, param| {
                 let Some(param) = param else { return };
                 if id != pw::spa::param::ParamType::Format.as_raw() {
                     return;
                 }
                 let mut info = AudioInfoRaw::default();
                 if info.parse(param).is_ok() {
-                    ud.on_format((info.format(), info.rate(), info.channels()), mode);
+                    watch
+                        .borrow_mut()
+                        .on_format((info.format(), info.rate(), info.channels()), mode);
                 }
             })
             .process(|stream, ud| {
@@ -1139,7 +1377,7 @@ fn pw_thread(
 
 // ---- the platform seam `lib.rs` calls through -----------------------------------------------
 
-/// Open a live capturer for system output. Default: host-owned stream sink claimed as
+/// Open a live capturer for system output. Default: host-owned null sink claimed as
 /// the default, advertising `channels` so apps can produce real surround.
 /// `PUNKTFUNK_STREAM_SINK=0`: default-sink monitor, missing positions filled with
 /// silence. `rate_hz` is a request; the grant is [`AudioCapturer::sample_rate`].
@@ -1322,5 +1560,132 @@ mod tests {
         };
         assert_eq!(hi_get("audio.rate"), Some("96000"));
         assert_eq!(hi_get("node.force-quantum"), Some("480"));
+    }
+
+    /// A chunk the capturer hands back carries the next quantum, and a chunk a full channel
+    /// bounces stays on the callback for the next one: once warm, nothing is allocated there.
+    #[test]
+    fn the_capture_callback_refills_returned_chunks() {
+        let (tx, chunks) = std::sync::mpsc::sync_channel(1);
+        let (spares_tx, spares) = std::sync::mpsc::sync_channel(1);
+        let (notes, notes_rx) = std::sync::mpsc::sync_channel(8);
+        let mut ud = CapUd::new(
+            CapEnds { tx, spares, notes },
+            2,
+            48_000,
+            Arc::new(AtomicBool::new(true)),
+            Arc::new(AtomicU32::new(48_000)),
+            Arc::default(),
+        );
+        let region = [0u8; 4 * 2 * 240];
+        ud.on_region(&region);
+        let first = chunks.try_recv().expect("a chunk");
+        let at = first.as_ptr();
+        spares_tx.send(first).unwrap();
+        ud.on_region(&region);
+        let second = chunks.try_recv().expect("a chunk");
+        assert_eq!(second.as_ptr(), at, "the returned chunk, refilled");
+        ud.on_region(&region);
+        ud.on_region(&region);
+        let kept = ud.spare.as_ref().map(|c| c.as_ptr());
+        assert!(kept.is_some(), "the bounced chunk stays");
+        ud.on_region(&region);
+        assert_eq!(ud.spare.as_ref().map(|c| c.as_ptr()), kept);
+        assert!(
+            matches!(
+                notes_rx.try_recv(),
+                Ok(CapNote::Quantum { frames: 240, .. })
+            ),
+            "the quantum is logged by the reader"
+        );
+    }
+
+    /// The main loop only writes `CapEvents`; the data thread acts on it at its next callback:
+    /// the stamp across a pause is dropped (no hole), the span is charged, the grant is read.
+    #[test]
+    fn a_pause_seen_on_the_main_loop_reaches_the_data_thread_without_a_hole() {
+        let (tx, _rx) = std::sync::mpsc::sync_channel(1);
+        let (_spares, spares) = std::sync::mpsc::sync_channel(1);
+        let (notes, _notes) = std::sync::mpsc::sync_channel(1);
+        let events = Arc::new(CapEvents::default());
+        let rate = Arc::new(AtomicU32::new(48_000));
+        let mut ud = CapUd::new(
+            CapEnds { tx, spares, notes },
+            2,
+            48_000,
+            Arc::new(AtomicBool::new(true)),
+            rate.clone(),
+            events.clone(),
+        );
+        let mut watch = CapWatch::new(events, rate);
+        let t0 = std::time::Instant::now();
+        ud.on_callback(t0);
+        watch.on_state(false);
+        std::thread::sleep(Duration::from_millis(5));
+        watch.on_state(true);
+        // 200 ms on: a hole, had the stamp survived the transition.
+        ud.on_callback(t0 + Duration::from_millis(200));
+        assert_eq!(ud.stats.gaps, 0);
+        assert_eq!(ud.stats.pauses, 1);
+        assert!(ud.stats.paused_us >= 5_000);
+        // Taken once: the next callback charges nothing more, and scores cadence again.
+        ud.on_callback(t0 + Duration::from_millis(400));
+        assert_eq!(ud.stats.pauses, 1);
+        assert_eq!(ud.stats.gaps, 1);
+        watch.negotiated_rate.store(96_000, Ordering::Relaxed);
+        assert_eq!(ud.rate_hz(), 96_000);
+    }
+
+    #[test]
+    fn pow2_quantum_scales_with_the_rate() {
+        assert_eq!(pow2_quantum_frames(48_000), 256);
+        assert_eq!(pow2_quantum_frames(96_000), 512);
+    }
+
+    /// The sink runs at 240 frames, at 256 while a stream named Ryujinx plays, at 240 after.
+    #[test]
+    #[ignore = "needs a PipeWire session with WirePlumber and pw-cat — run with --ignored"]
+    fn quantum_follows_a_ryujinx_stream() {
+        let mut cap = PwAudioCapturer::open(2, SAMPLE_RATE).unwrap();
+        let sink = cap.sink_name().unwrap().to_owned();
+        // Silence into the sink under an app name; the first player keeps the sink running.
+        let play = |app: &str| {
+            let props = format!("{{ application.name = \"{app}\" }}");
+            std::process::Command::new("pw-cat")
+                .args(["--playback", "--raw", "--format", "s16", "--rate", "48000"])
+                .args([
+                    "--channels",
+                    "2",
+                    "--target",
+                    &sink,
+                    "-P",
+                    &props,
+                    "/dev/zero",
+                ])
+                .spawn()
+                .unwrap()
+        };
+        // Frames per callback once the graph has settled: the last chunk of two seconds.
+        let settled = |cap: &mut PwAudioCapturer| {
+            let until = std::time::Instant::now() + Duration::from_secs(2);
+            let mut frames = 0;
+            while std::time::Instant::now() < until {
+                let chunk = cap.next_chunk_within(Duration::from_millis(100)).unwrap();
+                if !chunk.is_empty() {
+                    frames = chunk.len() / 2;
+                }
+            }
+            frames
+        };
+        let mut other = play("some-game");
+        let alone = settled(&mut cap);
+        let mut ryujinx = play("Ryujinx");
+        let with = settled(&mut cap);
+        ryujinx.kill().unwrap();
+        ryujinx.wait().unwrap();
+        let after = settled(&mut cap);
+        other.kill().unwrap();
+        other.wait().unwrap();
+        assert_eq!((alone, with, after), (240, 256, 240));
     }
 }

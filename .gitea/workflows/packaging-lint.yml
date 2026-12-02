@@ -1,10 +1,11 @@
 # Lints the packaging sources on every pull request that touches them. deb, rpm, arch and flatpak
 # build only on push to main and tags, so a broken spec, PKGBUILD or shell script otherwise
 # surfaces on the canary. Nothing is built here: syntax, shellcheck, rpmspec, makepkg
-# --printsrcinfo, the payload checker's self-test, each channel's policy against its matrix and
-# the Steam Deck rebuild check on a stub box. scripts/ci/check-workflow-paths.py fails CI when
-# the paths below stop covering what the lane lints, and holds every workflow's path lists to
-# the files its package recipes name.
+# --printsrcinfo, the desktop entries and metainfo, the payload checker's self-test, each
+# channel's policy against its matrix, the Steam Deck rebuild check on a stub box, the
+# seat-session env reader and the Steam Frame adapter hook. scripts/ci/check-workflow-paths.py
+# fails CI when the paths below stop covering what the lane lints, and holds every workflow's
+# path lists to the files its package recipes name.
 name: packaging-lint
 
 on:
@@ -14,6 +15,11 @@ on:
       - 'scripts/**'
       - 'flake.nix'
       - '.gitea/workflows/**'
+      # What check-packaging-policy.py reads outside the paths above (its --inputs).
+      - 'crates/host/punktfunk-host/src/update/linux.rs'
+      - 'crates/host/pf-host-config/src/listen.rs'
+      - 'crates/host/pf-seats/src/model.rs'
+      - 'crates/host/punktfunk-host/src/gamestream/mod.rs'
   workflow_dispatch:
 
 jobs:
@@ -55,6 +61,14 @@ jobs:
       - name: Steam Deck rebuild check
         run: bash scripts/ci/check-steamdeck-rebuild.sh
 
+      # The owner's row reads host.env with its own reader, which must read what systemd reads.
+      - name: seat-session env reader
+        run: bash packaging/linux/seat-session --self-test
+
+      # The Steam Frame adapter hook against a fake /sys, iw and nmcli stubbed.
+      - name: Frame adapter hook
+        run: sh scripts/ci/check-frame-adapter-hook.sh
+
       - name: Workflow path lists
         run: python3 scripts/ci/check-workflow-paths.py --lanes
 
@@ -77,6 +91,15 @@ jobs:
             echo "== $spec"
             rpmspec --parse --define 'pf_version 0.0.0' --define 'pf_release 1' "$spec" > /dev/null
           done
+
+      # Every package ships these files as they are, translations inline, so one bad entry
+      # reaches every launcher and software center.
+      - name: Desktop entries and AppStream metainfo
+        run: |
+          set -eu
+          dnf -y -q install desktop-file-utils appstream
+          desktop-file-validate packaging/linux/*.desktop
+          appstreamcli validate --no-net packaging/flatpak/io.unom.punktfunk.metainfo.xml
 
   makepkg:
     runs-on: ubuntu-24.04

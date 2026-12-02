@@ -12,7 +12,7 @@ feature, is in the [Support matrix](/docs/support-matrix).
 |---|---|
 | [Ubuntu](/docs/ubuntu) | 26.04 or newer |
 | [Debian](/docs/debian) | 13 or newer, including LMDE 7 |
-| [Fedora](/docs/fedora) | 43 or 44 |
+| [Fedora](/docs/fedora) | 43, 44 or 45 |
 | [Arch](/docs/arch), CachyOS | current |
 | [Bazzite](/docs/bazzite), Fedora Atomic | current Bazzite; Fedora Atomic 43 or newer |
 | [SteamOS](/docs/steamos-host) | SteamOS 3 |
@@ -62,16 +62,18 @@ input: a denial shows as black frames and dropped input, not as an error.
 | GPU | Encoder | You need |
 |---|---|---|
 | NVIDIA | NVENC | Driver 535 or newer with its GL/EGL userspace, and `nvidia-drm modeset=1` |
-| AMD, Intel | Vulkan Video (HEVC, AV1), VAAPI (H.264 and fallback) | Current Mesa with its Vulkan driver (26.2 or newer for Vulkan Video on Intel), and the VAAPI driver |
+| AMD | Vulkan Video (HEVC, AV1), VAAPI (H.264 and fallback) | Current Mesa with its Vulkan driver, and the VAAPI driver |
+| Intel | VAAPI (H.264, HEVC), Vulkan Video (AV1) | Current Mesa with its Vulkan driver, and Intel's VAAPI driver (`intel-media-driver`) |
 | None | Software H.264 | `PUNKTFUNK_ENCODER=software`, a fallback rather than a daily driver |
 
-Your distro's install page installs the right driver packages. On Intel Gen12 (Tiger Lake) and
-newer, including Arc, encoding needs the HuC firmware loaded: check `dmesg | grep -i huc` if encoding
-fails. GeForce cards cap how many NVENC sessions run at once, which matters only when many devices
-stream together.
+Your distro's install page installs the right driver packages. Intel encodes on its video engine
+only with the HuC firmware loaded; without it, encoding borrows the GPU your game renders on. Tiger
+Lake, Rocket Lake and older don't load it by default: add `i915.enable_guc=2` to the kernel command
+line, and `dmesg | grep -i huc` then reports it authenticated. GeForce cards cap how many NVENC
+sessions run at once, which matters only when many devices stream together.
 
-HDR on Linux needs gamescope with `punktfunk-gamescope`, or GNOME 50 mirroring a real HDR monitor:
-[HDR](/docs/hdr).
+HDR on Linux needs gamescope with `punktfunk-gamescope`, Hyprland, or GNOME 50 mirroring a real HDR
+monitor: [HDR](/docs/hdr).
 
 ## Network
 

@@ -1,11 +1,11 @@
 //! CLI arms that exercise a host subsystem without a streaming client.
 //!
-//! Linux: UHID DualSense / Switch Pro, libei/wlr input, pad-sink and usbip audio,
-//! per-monitor mirror, libei absolute-input ladder. Windows: UMDF DualSense-family,
-//! Steam Deck spike, pad-audio endpoints. Each fn is the full `punktfunk-host`
-//! subcommand; `main.rs` only forwards. Flags live on the fn.
+//! Linux: UHID DualSense / Switch Pro, pen, libei/wlr input, pad-sink and usbip audio,
+//! per-monitor mirror, libei absolute-input ladder, HDR probe, monitor list. Linux and
+//! Windows: the virtual touchpad. The Windows-only arms live in `windows/devtest.rs`. Each fn is
+//! the full `punktfunk-host` subcommand; `main.rs` only forwards. Flags live on the fn.
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use anyhow::Context;
 use anyhow::Result;
 
@@ -210,6 +210,87 @@ pub fn input_test() -> Result<()> {
     anyhow::bail!("input-test requires Linux")
 }
 
+/// Scripted frames on this OS's virtual touchpad, the way a session presents them. No client.
+///
+/// A 100 × 70 mm surface at 125 Hz: one finger glides left↔right, two fingers swipe down then
+/// up, a tap, a click-pad press, a two-finger pinch out and in. Watch the cursor and a page
+/// under it. Windows: stop the host service first and run elevated.
+pub fn touchpad_spike() -> Result<()> {
+    use punktfunk_core::quic::{touchpad_scan_time, TouchpadContact, TouchpadFrame};
+    use std::time::{Duration, Instant};
+
+    #[cfg(target_os = "windows")]
+    anyhow::Context::context(
+        pf_frame::privilege::enable("SeDebugPrivilege"),
+        "enable SeDebugPrivilege",
+    )?;
+    let mut dev = crate::inject::touchpad::VirtualTouchpad::create()?;
+    println!("touchpad-spike: waiting 3 s for the device to come up");
+    std::thread::sleep(Duration::from_secs(3));
+
+    let (mut seq, t0) = (0u16, Instant::now());
+    // Fingers as (x, y) in millimetres on the 100 × 70 mm surface; ids are their order.
+    let mut frame = |button: bool, fingers: &[(f32, f32)]| {
+        let contacts: Vec<_> = fingers
+            .iter()
+            .enumerate()
+            .map(|(i, &(x, y))| TouchpadContact {
+                id: i as u8,
+                tip: true,
+                confident: true,
+                x: (x / 100.0 * 65535.0) as u16,
+                y: (y / 70.0 * 65535.0) as u16,
+            })
+            .collect();
+        seq = seq.wrapping_add(1);
+        let f =
+            TouchpadFrame::new(seq, button, 1000, 700, &contacts).expect("build a touchpad frame");
+        let at = touchpad_scan_time(t0.elapsed().as_micros() as u64);
+        dev.apply(&f.stamped(at).to_pad());
+        std::thread::sleep(Duration::from_millis(8));
+    };
+    let pause = |ms| std::thread::sleep(Duration::from_millis(ms));
+
+    println!("one finger glides left↔right three times");
+    for i in 0..375 {
+        let t = (i % 125) as f32 / 125.0;
+        let x = 20.0 + 60.0 * if t < 0.5 { 2.0 * t } else { 2.0 - 2.0 * t };
+        frame(false, &[(x, 35.0)]);
+    }
+    frame(false, &[]);
+    pause(500);
+    for (what, from, to) in [("down", 20.0, 50.0), ("up", 50.0, 20.0)] {
+        println!("two fingers swipe {what}");
+        for i in 0..=60 {
+            let y = from + (to - from) * i as f32 / 60.0;
+            frame(false, &[(40.0, y), (60.0, y)]);
+        }
+        frame(false, &[]);
+        pause(500);
+    }
+    println!("a tap at the centre");
+    for _ in 0..8 {
+        frame(false, &[(50.0, 35.0)]);
+    }
+    frame(false, &[]);
+    pause(1000);
+    println!("a click-pad press at the centre");
+    for i in 0..30 {
+        frame((5..20).contains(&i), &[(50.0, 35.0)]);
+    }
+    frame(false, &[]);
+    pause(500);
+    println!("two fingers pinch out, then in");
+    for i in 0..=120 {
+        let half = 10.0 + 20.0 * if i <= 60 { i } else { 120 - i } as f32 / 60.0;
+        frame(false, &[(50.0 - half, 35.0), (50.0 + half, 35.0)]);
+    }
+    frame(false, &[]);
+    pause(200);
+    println!("touchpad-spike: done; the device goes with this process");
+    Ok(())
+}
+
 /// What decides HDR on this box: the monitor's colour mode, gamescope's PQ capture and
 /// knob, the encoder's 10-bit profiles, and the verdict for each plane.
 #[cfg(target_os = "linux")]
@@ -246,7 +327,7 @@ pub fn hdr_probe() -> Result<()> {
 }
 
 /// Connector names `PUNKTFUNK_CAPTURE_MONITOR` takes — available before the mgmt API is up.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub fn list_monitors() -> Result<()> {
     let compositor = crate::vdisplay::detect()?;
     let monitors = crate::vdisplay::monitors::list(compositor)
@@ -309,7 +390,7 @@ pub fn dualsense_test(args: &[String]) -> Result<()> {
         (DsUhidIdentity::dualsense(), "DualSense")
     };
     use std::time::{Duration, Instant};
-    let mut pad = DualSensePad::open(0, &identity)
+    let mut pad = DualSensePad::open(0, &identity, false)
         .with_context(|| format!("create virtual {label} via /dev/uhid"))?;
     // 800 ms: hid-playstation GET_REPORT init; input nodes appear after that.
     let init = Instant::now() + Duration::from_millis(800);
@@ -407,7 +488,7 @@ pub fn pad_usbip_test(args: &[String]) -> Result<()> {
     let secs: u64 = flag_or(args, "--seconds", 30);
     let pad: u8 = flag_or(args, "--pad", 0);
 
-    let _pad = pf_inject::dualsense_usbip::DualSenseUsbip::open(pad).context(
+    let _pad = pf_inject::dualsense_usbip::DualSenseUsbip::open(pad, false).context(
         "attach the usbip DualSense (is vhci_hcd loaded, and is \
          /sys/devices/platform/vhci_hcd.0/attach writable by the `punktfunk` group?)",
     )?;
@@ -531,7 +612,7 @@ pub fn mirror_test(args: &[String]) -> Result<()> {
     use std::time::{Duration, Instant};
     let secs: u64 = flag_or(args, "--seconds", 5);
     // `--monitor` cannot set `PUNKTFUNK_CAPTURE_MONITOR`: config is snapshotted at
-    // startup. Explicit connector → `open_mirror`; unset → pin / production `open`.
+    // startup. Explicit connector → `open_mirror`; unset → pin / production `open_for`.
     let explicit = flag(args, "--monitor").map(str::to_owned);
     let want = explicit
         .clone()
@@ -553,13 +634,14 @@ pub fn mirror_test(args: &[String]) -> Result<()> {
 
     let mut vd = match &explicit {
         Some(connector) => crate::vdisplay::open_mirror(compositor, connector)?,
-        None => crate::vdisplay::open(compositor)?,
+        None => crate::vdisplay::open_for(compositor, None, None)?,
     };
     // Mirror ignores mode (the panel runs at its owner's). Pass the head's own if the pin drops.
     let mode = crate::vdisplay::Mode {
         width: target.width,
         height: target.height,
         refresh_hz: 60,
+        refresh_mhz: 0,
     };
     let vout = vd.create(mode).context("open the mirror display")?;
     println!(
@@ -580,12 +662,13 @@ pub fn mirror_test(args: &[String]) -> Result<()> {
             output: fmt,
             codec: None,
             encoder: crate::encode::resolve(),
-            capture: crate::session_plan::CaptureBackend::resolve(),
+            capture: crate::session_plan::CaptureBackend::resolve(true),
             kwin: compositor == crate::vdisplay::Compositor::Kwin,
             gamescope: compositor == crate::vdisplay::Compositor::Gamescope,
             stream_hz: mode.refresh_hz,
             screen: 0,
             gamescope_cursor: false,
+            mirrored: true,
         },
     )
     .context("attach a capturer to the mirrored monitor")?;

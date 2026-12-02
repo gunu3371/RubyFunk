@@ -1,6 +1,15 @@
-import { useQueryClient } from "@tanstack/react-query";
+import { keepPreviousData, useQueryClient } from "@tanstack/react-query";
 import { toast } from "@unom/ui/toast";
-import { Boxes, Download, PackagePlus, Settings2, Trash2 } from "lucide-react";
+import {
+	Boxes,
+	Download,
+	Filter,
+	Lock,
+	PackagePlus,
+	Settings2,
+	Trash2,
+} from "lucide-react";
+import { motion } from "motion/react";
 import { type FC, type ReactNode, useMemo, useState } from "react";
 import {
 	getListLibraryScannersQueryKey,
@@ -13,14 +22,14 @@ import type { PluginAccessSnapshot } from "@/api/gen/model/pluginAccessSnapshot"
 import type { ScannerInfo } from "@/api/gen/model/scannerInfo";
 import { useGetPluginCatalog } from "@/api/gen/store/store";
 import { usePlugins } from "@/api/plugins";
-import { useOwnAccount, usePluginsReachable, useSeat } from "@/api/seat";
+import { useAs, usePluginsReachable, useProfileView, whose } from "@/api/seat";
 import { installable, useInstallPlugin } from "@/api/store";
 import { useDialogs } from "@/components/dialogs";
-import { ROW_GAP, Stagger } from "@/components/stagger";
+import { ROW, ROW_GAP, Stagger } from "@/components/stagger";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Checkbox } from "@/components/ui/checkbox";
-import { RowActions } from "@/components/ui/menu";
+import { MenuItem, MenuSeparator, RowMenu } from "@/components/ui/menu";
 import { apiErrorMessage } from "@/lib/errors";
 import { m } from "@/paraglide/messages";
 import { EmulatorsCard } from "@/sections/Library/Emulators";
@@ -30,12 +39,11 @@ import { refreshLibrary } from "./helpers";
 import { SourceSettingsDialog } from "./SourceSettings";
 
 /**
- * The Sources tab: one card of sections — Game sources, Emulators, Art & metadata — with the
- * migration banner above it. Game sources: enablement, liveness, counts, actions, and pending
- * folder access in one list, because this is where missing games are visible. N-1 hosts may
- * still report built-in scanners, so migration stays until those hosts age out. A seat on a
- * person's own account offers only what its host installs, and on Linux a sentence stands in for
- * the emulators and the folder requests.
+ * The Sources tab: one card each for Game sources, Emulators and Art & metadata, with the
+ * migration banner above them. Game sources: enablement, liveness, counts, actions, and pending
+ * folder access in one list, because this is where missing games are visible. A host older than
+ * v0.28.0 may still report built-in scanners, so the migration banner stays. A profile's view
+ * switches only its own sources and their stream settings: the rest is the owner's library's.
  */
 export const SourcesSection: FC<{
 	/** The provider currently filtered to in the grid, or null for "everything". */
@@ -46,17 +54,19 @@ export const SourcesSection: FC<{
 }> = ({ activeFilter, onFilter, metadata }) => {
 	const qc = useQueryClient();
 	const { confirm } = useDialogs();
-	const scanners = useListLibraryScanners();
+	const view = useProfileView();
+	const as = useAs();
+	const scanners = useListLibraryScanners(as, {
+		query: { placeholderData: keepPreviousData },
+	});
 	const toggle = useSetLibraryScanner();
 	const purge = useDeleteProviderEntries();
 	const plugins = usePlugins();
-	const catalog = useGetPluginCatalog();
+	const catalog = useGetPluginCatalog({ query: { enabled: !view?.person } });
 	const install = useInstallPlugin();
 	const access = usePluginAccess();
 	const [settingsFor, setSettingsFor] = useState<ScannerInfo | null>(null);
 	const nameOf = useSourceNames();
-	const own = useOwnAccount();
-	const seatName = useSeat()?.name ?? "";
 
 	const onToggle = async (source: ScannerInfo) => {
 		try {
@@ -65,8 +75,9 @@ export const SourcesSection: FC<{
 			const list = await toggle.mutateAsync({
 				id: source.id,
 				data: { enabled: !source.enabled },
+				params: as,
 			});
-			qc.setQueryData(getListLibraryScannersQueryKey(), list);
+			qc.setQueryData(getListLibraryScannersQueryKey(as), list);
 			await refreshLibrary(qc);
 		} catch {
 			toast.error(m.library_sources_failed());
@@ -127,7 +138,7 @@ export const SourcesSection: FC<{
 	// run on this OS is a control that does nothing (design/web-console-overhaul.md §2.1). The
 	// full catalog, incompatible entries included, is a checkbox away on the Store page. A launcher
 	// found on this host leads.
-	const available = installable(catalog.data?.plugins, own)
+	const available = installable(catalog.data?.plugins, null)
 		.filter(
 			(p) =>
 				p.categories?.includes("library") &&
@@ -146,13 +157,10 @@ export const SourcesSection: FC<{
 			.map((p) => p.id),
 	);
 
-	// The bridge-release nudge (design D9): a built-in scanner still doing the work, with its
-	// replacement plugin sitting uninstalled in the catalog. One click per scanner, and NEVER a
-	// silent auto-install — installing code stays an explicit operator act.
-	//
-	// Against a v0.28.0+ host this is always empty (no source reports `builtin` any more) and the
-	// banner never renders. It stays for the N-1 host this console may be driving, where it is still
-	// the migration path.
+	// The bridge-release nudge (design/library-scanner-plugins.md D9): a built-in scanner still
+	// doing the work, with its replacement plugin uninstalled in the catalog. One click per
+	// scanner, never a silent auto-install: installing code is an explicit operator act. A host
+	// from v0.28.0 on reports no `builtin` source, so the banner never renders there.
 	const migratable = sources
 		.filter((s) => s.origin === "builtin" && s.enabled)
 		.map((s) => ({
@@ -163,49 +171,50 @@ export const SourcesSection: FC<{
 			(r): r is { source: ScannerInfo; entry: CatalogEntry } => !!r.entry,
 		);
 
-	// A tab panel that mounts once the sources answer: the page's cascade is long over, so it
-	// runs its own (stagger.tsx, `root`).
+	// A tab panel: a switch mounts it late, so it enters by itself and staggers its cards.
 	return (
-		<Stagger root className="flex flex-col gap-card">
-			{migratable.length > 0 && (
+		<Stagger className="flex flex-col gap-card">
+			{!view && migratable.length > 0 && (
 				<MigrationBanner
 					rows={migratable}
 					busy={catalog.data?.busy === true || install.isPending}
 					onInstall={onInstall}
 				/>
 			)}
-			<Card>
-				<CardContent className="space-y-8">
-					<SourcesCard
-						sources={sources}
-						available={available}
-						running={running}
-						absent={absent}
-						busyId={toggle.isPending ? (toggle.variables?.id ?? null) : null}
-						installBusy={catalog.data?.busy === true || install.isPending}
-						activeFilter={activeFilter}
-						onToggle={onToggle}
-						onFilter={onFilter}
-						onSettings={setSettingsFor}
-						onPurge={onPurge}
-						onInstall={onInstall}
-						access={own === "linux" ? undefined : access.access.data}
-						accessBusy={access.busy}
-						onAccessDecision={access.onDecide}
-					/>
-					{own === "linux" ? (
-						<p className="text-sm text-muted-foreground">
-							{m.seat_own_unmanaged({ name: seatName })}
-						</p>
-					) : (
-						<EmulatorsCard />
-					)}
-					{metadata}
-				</CardContent>
-			</Card>
+			<SourcesCard
+				sources={sources}
+				available={view ? [] : available}
+				running={running}
+				absent={absent}
+				busyId={toggle.isPending ? (toggle.variables?.id ?? null) : null}
+				installBusy={catalog.data?.busy === true || install.isPending}
+				activeFilter={activeFilter}
+				onToggle={onToggle}
+				onFilter={onFilter}
+				onSettings={setSettingsFor}
+				{...(view
+					? {
+							profile: {
+								name: view.name,
+								ownerName: view.ownerName,
+								person: view.person,
+							},
+						}
+					: {
+							onPurge,
+							access: access.access.data,
+							accessBusy: access.busy,
+							onAccessDecision: access.onDecide,
+						})}
+				onInstall={onInstall}
+			/>
+			{(!view || view.person) && <EmulatorsCard />}
+			{metadata}
 			{settingsFor && (
 				<SourceSettingsDialog
 					source={settingsFor}
+					stream
+					form={!view}
 					onClose={() => setSettingsFor(null)}
 				/>
 			)}
@@ -220,8 +229,8 @@ export const SourcesSection: FC<{
  *
  * One button per scanner rather than a single "migrate everything": installing a plugin is an
  * explicit operator act under the store's consent model, and per-scanner is also what makes it safe
- * to repeat — the claim suppresses the built-in idempotently (design D2), so a half-finished
- * migration is a valid state rather than a mess.
+ * to repeat — the claim suppresses the built-in idempotently (design/library-scanner-plugins.md
+ * D2), so a half-finished migration is a valid state rather than a mess.
  */
 export const MigrationBanner: FC<{
 	rows: ReadonlyArray<{ source: ScannerInfo; entry: CatalogEntry }>;
@@ -257,8 +266,16 @@ export const MigrationBanner: FC<{
 	</Card>
 );
 
-/** Presentational source list, including deterministic pending-access states for Storybook. A
- * section of the Sources card, not a card of its own. */
+/** A profile's view of the sources: whose they are, and the owner's library they follow. */
+export interface SourcesProfile {
+	name: string;
+	ownerName: string;
+	/** The person's own console: no plugin is theirs to see running, and no plugin form. */
+	person?: boolean;
+}
+
+/** The Game sources card, presentational, including deterministic pending-access states for
+ * Storybook. */
 export const SourcesCard: FC<{
 	sources: ScannerInfo[];
 	/** Catalog rows offering a library source that isn't installed yet. */
@@ -274,7 +291,8 @@ export const SourcesCard: FC<{
 	onToggle: (source: ScannerInfo) => void;
 	onFilter: (provider: string | null) => void;
 	onSettings: (source: ScannerInfo) => void;
-	onPurge: (source: ScannerInfo) => void;
+	/** Absent in a profile's view: removing a source's titles is the owner's library's. */
+	onPurge?: (source: ScannerInfo) => void;
 	onInstall: (entry: CatalogEntry) => void;
 	access?: PluginAccessSnapshot[];
 	accessBusy?: boolean;
@@ -284,6 +302,8 @@ export const SourcesCard: FC<{
 		paths: string[],
 		decision: "allow" | "deny" | "forget",
 	) => void;
+	/** A profile's view: each switch is its own, and one the owner turned off stays off. */
+	profile?: SourcesProfile;
 }> = ({
 	sources,
 	available,
@@ -301,10 +321,18 @@ export const SourcesCard: FC<{
 	accessBusy = false,
 	accessInitiallyOpen = false,
 	onAccessDecision = () => {},
+	profile,
 }) => (
 	<SourceGroup
 		icon={<Boxes className="size-4" />}
 		title={m.library_sources_title()}
+		description={
+			profile?.person
+				? m.person_sources_help()
+				: profile
+					? m.profile_view_sources_help({ name: profile.name })
+					: m.library_sources_help()
+		}
 	>
 		<div className="space-y-4">
 			<Stagger gap={ROW_GAP} className="flex flex-col divide-y">
@@ -312,6 +340,7 @@ export const SourcesCard: FC<{
 					<SourceRow
 						key={source.id}
 						source={source}
+						profile={profile}
 						running={running.has(source.provider ?? source.id)}
 						absent={absent.has(source.provider ?? source.id)}
 						access={access.find(
@@ -331,14 +360,10 @@ export const SourcesCard: FC<{
 							onFilter(activeFilter === p ? null : p);
 						}}
 						onSettings={() => onSettings(source)}
-						onPurge={() => onPurge(source)}
+						{...(onPurge ? { onPurge: () => onPurge(source) } : {})}
 					/>
 				))}
 			</Stagger>
-			<p className="max-w-prose text-xs text-muted-foreground">
-				{m.library_sources_help()}
-			</p>
-
 			<AddSourceRail
 				entries={available}
 				busy={installBusy}
@@ -349,11 +374,13 @@ export const SourcesCard: FC<{
 );
 
 /**
- * One source: on/off, its name over what it is doing, the rest in ⋯. The folder requests that
- * explain missing games open below it.
+ * One source: on/off, its name over what it is doing, Settings, the rest in ⋯. The folder requests that
+ * explain missing games open below it. In a profile's view the switch is the profile's own; a
+ * source the owner turned off has a lock and the reason instead.
  */
 const SourceRow: FC<{
 	source: ScannerInfo;
+	profile?: SourcesProfile | undefined;
 	/** The plugin backing this source is currently registered (its lease is live). */
 	running: boolean;
 	/** The host found no launcher for this source. */
@@ -371,9 +398,10 @@ const SourceRow: FC<{
 	onToggle: () => void;
 	onFilter: () => void;
 	onSettings: () => void;
-	onPurge: () => void;
+	onPurge?: () => void;
 }> = ({
 	source,
+	profile,
 	running,
 	absent,
 	access,
@@ -392,6 +420,7 @@ const SourceRow: FC<{
 	const [accessOpen, setAccessOpen] = useState(accessInitiallyOpen);
 	const meta = [
 		isPlugin &&
+			!profile?.person &&
 			(running ? m.library_source_running() : m.library_source_stopped()),
 		absent && !source.entries
 			? m.library_source_absent({ title: source.label })
@@ -400,72 +429,113 @@ const SourceRow: FC<{
 	]
 		.filter(Boolean)
 		.join(" · ");
+	const locked = profile !== undefined && source.off_by === "box";
+	const why = !profile
+		? undefined
+		: source.off_by === "box"
+			? m.profile_view_source_off_owner({ owner: profile.ownerName })
+			: source.off_by === "profile"
+				? whose(profile.name, profile.person === true).sourceOff
+				: undefined;
 	return (
 		<SourceItem
 			lead={
-				<Checkbox
-					checked={source.enabled}
-					disabled={busy}
-					aria-label={source.label}
-					onCheckedChange={onToggle}
-				/>
+				locked ? (
+					// The owner's library turned it off: no switch here, the reason below.
+					<Lock className="size-4 shrink-0 text-muted-foreground" aria-hidden />
+				) : (
+					<Checkbox
+						checked={source.enabled}
+						disabled={busy}
+						aria-label={source.label}
+						onCheckedChange={onToggle}
+					/>
+				)
 			}
 			title={source.label}
 			meta={meta || undefined}
+			detail={why}
 			actions={
 				isPlugin && (
-					<RowActions
-						actions={[
-							{
-								label: filtered
+					<>
+						{/* The form is a plugin the console reaches; another seat's is not. A profile's
+						    view, the person's own included, has only the stream settings, its own. */}
+						{(reachable || profile !== undefined) && (
+							<Button
+								variant="ghost"
+								size="icon"
+								aria-label={m.library_source_settings()}
+								title={m.library_source_settings()}
+								onClick={onSettings}
+							>
+								<Settings2 className="size-4" />
+							</Button>
+						)}
+						<RowMenu label={m.common_more_actions()}>
+							<MenuItem onSelect={onFilter}>
+								<Filter />
+								{filtered
 									? m.library_provider_show_all()
-									: m.library_provider_filter(),
-								onSelect: onFilter,
-							},
-							// The form is a plugin the console reaches; another seat's is not.
-							reachable && {
-								label: m.library_source_settings(),
-								icon: <Settings2 />,
-								iconOnly: true,
-								onSelect: onSettings,
-							},
-							{
-								label: m.library_provider_purge(),
-								icon: <Trash2 />,
-								iconOnly: true,
-								destructive: true,
-								onSelect: onPurge,
-							},
-						]}
-					/>
+									: m.library_provider_filter()}
+							</MenuItem>
+							{onPurge && (
+								<>
+									<MenuSeparator />
+									<MenuItem destructive onSelect={onPurge}>
+										<Trash2 />
+										{m.library_provider_purge()}
+									</MenuItem>
+								</>
+							)}
+						</RowMenu>
+					</>
 				)
 			}
 		>
 			{access && access.pending.length > 0 && (
-				<div className="mt-2 pl-7">
+				<motion.div variants={ROW} className="mt-2 pl-7">
 					<button
 						type="button"
 						className="text-left text-sm font-medium text-amber-600 hover:underline dark:text-amber-500"
 						onClick={() => setAccessOpen((open) => !open)}
 					>
-						{m.library_source_access_pending({
-							title: source.label,
-							count: access.pending.length,
-						})}
+						{accessLine(access, source.label)}
 					</button>
 					{accessOpen && (
-						<PendingAccess
-							access={access}
-							busy={accessBusy}
-							onDecide={(paths, decision) =>
-								onAccessDecision(access.plugin, paths, decision)
-							}
-						/>
+						<motion.div variants={ROW}>
+							<PendingAccess
+								access={access}
+								busy={accessBusy}
+								onDecide={(paths, decision) =>
+									onAccessDecision(access.plugin, paths, decision)
+								}
+							/>
+						</motion.div>
 					)}
-				</div>
+				</motion.div>
 			)}
 		</SourceItem>
 	);
+};
+
+/**
+ * A source's request line: the folders it can't read first, then what it asks to install, then a
+ * port. Rows on one folder count once, as the request list shows them.
+ */
+export const accessLine = (access: PluginAccessSnapshot, title: string) => {
+	const folders = access.pending.filter(
+		(row) => !row.port && !row.emulator && !row.core,
+	);
+	const installs = new Set(
+		access.pending
+			.filter((row) => row.emulator || row.core)
+			.map((row) => row.path),
+	);
+	if (folders.length > 0)
+		return m.library_source_access_pending({ title, count: folders.length });
+	if (installs.size > 0)
+		return m.library_source_install_pending({ title, count: installs.size });
+	return m.library_source_port_pending({ title });
 };
 
 /**

@@ -47,8 +47,8 @@
 // `0` fresh, `1` waking, `2` offline.
 #define PUNKTFUNK_CONSOLE_PUSH_LIBRARY_STALE 10
 
-// `[{"app_id", "state", "done_bytes", …}]` — the host's downloads, pushed before the same
-// read's [`PUNKTFUNK_CONSOLE_PUSH_LIBRARY_RUNNING`].
+// `{"downloads": [{"app_id", "state", "done_bytes", …}], "grants": n}` — the host's
+// downloads, pushed before the same read's [`PUNKTFUNK_CONSOLE_PUSH_LIBRARY_RUNNING`].
 #define PUNKTFUNK_CONSOLE_PUSH_LIBRARY_DOWNLOADS 19
 
 // `Settings` changed elsewhere; the shell reads it on its next mutation. Not a save.
@@ -60,10 +60,12 @@
 // `KnownHosts` — the records `punktfunk://` links are built from.
 #define PUNKTFUNK_CONSOLE_PUSH_KNOWN_HOSTS 13
 
-// `{"label", "pref", "pads": [PadInfo]}` — the connected controllers.
+// `{"label", "pref", "pads": [..], "others": [..]}` — the connected controllers and the other
+// input devices; `pf_console_ui::bridge::PadsJson` has the fields.
 #define PUNKTFUNK_CONSOLE_PUSH_PADS 14
 
-// `{}` for Home, `{"library": HostRow}` for a shelf — re-roots on the next frame.
+// `{}` for Home, else one key holding a `HostRow`: `library` (its shelf), `stream` (the shelf
+// plus a connect to its desktop) or `pair` (its Pair screen). Re-roots on the next frame.
 #define PUNKTFUNK_CONSOLE_PUSH_NAVIGATE 15
 
 // `{"id", "title", "message", "choices": [..]}` — a question over the top screen; the
@@ -80,6 +82,13 @@
 // `{"fp_hex": "…", "answer": ProfilesAnswer}` — the answer to the `FetchProfiles` command:
 // `{"Listed": [rows]}`, `"NoProfiles"` or `{"Failed": "why"}`.
 #define PUNKTFUNK_CONSOLE_PUSH_PROFILES 20
+
+// `{"fp_hex": "…", "profile": "…", "answer": HiddenAnswer}` — the answer to the `FetchHidden`
+// command: `{"Listed": [LibraryGame]}` or `{"Failed": "why"}`.
+#define PUNKTFUNK_CONSOLE_PUSH_HIDDEN 21
+
+// `HideAnswer` — the answer to the `SetHidden` command, echoing its host, profile and title.
+#define PUNKTFUNK_CONSOLE_PUSH_HIDE 22
 
 // The room `punktfunk_console_take_unlock` needs: the longest password the wire takes.
 #define PUNKTFUNK_CONSOLE_UNLOCK_MAX 512
@@ -117,8 +126,8 @@ PunktfunkConsole *punktfunk_console_new(const char *options_json,
 void punktfunk_console_free(PunktfunkConsole *c);
 
 // Draw one frame into `mtl_texture` (`width`×`height`) and submit it to the queue.
-// `scale` is design units per pixel; `0` takes the shell's own formula. `false` = nothing
-// drawn (idle, or the texture could not be wrapped): present nothing.
+// `scale` is device pixels per design unit; `0` takes the shell's own formula. `false` =
+// nothing drawn (idle, or the texture could not be wrapped): present nothing.
 //
 // # Safety
 // `c` is live. `mtl_texture` is an `id<MTLTexture>` from the console's device, render-target
@@ -129,6 +138,14 @@ bool punktfunk_console_frame(const PunktfunkConsole *c,
                              uint32_t height,
                              PunktfunkInsets insets,
                              double scale);
+
+// Whether `punktfunk_console_frame` at `width`×`height` would draw now. Ask before taking a
+// drawable: a tick an idle console holds then takes none, and the frame that follows judges
+// by this call's instant. A pushed navigate or prompt draws.
+//
+// # Safety
+// `c` is live.
+bool punktfunk_console_wants_frame(const PunktfunkConsole *c, uint32_t width, uint32_t height);
 
 // A discrete menu event: 0..3 move up/down/left/right, 4 confirm, 5 back, 6 secondary (Y),
 // 7 tertiary (X), 8 jump back (L1), 9 jump forward (R1), 10/11 a remote's OK down/up (acts
@@ -226,7 +243,7 @@ void punktfunk_console_avatar(const PunktfunkConsole *c,
 // `c` is live.
 char *punktfunk_console_next_event(const PunktfunkConsole *c);
 
-// Every `ConsoleCmd` queued since the last call, as a JSON array (`[]` when none). Free with
+// Every `ConsoleCmd` queued since the last call, as a JSON array, or NULL when none. Free with
 // `punktfunk_console_string_free`.
 //
 // # Safety
@@ -236,6 +253,15 @@ char *punktfunk_console_drain_cmds(const PunktfunkConsole *c);
 // The console's background palettes in cycle order, as `[{"id", "name"}]`: what a native
 // picker offers for `ui_palette`. Free with `punktfunk_console_string_free`.
 char *punktfunk_console_palettes(void);
+
+// Word the Rust side's text in the first of `languages_json` that Punktfunk ships, a JSON
+// array of BCP-47 tags, most preferred first. `punktfunk_console_new` does this from its
+// `languages`; call it first when the palettes or the PyroWave warning are read with no
+// console. NULL or bad JSON leaves the language as it was.
+//
+// # Safety
+// `languages_json` is NULL or a NUL-terminated string.
+void punktfunk_console_set_languages(const char *languages_json);
 
 // Free a string from `punktfunk_console_next_event`, `punktfunk_console_drain_cmds` or
 // `punktfunk_console_palettes`.

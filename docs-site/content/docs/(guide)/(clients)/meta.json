@@ -3,13 +3,13 @@
   "pages": [
     "install-client",
     "pairing",
+    "play-on-this-device",
     "clients",
     "browser-client",
     "samsung-tv",
     "moonlight",
     "steam-deck",
     "linux-arm",
-    "client-settings",
     "presets-and-links"
   ]
 }

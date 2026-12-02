@@ -3,8 +3,10 @@
 //!
 //! [`AuSection`] writes through a [`SectionView`] the caller mapped, and owns the ready event
 //! from then on. Every field past the host-stamped layout is written through atomic views over
-//! the mapping — the encode thread is the only writer, the host reads under the `latest`
-//! token's generation check.
+//! the mapping. The encode thread publishes the access units; the frame source and the control
+//! path write the counters and the state word, and [`EncodeSession::rebase`] frees unread
+//! slots. The host reads under the `latest` token's generation check and frees the slots it
+//! takes.
 
 use std::collections::VecDeque;
 use std::mem::offset_of;
@@ -54,7 +56,7 @@ impl AuSection {
     ) -> Result<Self, Fail> {
         // The header read below needs the whole fixed layout to be there.
         if (section_bytes as usize) < au::HEAP_OFFSET {
-            tracing::info!("encode: AU section of {section_bytes} B is shorter than its layout");
+            tracing::warn!("encode: AU section of {section_bytes} B is shorter than its layout");
             return Err((-9, "section"));
         }
         let mut raw = [0u8; au::AU_HEADER_SIZE];
@@ -63,7 +65,7 @@ impl AuSection {
         let fits =
             au::au_readable(&header) && au::section_bytes(header.heap_bytes) <= section_bytes;
         if !fits {
-            tracing::info!("encode: AU section unreadable: {header:?} in {section_bytes} B");
+            tracing::warn!("encode: AU section unreadable: {header:?} in {section_bytes} B");
             return Err((-9, "section"));
         }
         // SAFETY: the caller's contract — `event` is ours alone to close from here on.
@@ -170,6 +172,10 @@ impl AuSection {
         self.u64_at(off).store(v, Ordering::Relaxed);
     }
 
+    pub fn load_u64(&self, off: usize) -> u64 {
+        self.u64_at(off).load(Ordering::Relaxed)
+    }
+
     pub fn add_u32(&self, off: usize, n: u32) -> u32 {
         self.u32_at(off).fetch_add(n, Ordering::Relaxed) + n
     }
@@ -195,6 +201,10 @@ pub enum Ctl {
     /// The newest wire index the client confirmed and the sixteen before it as bits; `None`
     /// restores the chain.
     SetReferenceFloor(Option<(u32, u16)>),
+    /// The same confirmations whatever the link, for the kept anchor.
+    NoteConfirmed(Option<(u32, u16)>),
+    /// Whether a wave heals the client's decoder.
+    SetWaveHeals(bool),
 }
 
 impl Ctl {
@@ -211,6 +221,10 @@ impl Ctl {
             wire::ENCODE_CTL_SET_REFERENCE_FLOOR => Self::SetReferenceFloor(
                 (req.arg1 & 1 != 0).then_some((req.arg0, (req.arg1 >> 1) as u16)),
             ),
+            wire::ENCODE_CTL_NOTE_CONFIRMED => Self::NoteConfirmed(
+                (req.arg1 & 1 != 0).then_some((req.arg0, (req.arg1 >> 1) as u16)),
+            ),
+            wire::ENCODE_CTL_SET_WAVE_HEALS => Self::SetWaveHeals(req.arg0 != 0),
             _ => return None,
         })
     }
@@ -247,6 +261,9 @@ impl EncodeSession {
         section.store_u32(offset_of!(AuHeader, generation), generation);
         section.store_u32(offset_of!(AuHeader, wire_seq_base), request.wire_seq_base);
         section.store_u32(offset_of!(AuHeader, encoder_state), au::ENCODER_CLOSED);
+        // Before the thread starts and the open reply goes, so the host never sends a floor op
+        // that the cells would then overtake.
+        section.store_u32(offset_of!(AuHeader, reads_ack_cells), 1);
         Self {
             request,
             section,

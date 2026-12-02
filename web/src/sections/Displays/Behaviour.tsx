@@ -1,6 +1,6 @@
 // How this host treats a device that connects (design/web-console-structure-2026-10.md §5.4).
 //
-// The presets are ON THE PAGE, one line each: hiding them behind a button hid the page's answers.
+// The presets are ON THE PAGE, one line each: behind a button they would hide the page's answers.
 // Hovering or focusing one redraws the map and the ghost; the sentence above says what is in
 // force. Customise is a dialog: the questions and a live sentence, a focused edit.
 //
@@ -38,6 +38,7 @@ import { type PolicyPatch, PolicyQuestions } from "./PolicyQuestions";
 /** Default first (the safe baseline), then the situational ones. */
 const PRESET_ORDER = [
 	"default",
+	"play-together",
 	"shared-desktop",
 	"hotdesk",
 	"workstation",
@@ -106,7 +107,7 @@ export const BehaviourPicker: FC<BehaviourPickerProps> = ({
 						<PresetCard
 							key={id}
 							title={presetLabel(id)}
-							summary={p.summary}
+							summary={presetSummary(id, p.summary)}
 							selected={current === id}
 							busy={busy}
 							onClick={() => onApply({ ...policy, preset: id })}
@@ -126,7 +127,8 @@ export const BehaviourPicker: FC<BehaviourPickerProps> = ({
 								...policy,
 								preset: "custom",
 								...p.fields,
-								game_session: p.game_session ?? policy.game_session ?? "auto",
+								game_session:
+									p.game_session ?? policy.game_session ?? "dedicated",
 							})
 						}
 						actions={
@@ -271,7 +273,10 @@ export const CustomiseDialog: FC<{
 					<DialogTitle>{m.display_customise()}</DialogTitle>
 				</DialogHeader>
 				<PolicyQuestions
-					value={{ ...effective, game_session: policy.game_session ?? "auto" }}
+					value={{
+						...effective,
+						game_session: policy.game_session ?? "dedicated",
+					}}
 					axes={HOST_AXES.filter((a) => enforced.includes(a))}
 					onSet={set}
 					busy={busy}
@@ -293,6 +298,19 @@ export const CustomiseDialog: FC<{
 	);
 };
 
+/** What a built-in preset does, in the console's words; the host's line for a preset it lacks. */
+const PRESET_SUMMARY: Record<string, () => string> = {
+	default: () => m.display_preset_default_hint(),
+	"gaming-rig": () => m.display_preset_gaming_rig_hint(),
+	"shared-desktop": () => m.display_preset_shared_desktop_hint(),
+	hotdesk: () => m.display_preset_hotdesk_hint(),
+	workstation: () => m.display_preset_workstation_hint(),
+	"play-together": () => m.display_preset_play_together_hint(),
+};
+
+export const presetSummary = (id: string, host: string): string =>
+	PRESET_SUMMARY[id]?.() ?? host;
+
 export const presetLabel = (id: string): string =>
 	({
 		default: m.display_preset_default(),
@@ -300,4 +318,5 @@ export const presetLabel = (id: string): string =>
 		"shared-desktop": m.display_preset_shared_desktop(),
 		hotdesk: m.display_preset_hotdesk(),
 		workstation: m.display_preset_workstation(),
+		"play-together": m.display_preset_play_together(),
 	})[id] ?? id;

@@ -32,12 +32,11 @@ mod shots;
 
 mod launch_hold;
 mod profile_gate;
+mod pseudo;
 mod unlock_gate;
 
-/// Pins `motion_spring` (vectors v2). v1 `motion` still exists for other clients; this
-/// transition is a spring, not that ease-out, so sampling v1 would pass a curve we do not run.
-///
-/// The redesign's motion table vs `motion_springs` in `console-vectors.json`.
+/// The redesign's motion table against `motion_springs` in `console-vectors.json`: each
+/// spring's response and damping, and the press, tab-slide and entrance numbers.
 #[test]
 fn the_motion_table_matches_the_shared_vectors() {
     use crate::anim::springs;
@@ -114,8 +113,8 @@ fn tabs_match_the_shared_vectors() {
     assert_eq!(have, want);
 }
 
-/// Shared throwaway config dir. Settings SAVE on adjust; a second `OnceLock` here
-/// would pick a second directory and the other test's loads would miss its writes.
+/// Shared throwaway config dir. One `OnceLock` for the binary: a second copy races the env
+/// write.
 use crate::screens::settings::tests::fake_home;
 
 fn hosts() -> Vec<HostRow> {
@@ -282,7 +281,8 @@ fn navigation_lap() {
 }
 
 /// Back climbs one layer a press: Settings' rows, its sections, the tab, then the exit
-/// question, whose Back stays. An Apple host cannot exit, so its tab's Back does nothing.
+/// question, whose Back stays. An Apple TV cannot exit, so its tab's Back does nothing; a Mac
+/// asks and quits.
 #[test]
 fn back_climbs_from_settings_rows_to_the_exit_question() {
     let (mut s, _console, _library) = shell(vec![Screen::Home(HomeScreen::new())]);
@@ -308,16 +308,33 @@ fn back_climbs_from_settings_rows_to_the_exit_question() {
         "the question's back stays"
     );
 
-    let mut opts = test_options();
-    opts.platform = Platform::Apple;
-    let (console, library) = (ConsoleShared::default(), LibraryShared::default());
-    let home = vec![Screen::Home(HomeScreen::new())];
-    let mut s = Shell::new(console, library, ConsoleBus::default(), opts, home).unwrap();
-    s.sync();
+    let apple = |tv| {
+        let mut opts = test_options();
+        opts.platform = Platform::Apple;
+        opts.tv = tv;
+        let (console, library) = (ConsoleShared::default(), LibraryShared::default());
+        let home = vec![Screen::Home(HomeScreen::new())];
+        let mut s = Shell::new(console, library, ConsoleBus::default(), opts, home).unwrap();
+        s.sync();
+        s
+    };
+    let mut tv = apple(true);
     for _ in 0..3 {
-        s.handle_menu(MenuEvent::Back);
+        tv.handle_menu(MenuEvent::Back);
     }
-    assert!(s.at_root() && s.stack.len() == 1 && s.take_action().is_none());
+    assert!(tv.at_root() && tv.stack.len() == 1 && tv.take_action().is_none());
+
+    let mut mac = apple(false);
+    for _ in 0..2 {
+        mac.handle_menu(MenuEvent::Back);
+    }
+    finish_motion(&mut mac);
+    assert!(
+        matches!(mac.stack.as_slice(), [_, Screen::Prompt(_)]),
+        "a Mac asks"
+    );
+    mac.handle_menu(MenuEvent::Confirm);
+    assert!(matches!(mac.take_action(), Some(OverlayAction::Quit)));
 }
 
 /// A tab root that places nothing to focus parks focus on its tab, where Down stays;
@@ -514,6 +531,7 @@ fn down_from_a_card_lands_on_its_games_and_launches_there() {
             running: false,
             endable: false,
             install: None,
+            overrides: None,
         }],
     );
     frame(&mut s);
@@ -555,6 +573,7 @@ fn a_fetch_clears_the_previous_hosts_list() {
             running: false,
             endable: false,
             install: None,
+            overrides: None,
         }],
     );
     s.sync();
@@ -663,6 +682,7 @@ fn a_pinned_cards_library_launches_with_its_preset() {
             name: "HDR".into(),
             accent: None,
             bitrate_kbps: None,
+            host_screen: None,
         }),
         ..rows[0].clone()
     };
@@ -700,6 +720,7 @@ fn a_pinned_cards_library_launches_with_its_preset() {
             running: false,
             endable: false,
             install: None,
+            overrides: None,
         }],
     );
     // Down past the Desktops band, which arrives focused and launches nothing.
@@ -741,6 +762,7 @@ fn a_primary_tiles_library_leaves_the_preset_to_the_binding() {
             running: false,
             endable: false,
             install: None,
+            overrides: None,
         }],
     );
     s.handle_menu(MenuEvent::Confirm);
@@ -763,7 +785,7 @@ fn wake_gates_input_in_the_same_press() {
         .expect("Waking card raised in the SAME call as the A press");
     assert_eq!(w.name, "Office Tower");
     assert!(!w.online);
-    // Gate the next input. `sync` (first in handle_menu) must not clear the
+    // Gate the next input. `sync` (first in `menu_event`) must not clear the
     // placeholder before the service thread reports a real status.
     assert!(s.handle_menu(MenuEvent::Move(MenuDir::Right)).is_none());
     assert!(
@@ -773,6 +795,29 @@ fn wake_gates_input_in_the_same_press() {
     s.handle_menu(MenuEvent::Back);
     assert!(s.wake.is_none());
     assert!(s.handle_menu(MenuEvent::Move(MenuDir::Left)).is_some());
+}
+
+/// With Auto-wake off, OK on a sleeping host dials at once: no wake card is raised and the
+/// service is asked for no wake.
+#[test]
+fn ok_on_a_sleeping_host_dials_with_auto_wake_off() {
+    let (mut s, console, _library) = shell(vec![Screen::Home(HomeScreen::new())]);
+    let mut rows = hosts();
+    rows[1].auto_wake_off = true;
+    console.set_hosts(rows);
+    s.sync();
+    s.handle_menu(MenuEvent::Move(MenuDir::Right));
+    s.handle_menu(MenuEvent::Confirm);
+    assert!(s.wake.is_none(), "no wake card");
+    assert!(matches!(
+        s.take_action(),
+        Some(OverlayAction::Launch { launch: None, .. })
+    ));
+    let asked = s.bus.drain();
+    assert!(
+        !asked.iter().any(|c| matches!(c, ConsoleCmd::Wake { .. })),
+        "no wake asked of the service"
+    );
 }
 
 /// A on the wake card's Try Again acts on the card: the tab hidden under it does not dip.
@@ -962,29 +1007,70 @@ fn the_licences_page_through_a_hosts_notices() {
     assert!(matches!(s.stack.last(), Some(Screen::Home(_))));
 }
 
-/// The stream controls draw without a host, and a pad leaves them with B.
+/// The shortcuts page draws without a host, and a pad leaves it with B.
 #[test]
-fn the_stream_controls_draw_and_a_pad_leaves_them() {
+fn the_shortcuts_page_draws_and_a_pad_leaves_it() {
     let fonts = crate::theme::build_fonts().unwrap();
     let mut surface = skia_safe::surfaces::raster_n32_premul((1280, 800)).unwrap();
     let mut settings = pf_client_core::trust::Settings::default();
     let lib = crate::library::LibraryShared::default();
-    let controls = crate::screens::controls::ControlsScreen::new(&crate::screens::Ctx::test(
-        &mut settings,
-        &lib,
-    ));
+    let ctx = crate::screens::Ctx::test(&mut settings, &lib);
+    let page = crate::screens::shortcuts::ShortcutsScreen::new(&ctx, Default::default());
     let (mut s, _console, _library) = shell(vec![
         Screen::Home(HomeScreen::new()),
-        Screen::Controls(controls),
+        Screen::Shortcuts(page),
     ]);
     s.render(surface.canvas(), 1280, 800, &fonts, None, None, &[]);
-    let Some(Screen::Controls(c)) = s.stack.last() else {
-        panic!("the controls are on top");
+    let Some(Screen::Shortcuts(p)) = s.stack.last() else {
+        panic!("the page is on top");
     };
-    assert_eq!(c.title(), "Stream controls");
+    assert_eq!(p.title(), "Shortcuts");
     s.handle_menu(MenuEvent::Back);
     finish_motion(&mut s);
     assert!(matches!(s.stack.last(), Some(Screen::Home(_))));
+}
+
+/// A recording shortcut takes the host's test mode as the input test does; the chord held
+/// when the first button lifts is saved, and the test mode ends with the recording.
+#[test]
+fn a_recording_shortcut_takes_the_pad_and_saves_its_chord() {
+    use crate::model::{ConsoleCmd, PadTestState};
+    use pf_client_core::shortcuts::{button_bit, Shortcuts, Trigger};
+    let fonts = crate::theme::build_fonts().unwrap();
+    let mut surface = skia_safe::surfaces::raster_n32_premul((1280, 800)).unwrap();
+    let mut settings = pf_client_core::trust::Settings::default();
+    let lib = crate::library::LibraryShared::default();
+    let ctx = crate::screens::Ctx::test(&mut settings, &lib);
+    let client = crate::screens::shortcuts::client(ctx.device.platform);
+    let mut row =
+        crate::screens::shortcuts::ShortcutRowScreen::edit(&ctx, Default::default(), client, 0);
+    row.start_recording();
+    let (mut s, console, _library) = shell(vec![
+        Screen::Home(HomeScreen::new()),
+        Screen::ShortcutRow(Box::new(row)),
+    ]);
+    let mut frame = |s: &mut Shell| s.render(surface.canvas(), 1280, 800, &fonts, None, None, &[]);
+    frame(&mut s);
+    assert!(s.bus.drain().contains(&ConsoleCmd::PadTest { on: true }));
+    for held in [&[][..], &["Y"], &["Y", "B"], &["B"]] {
+        console.set_pad_test(PadTestState {
+            held: held.iter().map(|h| h.to_string()).collect(),
+            axes: Vec::new(),
+            ..PadTestState::default()
+        });
+        frame(&mut s);
+    }
+    let saved = Shortcuts::parse(&s.settings.shortcuts);
+    let yb = ["y", "b"].map(|n| button_bit(n).unwrap()).to_vec();
+    assert_eq!(
+        saved.bindings[0].trigger,
+        Trigger::Pad {
+            buttons: yb,
+            hold: false
+        }
+    );
+    frame(&mut s);
+    assert!(s.bus.drain().contains(&ConsoleCmd::PadTest { on: false }));
 }
 
 /// The host's test mode follows the test screen: on while it is on top, drawn from the
@@ -1007,6 +1093,7 @@ fn the_input_test_turns_the_hosts_test_mode_on_and_off() {
         console.set_pad_test(PadTestState {
             held: vec!["B".into()],
             axes: vec![("LX".into(), 0.5)],
+            ..PadTestState::default()
         });
         frame(&mut s);
     }
@@ -1110,6 +1197,40 @@ fn a_hardware_space_types_one_space() {
     s.text_input("knight");
     let typed = s.edit_field().map(|f| f.text);
     assert_eq!(typed.as_deref(), Some("hollow knight"));
+}
+
+/// An input method's text in progress reaches the field's frame but not its value. The commit
+/// replaces it, an empty edit ends it, and the keys it takes meanwhile never edit the field.
+#[test]
+fn text_in_progress_stays_out_of_the_value() {
+    use crate::input::Key;
+    let fonts = crate::theme::build_fonts().unwrap();
+    let mut surface = skia_safe::surfaces::raster_n32_premul((1280, 800)).unwrap();
+    let host = hosts().remove(0);
+    let search = crate::screens::search::SearchScreen::new(&host, &Default::default());
+    let (mut s, _console, _library) = shell(vec![
+        Screen::Home(HomeScreen::new()),
+        Screen::Search(search),
+    ]);
+    let typed = |s: &Shell| s.edit_field().map(|f| f.text).unwrap_or_default();
+    s.text_input("ff");
+    s.preedit("にほん");
+    assert_eq!(typed(&s), "ff");
+    s.render(surface.canvas(), 1280, 800, &fonts, None, None, &[]);
+    assert_eq!(s.ui.preedit, "にほん", "the field draws it");
+    assert!(s.ui.caret.get().is_some(), "and says where its caret is");
+    for key in [Key::Backspace, Key::Left, Key::Return, Key::Escape] {
+        assert!(s.key(key, false, false), "{key:?} is the input method's");
+    }
+    assert!(s.editing());
+    assert_eq!(typed(&s), "ff");
+    s.text_input("日本");
+    assert_eq!(typed(&s), "ff日本");
+    assert!(s.preedit.is_empty(), "the commit replaced it");
+    s.preedit("ご");
+    s.preedit("");
+    s.key(Key::Backspace, false, false);
+    assert_eq!(typed(&s), "ff日", "an empty edit ended it");
 }
 
 #[test]
@@ -1308,7 +1429,7 @@ fn a_long_press_is_secondary_on_the_row_under_the_finger() {
     use pf_client_core::console::{PointerButton, PointerInput};
     let (mut s, _) = rendered_settings();
     let bitrate = match s.stack.last() {
-        Some(Screen::Settings(scr)) => scr.row_rect_for_test(4).expect("Bitrate drew"),
+        Some(Screen::Settings(scr)) => scr.row_rect_for_test(5).expect("Bitrate drew"),
         _ => panic!("settings is not on top"),
     };
     let (x, y) = (bitrate.center_x(), bitrate.center_y());
@@ -1542,9 +1663,9 @@ fn frame(s: &mut Shell) {
     s.render(surface.canvas(), 480, 300, &fonts, None, None, &pads);
 }
 
-/// The shape of a double-card report: a tab switch into Games, Down onto the Desktops
-/// tile, and the plate a shift off the tile it rests on. Through the shell, with its clock,
-/// its tab slide and a TV's scale, the library tree's plate must sit on that tile.
+/// A tab switch into Games, then Down onto the Desktops tile: the library tree's plate must
+/// sit on that tile, not a shift off it. Through the shell, with its clock, its tab slide
+/// and a TV's scale.
 #[test]
 fn the_plate_sits_on_the_desktops_tile_after_a_tab_switch() {
     let fonts = crate::theme::build_fonts().unwrap();
@@ -1595,6 +1716,7 @@ fn mixed_library(library: &LibraryShared) {
             running: false,
             endable: false,
             install: None,
+            overrides: None,
         }
     };
     library.set_games(
@@ -2078,6 +2200,7 @@ fn apply_is_offered_only_when_the_default_is_the_layer_that_wins() {
             name: "Work".into(),
             accent: None,
             bitrate_kbps,
+            host_screen: None,
         })
     };
     for (bound, want) in [
@@ -2229,12 +2352,12 @@ fn the_announcement_names_the_trailing_actions() {
     }
     assert_eq!(
         s.focus_announcement().as_deref(),
-        Some("Add Host, Register a host by address")
+        Some("Add host, By address")
     );
     s.handle_menu(MenuEvent::Move(MenuDir::Right));
     assert_eq!(
         s.focus_announcement().as_deref(),
-        Some("Rescan, Look for hosts on this network again")
+        Some("Scan again, Find hosts on this network")
     );
 }
 
@@ -2296,10 +2419,9 @@ fn column_means(surface: &mut skia_safe::Surface, w: i32, h: i32, rows: i32) -> 
         .collect()
 }
 
-/// The takeover's backdrop covers the surface, not the safe rect. It used to paint at the
-/// inset size under the layout translate, so the cutout strip kept the frame's first aurora
-/// with no vignette over it and seamed down the inset edge — barely visible in a capture,
-/// obvious on the glass.
+/// The takeover's backdrop covers the surface, not the safe rect. Painted at the inset size
+/// under the layout translate, the cutout strip would keep the frame's first aurora with no
+/// vignette over it and seam down the inset edge.
 #[test]
 fn the_takeover_field_reaches_past_a_side_cutout() {
     let (mut s, _console, _library) = shell(vec![Screen::Home(HomeScreen::new())]);
@@ -2404,6 +2526,7 @@ fn dump_phone_home() {
             running: false,
             endable: false,
             install: None,
+            overrides: None,
         })
         .collect();
     library.set_games(&library.req(), games);
@@ -2549,6 +2672,7 @@ fn dump_device_marks() {
         detail: format!("{id} · gamepad · dpad"),
         forwarded: true,
         rumble: true,
+        audio: false,
     };
     let pads = vec![
         pad(
@@ -2694,4 +2818,60 @@ fn an_explainer_reaches_the_shells_tray_in() {
     ));
     assert_eq!(pin.view().foot(&ctx), None);
     assert_eq!(pin.pinned(1.0, &ctx), (0.0, 0.0));
+}
+
+/// A toast over the Games tab sits above the focused title's band, never on its lines.
+#[test]
+fn a_toast_clears_the_focused_titles_band() {
+    let (mut s, _console, library) = shell(vec![
+        Screen::Home(HomeScreen::new()),
+        Screen::Library(LibraryScreen::new(&hosts()[0])),
+    ]);
+    s.fake_clock = Some((100.0, 0.4));
+    let game = crate::library::LibraryGame {
+        id: "steam:570".into(),
+        title: "Dota 2".into(),
+        store: "steam".into(),
+        launcher: false,
+        icon: String::new(),
+        platform: Some("PC".into()),
+        developer: None,
+        year: None,
+        genres: Vec::new(),
+        stats: None,
+        running: false,
+        endable: false,
+        install: None,
+        overrides: None,
+    };
+    library.set_games(&library.req(), vec![game]);
+    s.show_toast("Dota 2 is hidden for Kid".into());
+    let fonts = crate::theme::build_fonts().unwrap();
+    let viewport = crate::console::Viewport {
+        width: 1280,
+        height: 800,
+        insets: crate::console::Insets::default(),
+        scale: Some(1.0),
+    };
+    let mut surface = skia_safe::surfaces::raster_n32_premul((1280, 800)).unwrap();
+    for _ in 0..3 {
+        s.render_in(surface.canvas(), &viewport, &fonts, None, None, &[]);
+    }
+    crate::textprobe::begin();
+    s.render_in(surface.canvas(), &viewport, &fonts, None, None, &[]);
+    let runs = crate::textprobe::end();
+    let band_top = (800.0 - BOTTOM_BAND - crate::widgets::FOOT_TITLE_H) as f32;
+    let toast = runs
+        .iter()
+        .find(|r| r.text == "Dota 2 is hidden for Kid")
+        .expect("the toast is drawn");
+    assert!(
+        runs.iter()
+            .any(|r| r.text != toast.text && r.y0 >= band_top),
+        "the focused title's band shows: {runs:?}"
+    );
+    assert!(
+        toast.y1 <= band_top,
+        "{toast:?} reaches into the band at {band_top}"
+    );
 }

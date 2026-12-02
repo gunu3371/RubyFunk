@@ -1,17 +1,24 @@
 package io.unom.punktfunk.models
 
+import androidx.annotation.StringRes
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.GridView
 import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.geometry.Rect
+import io.unom.punktfunk.kit.R
 import io.unom.punktfunk.kit.library.GameEntry
 import io.unom.punktfunk.kit.security.KnownHost
 
-/** Bottom-bar destinations (the immersive stream view is shown full-screen, outside the bar). */
-enum class Tab(val label: String, val icon: ImageVector) {
-    Connect("Connect", Icons.Filled.Home),
-    Settings("Settings", Icons.Filled.Settings),
+/**
+ * The touch shell's destinations: the hosts, their games, the settings. The stream is shown
+ * full-screen, outside the bar.
+ */
+enum class Tab(@StringRes val label: Int, val icon: ImageVector) {
+    Connect(R.string.hosts_tab, Icons.Filled.Home),
+    Library(R.string.hosts_tab_library, Icons.Filled.GridView),
+    Settings(R.string.hosts_tab_settings, Icons.Filled.Settings),
 }
 
 /**
@@ -95,15 +102,16 @@ data class ActiveSession(
     val launchedFromLibrary: Boolean = false,
     /**
      * Which of [hostId]'s shelves that library launch came off: the pinned host+preset card's
-     * preset id (design §5.2a), or null for the host's own tile. Carried purely so the return
-     * trip above lands back on the SAME shelf — a player who launched from a pinned card is still
-     * on that card when the game exits, and coming back to the host's default shelf would silently
-     * change what the next title streams with.
+     * preset id (`client-settings-profiles.md` §5.2a), or null for the host's own tile. Carried
+     * purely so the return trip above lands back on the SAME shelf — a player who launched from a
+     * pinned card is still on that card when the game exits, and coming back to the host's
+     * default shelf would silently change what the next title streams with.
      */
     val libraryPresetId: String? = null,
     /**
      * The launched title whose game is not up yet: the stream screen veils the picture with its
-     * poster until the host reports the game running. Null for a desktop connect or a launcher tile.
+     * poster until the host reports the game running. Null for a desktop connect, a launcher tile
+     * or a launch from the console shelf, which holds its own.
      */
     val launchHold: LaunchHold? = null,
     /** The dial that started this session, for a redial after the connection is lost. */
@@ -112,8 +120,8 @@ data class ActiveSession(
 
 /**
  * A held launch: where to ask after it (the shelf's host, on the management lane) and the tile its
- * cover flies out of. [sourceRect] is in window coordinates and null when the launch came off
- * something with no tile — the console shelf, which the Rust shell draws.
+ * cover flies out of. [sourceRect] is in window coordinates and null when no usable frame was
+ * recorded for the tile (`TileFrames.rect`).
  */
 data class LaunchHold(
     val game: GameEntry,
@@ -131,10 +139,3 @@ data class LaunchHold(
  * default one wearing the same name.
  */
 data class LibraryReturn(val hostId: String, val presetId: String? = null)
-
-/** Trust state of a host, shown as a colored pill on its card. */
-enum class HostStatus(val label: String) {
-    PAIRED("Paired"),
-    PAIRING("PIN pairing"),
-    TOFU("Trust on first use"),
-}

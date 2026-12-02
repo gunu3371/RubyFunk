@@ -7,7 +7,8 @@ use jni::sys::{jboolean, jint, jlong};
 use jni::EnvUnowned;
 use punktfunk_core::client::{ConnectParams, NativeClient};
 use punktfunk_core::config::{CompositorPref, GamepadPref, Mode};
-use punktfunk_core::quic::v2::msg::{ProfileUnlock, Zeroizing};
+use punktfunk_core::quic::v2::hello::ScreenWish;
+use punktfunk_core::quic::v2::msg::{self, ProfileUnlock, Zeroizing};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -15,28 +16,33 @@ use std::time::Duration;
 use super::{hex, jni_guard, lock_recover, parse_hex32, SessionHandle, SESSIONS};
 
 /// Machine token of the most recent `nativeConnect`/`nativePair` failure, taken (and cleared)
-/// by `nativeTakeLastError` so Kotlin can render a cause-specific message instead of the old
-/// catch-all "wrong PIN, or the host isn't armed" (which blamed the PIN for dead network paths
-/// — the moko0878-class support threads). The app runs one attempt at a time, so one slot
-/// suffices; a stale token is harmless (it is taken immediately after the failed call).
+/// by `nativeTakeLastError` so Kotlin can render a cause-specific message. The app runs one
+/// attempt at a time, so one slot suffices; a stale token is harmless (it is taken immediately
+/// after the failed call).
 static LAST_ERROR: Mutex<String> = Mutex::new(String::new());
 /// What the host said with that failure's refusal, beside its token; empty when it said nothing.
 static LAST_SAID: Mutex<String> = Mutex::new(String::new());
 /// The dial `nativeConnect` is blocked on was parked by the host for its operator.
 static DIAL_PENDING: AtomicBool = AtomicBool::new(false);
 
-/// Stable token for a failed pair/connect cause, matched by Kotlin (`ConnectErrors.kt`):
-/// a typed host rejection yields its `RejectReason::as_str()` token ("not-armed", "denied",
-/// "approval-timeout", …); transport-level causes map to "crypto" / "timeout" / "io" / "error".
-fn note_error(e: &punktfunk_core::error::PunktfunkError) {
+/// The stable token and the host's sentence for a failed pair or connect, matched by Kotlin
+/// (`ConnectErrors.kt`). A typed host rejection gives its `RejectReason::as_str()` token
+/// ("not-armed", "denied", "approval-timeout", …) and what the host said; transport causes give
+/// "crypto", "timeout" or "io", anything else "error", each with no sentence.
+fn error_token(e: &punktfunk_core::error::PunktfunkError) -> (&str, &str) {
     use punktfunk_core::error::PunktfunkError as E;
-    let (token, said) = match e {
+    match e {
         E::Rejected(r, said) => (r.as_str(), said.as_str()),
         E::Crypto => ("crypto", ""),
         E::Timeout => ("timeout", ""),
         E::Io(_) => ("io", ""),
         _ => ("error", ""),
-    };
+    }
+}
+
+/// Keep `e`'s token and sentence for `nativeTakeLastError` and `nativeTakeLastSaid`.
+fn note_error(e: &punktfunk_core::error::PunktfunkError) {
+    let (token, said) = error_token(e);
     *lock_recover(&LAST_ERROR) = token.to_string();
     *lock_recover(&LAST_SAID) = said.to_string();
 }
@@ -112,9 +118,9 @@ pub extern "system" fn Java_io_unom_punktfunk_kit_NativeBridge_nativeSetLowLaten
 }
 
 /// `debug.punktfunk.force_parts` = 1: arm slice-progressive parts delivery even when the
-/// Kotlin `FEATURE_PartialFrame` probe said no — the rebuild-free on-glass experiment for a
-/// decoder that may accept `BUFFER_FLAG_PARTIAL_FRAME` without declaring the feature (the NP3's
-/// c2.qti decoders declare nothing). Android-only; everywhere else the probe verdict stands.
+/// Kotlin `FEATURE_PartialFrame` probe said no, for a decoder that may accept
+/// `BUFFER_FLAG_PARTIAL_FRAME` without declaring the feature. Android-only; everywhere else the
+/// probe verdict stands.
 fn force_parts_sysprop() -> bool {
     crate::sys::sysprop(c"debug.punktfunk.force_parts").as_deref() == Some("1")
 }
@@ -148,58 +154,26 @@ fn rate_fallback_ladder(rate_hz: u32) -> &'static [u32] {
     }
 }
 
-/// Resolve the audio format this `Hello` should ASK for, from what Kotlin's setting requested —
-/// after proving this device can actually open it.
+/// Resolve the audio format this `Hello` ASKS for from Kotlin's setting, after proving this device
+/// can open it (`design/hi-res-audio.md` §7: a client that cannot open an output at the format it
+/// requests must not set `CLIENT_CAP_AUDIO_HIRES`). It has to happen before the handshake: AAudio
+/// grants an explicitly requested rate or fails the open, and the host does not renegotiate the
+/// plane mid-session (§6), so the fallback is made in the request.
 ///
-/// This is `design/hi-res-audio.md` §7's rule made mechanical: *"a client that cannot open a
-/// 96 kHz output must not set `CLIENT_CAP_AUDIO_HIRES`"*. It has to happen here, before the
-/// handshake, because after it there is no recovery: AAudio grants an explicitly-requested rate or
-/// fails the open (it never substitutes), the host does not renegotiate the plane mid-session
-/// (§6), and the only ways to play a wire of one rate through a stream of another are the wrong
-/// speed or a resampler nobody asked for — which §9 forbids in as many words ("say so and fall
-/// back, not resample quietly"). So the fall back happens where falling back is still free: in the
-/// request.
+/// A rate the device cannot open steps down [`rate_fallback_ladder`] and keeps the depth, so the
+/// session stays lossless. Every rung above the 48 kHz floor is probed with
+/// [`crate::audio::output_rate_is_openable`] until one holds; the floor is never probed, so an
+/// ordinary session opens no stream here.
 ///
-/// **Every rung above the floor is probed, and admitting the 44.1 kHz family made that matter
-/// more, not less.** When the ladder was 96 → 48 there was one uncertain rate; now there are four,
-/// and their odds are nothing alike — 44 100 Hz is granted by very nearly every Android output,
-/// 176 400 Hz by very nearly none, and 88 200 Hz by whatever the HAL happens to think. None of
-/// that is inferable from the number, so [`crate::audio::output_rate_is_openable`] opens a stream
-/// and reads back what it was granted, once per rung, until one holds.
-///
-/// Dropping the RATE keeps the depth, so a device that refuses the rate still gets a 24-bit
-/// lossless session rather than being pushed all the way back to Opus — the depth is where the
-/// plane earns its bandwidth anyway (and it is the half that is audible at all: §12).
-///
-/// The 48 kHz floor is never probed. It is universally supported, and the DEPTH never reaches
-/// AAudio at all (the device is opened as f32 on both planes — see `crate::audio`), so there is
-/// nothing about 16-vs-24-bit for a probe to discover. An ordinary session therefore opens no
-/// stream here and pays nothing.
-///
-/// # ⚠⚠ "Not asking" is `(0, 0)`, and it is NOT `(48 000, 16)`
-///
-/// Core's `advertised_client_caps` sets `CLIENT_CAP_AUDIO_HIRES` when **either field is non-zero**
-/// — it keys on *the caller specified a format*, not on *the format differs from the default*, and
-/// deliberately: 48 kHz/16-bit is the cheapest lossless rung as well as the legacy pair, so a
-/// "differs from the default" rule would make it the one rung on the ladder nobody could ask for.
-///
-/// So returning the legacy-looking `(48 000, 16)` for a user who chose **Standard (Opus)** does not
-/// mean "no request" — it advertises the capability, the host's gate accepts 48 kHz/16-bit as a
-/// perfectly supported format, and the host then silently gives that user the lossless `0xD3` plane
-/// at 1.5 Mbps in place of 256 kbps of Opus. This returned exactly that pair until it was caught by
-/// comparing all four clients; the desktop client and every pre-v24 `punktfunk_connect_ex*` send
-/// `(0, 0)`, and so does this now.
-///
-/// ⚠⚠ The reach of that slip grew on 2026-08-17: `PUNKTFUNK_AUDIO_HIRES` went default-ON, so where
-/// this used to need a host whose operator had opted in, it now lands on every host that has not
-/// deliberately opted out.
-///
-/// `(0, 0)` is also what keeps the `Hello` byte-identical to a legacy one, because the wire encodes
-/// an explicit 48 000/16 the same as absent — the difference lives entirely in the capability bit.
+/// "Not asking" is `(0, 0)`, not `(48 000, 16)`. Core's `advertised_client_caps` sets
+/// `CLIENT_CAP_AUDIO_HIRES` when either field is non-zero, so `(48 000, 16)` for the Standard
+/// (Opus) setting would request the lossless `0xD3` plane. A rate or depth core cannot carry
+/// resolves to `(0, 0)`. That pair also keeps the `Hello` byte-identical to a legacy one: the
+/// wire encodes an explicit 48 000/16 the same as absent, so the difference is the capability bit.
 fn resolve_requested_audio_format(rate_hz: u32, bits: u8, channels: u8) -> (u32, u8) {
     const HZ48: u32 = punktfunk_core::audio::SAMPLE_RATE_HZ;
-    /// "This session did not ask for the lossless plane" — see the ⚠⚠ section above for why this
-    /// is a pair of zeroes and not the legacy 48 000/16.
+    /// "This session did not ask for the lossless plane" — see the fn docs for why this is a
+    /// pair of zeroes and not the legacy 48 000/16.
     const UNSPECIFIED: (u32, u8) = (0, 0);
     // A format core would not carry — including Kotlin's `0`/`0` for the Opus setting — asks for
     // nothing, rather than being an error: the request is a preference, and an unrecognized one
@@ -278,6 +252,66 @@ fn video_caps(hdr: bool, ten_bit_sdr: bool, multi_slice: bool) -> u8 {
     caps
 }
 
+/// The `Hello`'s `CLIENT_CAP_*` bits for the session-level asks.
+///
+/// `pad_audio_ok` is the session negotiation, separate from the per-pad arrival bits: without it
+/// the host never emits the pad-audio plane. It follows the setting, so a user with pad audio
+/// off does not make the host provision endpoints.
+///
+/// `keep_host_audio` has the host tap its default playback device rather than park the desktop
+/// mix on a silent endpoint. It is a request with no host echo; an older host ignores it.
+///
+/// `client_cursor` is Desktop mouse mode with a mouse: Kotlin's `HostCursor` wears the host's
+/// pointer and says when the host composites it instead.
+fn client_caps(pad_audio_ok: bool, keep_host_audio: bool, client_cursor: bool) -> u8 {
+    use punktfunk_core::quic::{
+        CLIENT_CAP_CURSOR, CLIENT_CAP_KEEP_HOST_AUDIO, CLIENT_CAP_PAD_AUDIO,
+    };
+    let mut caps = 0;
+    if pad_audio_ok {
+        caps |= CLIENT_CAP_PAD_AUDIO;
+    }
+    if keep_host_audio {
+        caps |= CLIENT_CAP_KEEP_HOST_AUDIO;
+    }
+    if client_cursor {
+        caps |= CLIENT_CAP_CURSOR;
+    }
+    caps
+}
+
+/// The `CODEC_*` bits the `Hello` advertises: Kotlin's mask cut to the known codecs, and
+/// H.264|HEVC when none is left, so a bogus mask cannot advertise nothing and kill the
+/// handshake. PyroWave is the one bit naming no MediaCodec; it decodes as Vulkan compute.
+fn advertised_codecs(bits: u8) -> u8 {
+    use punktfunk_core::quic::{CODEC_AV1, CODEC_H264, CODEC_HEVC, CODEC_PYROWAVE};
+    let known = bits & (CODEC_H264 | CODEC_HEVC | CODEC_AV1 | CODEC_PYROWAVE);
+    if known == 0 {
+        CODEC_H264 | CODEC_HEVC
+    } else {
+        known
+    }
+}
+
+/// `s` unless it is empty: an empty launch id or profile asks for nothing, as `null` does.
+fn non_empty(s: Option<String>) -> Option<String> {
+    s.filter(|s| !s.is_empty())
+}
+
+/// The label the host files this device under: trimmed, and none when blank.
+fn device_label(name: Option<String>) -> Option<String> {
+    non_empty(name.map(|s| s.trim().to_string()))
+}
+
+/// The persistent identity as `(cert, key)` PEMs; anonymous unless both are present.
+fn identity_of(cert: String, key: String) -> Option<(String, String)> {
+    if cert.is_empty() || key.is_empty() {
+        None
+    } else {
+        Some((cert, key))
+    }
+}
+
 #[cfg(test)]
 mod caps_tests {
     use super::video_caps;
@@ -345,6 +379,10 @@ struct ConnectRequest {
     width: u32,
     height: u32,
     refresh_hz: u32,
+    /// The display's exact rate in millihertz, `59940` beside `refresh_hz` 60. `0`, or a rate
+    /// that is not `refresh_hz`'s fraction, asks for the whole rate.
+    #[serde(default)]
+    refresh_mhz: u32,
     /// Both non-empty ⇒ presented as the persistent identity, else anonymous.
     #[serde(default)]
     cert_pem: String,
@@ -427,6 +465,27 @@ struct ConnectRequest {
     /// `FEATURE_STUDIO_RANGE` ask.
     #[serde(default)]
     studio_range: bool,
+    /// The size the picture is shown at when the mode is larger ([`ConnectParams::view`]);
+    /// `0`×`0` names none.
+    #[serde(default)]
+    view_width: u32,
+    #[serde(default)]
+    view_height: u32,
+    /// A preset's screen wish ([`ScreenWish::parse`]'s spelling); empty or unreadable asks for
+    /// none.
+    #[serde(default)]
+    host_screen: String,
+    /// The size the picture has on the glass, in millimetres
+    /// ([`ConnectParams::display_mm`]); `0` on either side is unknown.
+    #[serde(default)]
+    display_width_mm: u16,
+    #[serde(default)]
+    display_height_mm: u16,
+}
+
+/// A `w`×`h` view, or `None` when either side is not positive.
+fn view_of(w: i64, h: i64) -> Option<(u32, u32)> {
+    Some((u32::try_from(w).ok()?, u32::try_from(h).ok()?)).filter(|&(w, h)| w > 0 && h > 0)
 }
 
 /// The request Kotlin's JSON names; `None` (logged) when it doesn't parse.
@@ -526,22 +585,54 @@ pub extern "system" fn Java_io_unom_punktfunk_kit_NativeBridge_nativeConnectWith
 }
 
 /// `NativeBridge.nativeProfileUnlockMessage(challenge, seatId, deviceFp, boxFp): ByteArray?` —
-/// the 152 bytes a profile's unlock key signs, with SHA-256 as the digest
+/// the [`msg::UNLOCK_SIGNED_LEN`] bytes a profile's unlock key signs, with SHA-256 as the digest
 /// ([`punktfunk_core::quic::v2::msg::unlock_signed_message`]). `seatId` is the seat's 32
 /// lowercase hex characters; the three arrays are 32 bytes each. Null for anything else.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_io_unom_punktfunk_kit_NativeBridge_nativeProfileUnlockMessage<
     'local,
 >(
-    mut env: EnvUnowned<'local>,
+    env: EnvUnowned<'local>,
     _this: JObject<'local>,
     challenge: JByteArray<'local>,
     seat_id: JString<'local>,
     device_fp: JByteArray<'local>,
     box_fp: JByteArray<'local>,
 ) -> JByteArray<'local> {
+    unlock_message(env, challenge, seat_id, device_fp, box_fp, false)
+}
+
+/// `NativeBridge.nativeLockedProfileUnlockMessage(challenge, profileId, deviceFp, boxFp):
+/// ByteArray?` — the [`msg::PROFILE_UNLOCK_SIGNED_LEN`] bytes a locked profile's unlock key signs,
+/// with SHA-256 as the digest
+/// ([`msg::profile_unlock_signed_message`]). `profileId` is 1 to 64 of `[A-Za-z0-9_-]`; the three
+/// arrays are 32 bytes each. Null for anything else.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_unom_punktfunk_kit_NativeBridge_nativeLockedProfileUnlockMessage<
+    'local,
+>(
+    env: EnvUnowned<'local>,
+    _this: JObject<'local>,
+    challenge: JByteArray<'local>,
+    profile_id: JString<'local>,
+    device_fp: JByteArray<'local>,
+    box_fp: JByteArray<'local>,
+) -> JByteArray<'local> {
+    unlock_message(env, challenge, profile_id, device_fp, box_fp, true)
+}
+
+/// The message a key signs for seat `id`, or for locked profile `id` when `profile`, as a Java
+/// array. Null for an array that is not 32 bytes, or an id the message refuses.
+fn unlock_message<'local>(
+    mut env: EnvUnowned<'local>,
+    challenge: JByteArray<'local>,
+    id: JString<'local>,
+    device_fp: JByteArray<'local>,
+    box_fp: JByteArray<'local>,
+    profile: bool,
+) -> JByteArray<'local> {
     env.with_env(|env| -> jni::errors::Result<JByteArray<'local>> {
-        let seat = seat_id.try_to_string(env)?;
+        let id = id.try_to_string(env)?;
         let fp = |a: &JByteArray| -> jni::errors::Result<Option<[u8; 32]>> {
             Ok(env.convert_byte_array(a)?.try_into().ok())
         };
@@ -549,7 +640,11 @@ pub extern "system" fn Java_io_unom_punktfunk_kit_NativeBridge_nativeProfileUnlo
         let (Some(c), Some(d), Some(b)) = (c, d, b) else {
             return Ok(JByteArray::default());
         };
-        match punktfunk_core::quic::v2::msg::unlock_signed_message(&c, &seat, &d, &b) {
+        let built = match profile {
+            false => msg::unlock_signed_message(&c, &id, &d, &b).map(|m| m.to_vec()),
+            true => msg::profile_unlock_signed_message(&c, &id, &d, &b).map(|m| m.to_vec()),
+        };
+        match built {
             Ok(m) => env.byte_array_from_slice(&m),
             Err(_) => Ok(JByteArray::default()),
         }
@@ -566,6 +661,7 @@ fn connect(req: ConnectRequest, prompts_unlock: bool, unlock: Option<ProfileUnlo
         width,
         height,
         refresh_hz,
+        refresh_mhz,
         cert_pem: cert,
         key_pem: key,
         pin_hex,
@@ -595,6 +691,11 @@ fn connect(req: ConnectRequest, prompts_unlock: bool, unlock: Option<ProfileUnlo
         preset_name,
         profile,
         studio_range,
+        view_width,
+        view_height,
+        host_screen,
+        display_width_mm,
+        display_height_mm,
     } = req;
     // Which shell asked, for the host's `handshake complete` line. Set before the dial: core reads
     // it once the host says it parses the block.
@@ -602,25 +703,17 @@ fn connect(req: ConnectRequest, prompts_unlock: bool, unlock: Option<ProfileUnlo
     let preset = preset_id.as_deref().and_then(|id| {
         punktfunk_core::quic::SessionPreset::new(id, preset_name.as_deref().unwrap_or(""))
     });
-    let launch = launch.filter(|s| !s.is_empty());
-    let profile = profile.filter(|s| !s.is_empty());
-    let device_name = device_name
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
-    let identity: Option<(String, String)> = if cert.is_empty() || key.is_empty() {
-        None
-    } else {
-        Some((cert, key))
-    };
-    // Slice-progressive parts, by decoder truth (Kotlin's FEATURE_PartialFrame probe) — with a
-    // sysprop escape hatch for the on-glass science question the probe can't answer: does the
-    // decoder ACTUALLY choke on BUFFER_FLAG_PARTIAL_FRAME input, or does it merely not declare
-    // the feature? (`adb shell setprop debug.punktfunk.force_parts 1` + stream restart; a codec
-    // that can't take parts errors recoverably and the reanchor gate + keyframe path recovers.)
+    let launch = non_empty(launch);
+    let profile = non_empty(profile);
+    let device_name = device_label(device_name);
+    let identity = identity_of(cert, key);
+    // Slice-progressive parts, by decoder truth (Kotlin's FEATURE_PartialFrame probe), or forced
+    // on by `debug.punktfunk.force_parts` for a decoder that may take BUFFER_FLAG_PARTIAL_FRAME
+    // input without declaring the feature.
     let force_parts = force_parts_sysprop();
     let frame_parts = frame_parts_ok || force_parts;
-    // The connect-time capability readout (`adb logcat -s pf.caps`): the P2 slice pipeline is
-    // inert client-side unless BOTH probes pass — this line is the one place that says which.
+    // The connect-time capability readout (`adb logcat -s pf.caps`): slice-progressive delivery
+    // needs multi_slice and partial_frame (or the sysprop), and this line says which it has.
     log::info!(
         target: "pf.caps",
         "decoder caps: multi_slice={} partial_frame={}{} hdr={} ten_bit_sdr={} studio_range={} \
@@ -648,10 +741,12 @@ fn connect(req: ConnectRequest, prompts_unlock: bool, unlock: Option<ProfileUnlo
         width,
         height,
         refresh_hz,
-    };
+        refresh_mhz: 0,
+    }
+    .stating(refresh_mhz);
     // Requested surround layout (2 = stereo / 6 = 5.1 / 8 = 7.1); anything else is stereo. The
     // host clamps it and echoes the resolved count in `connector.audio_channels`, which drives the
-    // decoder + AAudio layout (read in `crate::audio::AudioPlayback::start`).
+    // decoder + AAudio layout (read through `client.audio_format()` in `AudioPlayback::start`).
     let audio_channels = punktfunk_core::audio::normalize_channels(audio_channels);
     // The audio format, downgraded to something this device has PROVED it can open before the
     // `Hello` carries it — see `resolve_requested_audio_format` for why it cannot wait until
@@ -668,64 +763,23 @@ fn connect(req: ConnectRequest, prompts_unlock: bool, unlock: Option<ProfileUnlo
         reopens_audio: true,
         video_caps: video_caps(hdr_enabled, ten_bit_sdr, multi_slice_ok),
         audio_channels,
-        // The audio format this session ASKS for (resolved above). A non-default pair is what
-        // makes core set `CLIENT_CAP_AUDIO_HIRES` in the `Hello` — capable AND the user turned it
-        // on, the `VIDEO_CAP_444` precedent — and it is answered by the host re-formatting the
-        // wire, so it must never be advertised on a device that cannot open the output. The host
-        // may still decline; `connector.audio_codec`/`audio_sample_rate_hz`/`audio_bits` are what
-        // actually happened, and `crate::audio` opens the device from those, never from these.
+        // The audio format this session ASKS for (resolved above). A non-zero pair makes core set
+        // `CLIENT_CAP_AUDIO_HIRES`, so it must never name a format this device cannot open. The
+        // host may still decline: the device opens from `connector.audio_codec`,
+        // `audio_sample_rate_hz` and `audio_bits`, never from these.
         audio_rate_hz,
         audio_bits,
         // Legacy coupling: libopus here decodes either, and nothing on Android needs the other.
         audio_layout: punktfunk_core::audio::AudioLayout::Legacy,
         video_fit: punktfunk_core::video_fit::VideoFit::from_name(&video_fit),
-        // Codecs this device decodes (`VideoDecoders.decodableCodecBits`): H.264 + HEVC always,
-        // AV1 on a real `video/av01` decoder, PyroWave on a GPU that passes the probe — the one
-        // bit here naming no MediaCodec, since it decodes as Vulkan compute in `crate::pyro`.
-        // Masked to the known bits, falling back to H.264|HEVC on 0 so a bogus value cannot
-        // advertise nothing and kill the handshake. The host echoes its pick in `connector.codec`.
-        video_codecs: {
-            let bits = video_codecs
-                & (punktfunk_core::quic::CODEC_H264
-                    | punktfunk_core::quic::CODEC_HEVC
-                    | punktfunk_core::quic::CODEC_AV1
-                    | punktfunk_core::quic::CODEC_PYROWAVE);
-            if bits == 0 {
-                punktfunk_core::quic::CODEC_H264 | punktfunk_core::quic::CODEC_HEVC
-            } else {
-                bits
-            }
-        },
+        // Codecs this device decodes (`VideoDecoders.decodableCodecBits`). The host echoes its
+        // pick in `connector.codec`.
+        video_codecs: advertised_codecs(video_codecs),
         preferred_codec,
-        // No display-volume forwarding from Android yet (the panel tone-maps PQ itself via the
-        // Surface dataspace + static metadata) — the host keeps its virtual-display EDID defaults.
+        // Android forwards no display volume (the panel tone-maps PQ itself via the Surface
+        // dataspace + static metadata); the host keeps its virtual-display EDID defaults.
         display_hdr: None,
-        // CLIENT_CAP_PAD_AUDIO is the SESSION-level negotiation, separate from the per-pad
-        // arrival bits: without it the host never sets HOST_CAP_PAD_AUDIO and never emits 0xD1,
-        // so declaring a pad's render caps later would have nothing to gate. Gated on the
-        // settings so a user with pad audio off does not make the host provision endpoints.
-        client_caps: if pad_audio_ok {
-                punktfunk_core::quic::CLIENT_CAP_PAD_AUDIO
-            } else {
-                0
-            }
-            // The user's "Keep host audio playing" setting: the host taps whatever its default
-            // playback device already is instead of parking the desktop mix on a silent
-            // endpoint, so the speakers on the host PC stay live. REQUEST-only — there is no
-            // host-cap echo — so an older host ignores the bit and re-routes exactly as it
-            // always did ("the host went quiet"), never a broken session.
-            | if keep_host_audio {
-                punktfunk_core::quic::CLIENT_CAP_KEEP_HOST_AUDIO
-            } else {
-                0
-            }
-            // Desktop mouse mode with a mouse: Kotlin's HostCursor wears the host's pointer and
-            // tells the host when to composite it instead.
-            | if client_cursor {
-                punktfunk_core::quic::CLIENT_CAP_CURSOR
-            } else {
-                0
-            },
+        client_caps: client_caps(pad_audio_ok, keep_host_audio, client_cursor),
         // Slice-progressive delivery, by decoder truth (Kotlin probes FEATURE_PartialFrame on
         // every decoder this device would use; `debug.punktfunk.force_parts` overrides for the
         // on-glass experiment): AU prefixes then arrive as `Frame::part` pieces and the decode
@@ -734,18 +788,23 @@ fn connect(req: ConnectRequest, prompts_unlock: bool, unlock: Option<ProfileUnlo
         // The decode loop rebuilds its codec on a frame in a new format (`RunEnd::Reformat`).
         rebuilds_decoder: true,
         launch, // a store-qualified library id to boot into a game, or None for the desktop
-        name: device_name, // Kotlin's Build.MODEL — the host's approval-list / trust-store label
+        name: device_name, // Kotlin's `deviceName()` — the host's approval-list / trust-store label
         pin,    // Some → Crypto on host-fp mismatch
         identity, // owned (cert, key) PEM, or None (anonymous)
         preset,
         profile,
-        // An older Qualcomm display shows full-range BT.709 as studio, so ask for studio SDR. The
-        // decode path takes the range from the Welcome either way.
+        // An older Qualcomm display HAL (sm8150's `SelectCscType`) shows full-range BT.709 as
+        // studio, so ask for studio SDR. The decode path takes the range from the Welcome either
+        // way.
         studio_range,
-        // Handshake budget from Kotlin: ~10 s for a normal connect, ~185 s for "request access"
-        // (the host parks the connection until the operator approves the device — see ConnectScreen).
-        // No `cancel`: Kotlin drops the result (`Dial.cancelled`) rather than abort the dial — its
-        // connect runs on a pool thread, so a parked one costs a thread, not a stuck UI.
+        view: view_of(view_width.into(), view_height.into()),
+        screen_wish: ScreenWish::parse(&host_screen),
+        display_mm: (display_width_mm > 0 && display_height_mm > 0)
+            .then_some((display_width_mm, display_height_mm)),
+        // Handshake budget from Kotlin: `CONNECT_TIMEOUT_MS`, or `REQUEST_ACCESS_TIMEOUT_MS` for
+        // "request access" (the host parks the connection until the operator approves the device).
+        // No `cancel`: Kotlin drops the result (`HostServices.Ticket`) rather than abort the dial;
+        // its connect runs on a pool thread, so a parked one costs a thread, not a stuck UI.
         on_pending: Some(Arc::new(|| DIAL_PENDING.store(true, Ordering::Relaxed))),
         prompts_unlock,
         unlock,
@@ -757,24 +816,24 @@ fn connect(req: ConnectRequest, prompts_unlock: bool, unlock: Option<ProfileUnlo
     match dialed {
         Ok(client) => {
             let client = Arc::new(client);
-            // A forwarded cursor starts out of the picture: the host composites it until the
-            // mouse takes it (Kotlin's HostCursor), so no session starts without a pointer.
+            // A forwardable cursor starts composited by the host until the mouse takes it
+            // (Kotlin's HostCursor), so no session starts without a pointer.
             if client.host_caps() & punktfunk_core::quic::HOST_CAP_CURSOR != 0 {
                 let _ = client.set_cursor_render(false);
             }
             let handle = SessionHandle {
                 stats: Arc::new(crate::stats::VideoStats::new(client.hud_shared())),
                 client,
-                video: Mutex::new(None),
+                video: Default::default(),
                 video_started: std::sync::atomic::AtomicBool::new(false),
-                drain: Mutex::new(None),
+                drain: Default::default(),
                 #[cfg(target_os = "android")]
-                audio: Mutex::new(None),
+                audio: Default::default(),
                 #[cfg(target_os = "android")]
-                mic: Mutex::new(None),
+                mic: Default::default(),
                 #[cfg(target_os = "android")]
-                pad_audio: Mutex::new(None),
-                // A fresh session is never muted (mute is per-session UI state, not a setting).
+                pad_audio: Default::default(),
+                // The app seeds the mute the player last left (`nativeSetMicMuted`) before the capture opens.
                 mic_muted: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 access_seq: std::sync::atomic::AtomicU32::new(0),
                 // Reported by Kotlin at `surfaceCreated` and on every resize after it.
@@ -806,12 +865,13 @@ pub extern "system" fn Java_io_unom_punktfunk_kit_NativeBridge_nativeClose(
     handle: jlong,
 ) {
     jni_guard((), || {
-        let Some(session) = SESSIONS.remove(handle) else {
-            return;
-        };
+        // Joined while the key still resolves: a `nativeStopPadAudio` racing this close then
+        // waits on the same join instead of finding no session and returning at once.
         #[cfg(target_os = "android")]
-        session.stop_pad_audio();
-        drop(session);
+        if let Some(session) = SESSIONS.get(handle) {
+            session.stop_pad_audio();
+        }
+        drop(SESSIONS.remove(handle));
     })
 }
 
@@ -832,11 +892,14 @@ pub extern "system" fn Java_io_unom_punktfunk_kit_NativeBridge_nativeDisconnectQ
     })
 }
 
-/// Request an in-stream resolution switch without reconnecting.
+/// Request an in-stream resolution switch without reconnecting, shown at the `view_width` ×
+/// `view_height` view (`request_mode_view`). A side of `0` names none, which clears a view the
+/// host keeps; a negative side keeps it (`request_mode`), for a rate pick that does not know it.
 ///
 /// Returns `false` for a missing session, nonpositive geometry, or a closed request channel.
 /// A concurrent close cannot invalidate the table-retained session during this enqueue.
 #[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
 pub extern "system" fn Java_io_unom_punktfunk_kit_NativeBridge_nativeRequestMode(
     _env: EnvUnowned,
     _this: JObject,
@@ -844,6 +907,9 @@ pub extern "system" fn Java_io_unom_punktfunk_kit_NativeBridge_nativeRequestMode
     width: jint,
     height: jint,
     refresh_hz: jint,
+    refresh_mhz: jint,
+    view_width: jint,
+    view_height: jint,
 ) -> jboolean {
     jni_guard(false, || {
         if width <= 0 || height <= 0 || refresh_hz <= 0 {
@@ -852,14 +918,18 @@ pub extern "system" fn Java_io_unom_punktfunk_kit_NativeBridge_nativeRequestMode
         let Some(session) = SESSIONS.get(handle) else {
             return false;
         };
-        session
-            .client
-            .request_mode(Mode {
-                width: width as u32,
-                height: height as u32,
-                refresh_hz: refresh_hz as u32,
-            })
-            .is_ok()
+        let mode = Mode {
+            width: width as u32,
+            height: height as u32,
+            refresh_hz: refresh_hz as u32,
+            refresh_mhz: 0,
+        }
+        .stating(refresh_mhz.max(0) as u32);
+        if view_width < 0 || view_height < 0 {
+            return session.client.request_mode(mode).is_ok();
+        }
+        let view = view_of(view_width.into(), view_height.into());
+        session.client.request_mode_view(mode, view).is_ok()
     })
 }
 
@@ -877,6 +947,37 @@ pub extern "system" fn Java_io_unom_punktfunk_kit_NativeBridge_nativeHostFingerp
         .unwrap_or_default();
     env.with_env(|env| env.new_string(out))
         .resolve::<LogErrorAndDefault>()
+}
+
+/// Report whether the keyed session started on a screen another device opened and sized.
+/// Missing or concurrently closed keys, and a host that does not say, return `false`.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_unom_punktfunk_kit_NativeBridge_nativeSharesScreen(
+    _env: EnvUnowned,
+    _this: JObject,
+    handle: jlong,
+) -> jboolean {
+    use punktfunk_core::quic::v2::hello::ScreenEcho;
+    jni_guard(false, || {
+        SESSIONS
+            .get(handle)
+            .is_some_and(|session| session.client.screen() == Some(&ScreenEcho::Shared))
+    })
+}
+
+/// Return the reason byte of the host's role echo: `0` as asked, `1` not allowed, `2` monitors
+/// held, `3` unavailable, `4` no monitors. A missing key and a host that sends no echo read `0`.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_unom_punktfunk_kit_NativeBridge_nativeScreenRoleReason(
+    _env: EnvUnowned,
+    _this: JObject,
+    handle: jlong,
+) -> jint {
+    jni_guard(0, || {
+        (SESSIONS.get(handle))
+            .and_then(|session| session.client.role())
+            .map_or(0, |echo| echo.reason.to_u8().into())
+    })
 }
 
 /// Report whether the keyed QUIC session has ended.
@@ -1068,7 +1169,7 @@ pub extern "system" fn Java_io_unom_punktfunk_kit_NativeBridge_nativeRequestAcce
         let out = if host.is_empty() || cert.is_empty() || key.is_empty() {
             log::error!("nativeRequestAccess: missing host/identity");
             String::new()
-        } else {
+        } else if let Some(pin) = pin {
             match NativeClient::request_access(
                 &host,
                 port as u16,
@@ -1085,6 +1186,10 @@ pub extern "system" fn Java_io_unom_punktfunk_kit_NativeBridge_nativeRequestAcce
                     String::new()
                 }
             }
+        } else {
+            // A host that advertised no fingerprint pairs by PIN; the app routes it there.
+            log::error!("nativeRequestAccess: no fingerprint to hold {host}:{port} to");
+            String::new()
         };
         env.new_string(out)
     })
@@ -1097,21 +1202,18 @@ mod tests {
     use punktfunk_core::audio::pcm::{BITS_16, BITS_24};
     use punktfunk_core::audio::SAMPLE_RATE_HZ;
 
-    /// The rule this leg exists to enforce: the `Hello` never asks for an audio format this device
-    /// has not proved it can open, because after the handshake there is no way back — AAudio grants
-    /// an explicit rate or fails the open, the host does not renegotiate the plane mid-session, and
-    /// playing a 96 kHz wire through a 48 kHz stream is not a fallback, it is the wrong audio.
+    /// The `Hello` never asks for an audio format this device has not proved it can open: after
+    /// the handshake there is no way back, because AAudio grants an explicit rate or fails the
+    /// open and the host does not renegotiate the plane mid-session.
     ///
-    /// Off-device (this test's target) `audio_rate_is_openable` answers `false` for everything, so
-    /// what is pinned here is the DOWNGRADE, which is the half that has to be right: a device that
-    /// cannot do the rate still gets a lossless session at 48 kHz rather than being pushed all the
-    /// way back to Opus, and the depth — the thing lossless is actually for — survives.
+    /// Off-device `audio_rate_is_openable` answers `false` for everything, so what is pinned here
+    /// is the DOWNGRADE: a device that cannot do the rate still gets a lossless session at 48 kHz
+    /// rather than Opus, and the depth survives.
     #[test]
     fn an_unopenable_rate_is_downgraded_before_the_hello_and_keeps_its_depth() {
-        // 48 kHz/16-bit is the cheapest LOSSLESS rung, not a way of spelling "default" — asking
-        // for it explicitly passes through and probes nothing. What a default session sends is
-        // `(0, 0)`, pinned in `an_opus_session_asks_for_nothing_and_a_lossless_one_asks_for_
-        // something`, and conflating the two is what silently upgraded every Opus user.
+        // 48 kHz/16-bit is the cheapest LOSSLESS rung, not a way of spelling "default": asking
+        // for it passes through and probes nothing. A default session sends `(0, 0)`, pinned in
+        // `an_opus_session_asks_for_nothing_and_a_lossless_one_asks_for_something`.
         assert_eq!(
             resolve_requested_audio_format(SAMPLE_RATE_HZ, BITS_16, 2),
             (SAMPLE_RATE_HZ, BITS_16)
@@ -1122,9 +1224,8 @@ mod tests {
             (SAMPLE_RATE_HZ, BITS_24)
         );
         // Every rung above the floor IS probed, is refused here, and lands on 48 kHz with the
-        // depth intact — including the whole 44.1 kHz family, which this pass admitted. AAudio
-        // never substitutes a rate, so a device that would not grant 176 400 Hz and was asked for
-        // it anyway is silence, not a slower session.
+        // depth intact, the 44.1 kHz family included. AAudio never substitutes a rate, so a
+        // device asked for 176 400 Hz it would not grant gets silence, not a slower session.
         for rate in [44_100u32, 88_200, 96_000, 176_400] {
             assert_eq!(
                 resolve_requested_audio_format(rate, BITS_24, 2),
@@ -1132,10 +1233,8 @@ mod tests {
                 "{rate} Hz should have fallen to 48 kHz and kept 24-bit"
             );
         }
-        // Surround asks exactly as stereo does. The lossless plane was stereo-only while a
-        // surround frame did not fit a datagram; the frame ladder is channel-aware, the host
-        // decides, and this leg's only job is to prove the OUTPUT opens (at the layout it will
-        // actually be opened with).
+        // Surround asks exactly as stereo does: the host decides the frame ladder per channel
+        // count, and this leg only proves the OUTPUT opens, at the layout it will be opened with.
         assert_eq!(
             resolve_requested_audio_format(SAMPLE_RATE_HZ, BITS_24, 6),
             (SAMPLE_RATE_HZ, BITS_24)
@@ -1143,13 +1242,10 @@ mod tests {
     }
 
     /// A settings string, a preset written by a newer build, or a corrupted preference must never
-    /// reach the wire as a format the plane cannot carry — and must never block a connect either.
+    /// reach the wire as a format the plane cannot carry, and must never block a connect either.
     /// Every one resolves to the "did not ask" sentinel, which every host can answer.
     ///
-    /// The rate set is `pcm::rate_is_supported`'s, not a second copy of it: 44 100 Hz used to sit
-    /// in this table because §4.1's integer samples-per-millisecond arithmetic could not express
-    /// it, and the day that stopped being true a locally re-expressed set would have kept refusing
-    /// it with a stale reason.
+    /// The rate set is `pcm::rate_is_supported`'s, not a second copy of it.
     #[test]
     fn an_unrepresentable_request_falls_back_instead_of_failing() {
         for (rate, bits) in [
@@ -1169,20 +1265,16 @@ mod tests {
         }
     }
 
-    /// ⚠⚠ **The one that decides whether a user who chose Opus is quietly given 1.5 Mbps of PCM.**
+    /// The one that decides whether a user who chose Opus is quietly given lossless PCM.
     ///
     /// Core's `advertised_client_caps` sets `CLIENT_CAP_AUDIO_HIRES` when **either** field of the
     /// pair below is non-zero. It keys on "a format was specified" rather than "the format differs
-    /// from the default", and deliberately: 48 kHz/16-bit is the legacy pair AND the cheapest
-    /// lossless rung, so the other rule would make that rung the one nobody could request.
+    /// from the default": 48 kHz/16-bit is the legacy pair AND the cheapest lossless rung, so the
+    /// other rule would make that rung the one nobody could request.
     ///
-    /// The consequence is that `(48 000, 16)` is not a way of saying "default" — it is a request,
-    /// the host's gate accepts it as a supported format, and the user who chose Standard gets the
-    /// lossless `0xD3` plane instead of Opus on every host that has not opted out of it (which,
-    /// since the host gate went default-ON on 2026-08-17, is all of them). Nothing surfaces it: the
-    /// settings screen shows what was asked for, and a granted
-    /// session and a declined one look identical from there. This function returned that pair until
-    /// all four clients were compared against each other.
+    /// So `(48 000, 16)` is not a way of saying "default": it is a request, and a host whose gate
+    /// accepts that format gives the user who chose Standard the lossless `0xD3` plane instead of
+    /// Opus.
     ///
     /// The rule is restated here rather than called, because it is private to core; core's own
     /// tests pin the other half of it. What this test owns is that **this** client never hands it a
@@ -1332,6 +1424,284 @@ mod request_vectors {
             if let Err(e) = serde_json::from_str::<ConnectRequest>(&text) {
                 panic!("{}: {e}", case["name"]);
             }
+        }
+    }
+}
+
+/// The decoders `connect` and `note_error` run over Kotlin's request: what reaches the `Hello`
+/// and what Kotlin reads back as the failure token.
+#[cfg(test)]
+mod decoder_tests {
+    use super::*;
+    use punktfunk_core::error::PunktfunkError;
+    use punktfunk_core::quic::{
+        CLIENT_CAP_CURSOR, CLIENT_CAP_KEEP_HOST_AUDIO, CLIENT_CAP_PAD_AUDIO, CODEC_AV1, CODEC_H264,
+        CODEC_HEVC, CODEC_PYROWAVE,
+    };
+    use punktfunk_core::reject::RejectReason;
+
+    /// Tokens Kotlin reads for a transport failure; no typed rejection may take one.
+    const TRANSPORT_TOKENS: [&str; 4] = ["crypto", "timeout", "io", "error"];
+
+    fn rejected(reason: RejectReason, said: &str) -> PunktfunkError {
+        PunktfunkError::Rejected(reason, said.to_string())
+    }
+
+    #[test]
+    fn a_failure_maps_to_the_token_kotlin_matches_and_the_hosts_sentence() {
+        // (name, error, token, said)
+        let rows: Vec<(&str, PunktfunkError, &str, &str)> = vec![
+            (
+                "a rejection with no sentence",
+                rejected(RejectReason::PairingNotArmed, ""),
+                "not-armed",
+                "",
+            ),
+            (
+                "a rejection carries what the host said",
+                rejected(RejectReason::Busy, "someone is streaming right now"),
+                "busy",
+                "someone is streaming right now",
+            ),
+            (
+                "a locked profile",
+                rejected(RejectReason::ProfileLocked, ""),
+                "profile-locked",
+                "",
+            ),
+            (
+                "a wrong PIN or a changed host",
+                PunktfunkError::Crypto,
+                "crypto",
+                "",
+            ),
+            (
+                "a handshake timeout",
+                PunktfunkError::Timeout,
+                "timeout",
+                "",
+            ),
+            (
+                "a socket failure",
+                PunktfunkError::Io(std::io::Error::other("unreachable")),
+                "io",
+                "",
+            ),
+            (
+                "an invalid argument",
+                PunktfunkError::InvalidArg("x"),
+                "error",
+                "",
+            ),
+            ("a malformed packet", PunktfunkError::BadPacket, "error", ""),
+            ("no frame", PunktfunkError::NoFrame, "error", ""),
+            (
+                "an unsupported request",
+                PunktfunkError::Unsupported("x"),
+                "error",
+                "",
+            ),
+            ("a closed session", PunktfunkError::Closed, "error", ""),
+        ];
+        for (name, err, token, said) in rows {
+            assert_eq!(error_token(&err), (token, said), "{name}");
+        }
+    }
+
+    #[test]
+    fn every_typed_rejection_keeps_its_own_token_and_never_a_transport_one() {
+        for &reason in RejectReason::ALL {
+            let err = rejected(reason, "said");
+            let (token, said) = error_token(&err);
+            assert_eq!(token, reason.as_str(), "{reason:?}");
+            assert_eq!(said, "said", "{reason:?}");
+            assert!(
+                !TRANSPORT_TOKENS.contains(&token),
+                "{reason:?} reads as a transport failure"
+            );
+        }
+    }
+
+    /// The one test that writes `LAST_ERROR` and `LAST_SAID`, so it cannot race another.
+    #[test]
+    fn a_later_failure_without_a_sentence_clears_the_earlier_sentence() {
+        let kept = || {
+            (
+                lock_recover(&LAST_ERROR).clone(),
+                lock_recover(&LAST_SAID).clone(),
+            )
+        };
+        note_error(&rejected(RejectReason::Busy, "one session at a time"));
+        assert_eq!(kept(), ("busy".into(), "one session at a time".into()));
+        note_error(&PunktfunkError::Timeout);
+        assert_eq!(kept(), ("timeout".into(), String::new()));
+    }
+
+    #[test]
+    fn the_caps_mask_is_the_union_of_the_asks_made() {
+        // (name, pad audio, keep host audio, host cursor, bits)
+        const CASES: &[(&str, bool, bool, bool, u8)] = &[
+            ("no asks", false, false, false, 0),
+            ("pad audio", true, false, false, CLIENT_CAP_PAD_AUDIO),
+            (
+                "keep host audio",
+                false,
+                true,
+                false,
+                CLIENT_CAP_KEEP_HOST_AUDIO,
+            ),
+            ("host cursor", false, false, true, CLIENT_CAP_CURSOR),
+            (
+                "pad audio and keep host audio",
+                true,
+                true,
+                false,
+                CLIENT_CAP_PAD_AUDIO | CLIENT_CAP_KEEP_HOST_AUDIO,
+            ),
+            (
+                "pad audio and host cursor",
+                true,
+                false,
+                true,
+                CLIENT_CAP_PAD_AUDIO | CLIENT_CAP_CURSOR,
+            ),
+            (
+                "keep host audio and host cursor",
+                false,
+                true,
+                true,
+                CLIENT_CAP_KEEP_HOST_AUDIO | CLIENT_CAP_CURSOR,
+            ),
+            (
+                "all three",
+                true,
+                true,
+                true,
+                CLIENT_CAP_PAD_AUDIO | CLIENT_CAP_KEEP_HOST_AUDIO | CLIENT_CAP_CURSOR,
+            ),
+        ];
+        for &(name, pad, keep, cursor, want) in CASES {
+            assert_eq!(client_caps(pad, keep, cursor), want, "{name}");
+        }
+        let bits = [
+            CLIENT_CAP_PAD_AUDIO,
+            CLIENT_CAP_KEEP_HOST_AUDIO,
+            CLIENT_CAP_CURSOR,
+        ];
+        assert_eq!(
+            bits.iter().fold(0u8, |all, &b| all | b).count_ones(),
+            3,
+            "each ask has a bit of its own"
+        );
+    }
+
+    #[test]
+    fn a_codec_mask_is_cut_to_the_known_codecs_and_falls_back_to_h264_and_hevc() {
+        const FALLBACK: u8 = CODEC_H264 | CODEC_HEVC;
+        // (name, Kotlin's mask, advertised)
+        const CASES: &[(&str, u8, u8)] = &[
+            ("an empty mask", 0, FALLBACK),
+            ("unknown bits only", 0xF0, FALLBACK),
+            ("the top bit only", 0x80, FALLBACK),
+            ("H.264 alone is not widened", CODEC_H264, CODEC_H264),
+            ("HEVC alone is not widened", CODEC_HEVC, CODEC_HEVC),
+            ("AV1 alone", CODEC_AV1, CODEC_AV1),
+            ("PyroWave alone", CODEC_PYROWAVE, CODEC_PYROWAVE),
+            (
+                "every known codec",
+                CODEC_H264 | CODEC_HEVC | CODEC_AV1 | CODEC_PYROWAVE,
+                CODEC_H264 | CODEC_HEVC | CODEC_AV1 | CODEC_PYROWAVE,
+            ),
+            (
+                "every bit set",
+                0xFF,
+                CODEC_H264 | CODEC_HEVC | CODEC_AV1 | CODEC_PYROWAVE,
+            ),
+            (
+                "unknown bits beside known ones",
+                0xF0 | CODEC_AV1 | CODEC_PYROWAVE,
+                CODEC_AV1 | CODEC_PYROWAVE,
+            ),
+            ("an unknown bit beside H.264", 0x10 | CODEC_H264, CODEC_H264),
+        ];
+        for &(name, bits, want) in CASES {
+            assert_eq!(advertised_codecs(bits), want, "{name}");
+        }
+    }
+
+    #[test]
+    fn an_empty_launch_or_profile_is_none_and_is_not_trimmed() {
+        let some = |s: &str| Some(s.to_string());
+        let rows = [
+            ("absent", None, None),
+            ("empty", some(""), None),
+            (
+                "a store-qualified id",
+                some("steam:1245620"),
+                some("steam:1245620"),
+            ),
+            ("blank is kept", some(" "), some(" ")),
+            ("padding is kept", some(" steam:1 "), some(" steam:1 ")),
+        ];
+        for (name, input, want) in rows {
+            assert_eq!(non_empty(input), want, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_device_name_is_trimmed_and_blank_is_none() {
+        let some = |s: &str| Some(s.to_string());
+        let rows = [
+            ("absent", None, None),
+            ("empty", some(""), None),
+            ("spaces only", some("   "), None),
+            ("tab and newline only", some("\t\n"), None),
+            ("a no-break space only", some("\u{a0}"), None),
+            ("a model name", some("Pixel 9"), some("Pixel 9")),
+            ("padding is trimmed", some("  Pixel 9\n"), some("Pixel 9")),
+            ("inner spaces are kept", some("Pixel  9"), some("Pixel  9")),
+        ];
+        for (name, input, want) in rows {
+            assert_eq!(device_label(input), want, "{name}");
+        }
+    }
+
+    #[test]
+    fn an_identity_needs_both_halves() {
+        let pair = |c: &str, k: &str| identity_of(c.to_string(), k.to_string());
+        assert_eq!(pair("", ""), None, "both empty");
+        assert_eq!(pair("cert", ""), None, "no key");
+        assert_eq!(pair("", "key"), None, "no cert");
+        assert_eq!(
+            pair("cert", "key"),
+            Some(("cert".to_string(), "key".to_string())),
+            "both present"
+        );
+        assert!(
+            pair(" ", " ").is_some(),
+            "blank is not empty, and is not trimmed"
+        );
+    }
+
+    #[test]
+    fn a_negative_since_first_is_no_refusal_yet() {
+        const CASES: &[(&str, jlong, Option<Duration>)] = &[
+            ("i64::MIN", jlong::MIN, None),
+            ("the first refusal", -1, None),
+            ("no time since", 0, Some(Duration::ZERO)),
+            (
+                "a second and a half",
+                1_500,
+                Some(Duration::from_millis(1_500)),
+            ),
+            (
+                "i64::MAX",
+                jlong::MAX,
+                Some(Duration::from_millis(jlong::MAX as u64)),
+            ),
+        ];
+        for &(name, ms, want) in CASES {
+            assert_eq!(since_first(ms), want, "{name}");
         }
     }
 }

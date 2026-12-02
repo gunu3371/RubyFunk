@@ -1,5 +1,6 @@
 import type { NativeClient } from "@/api/gen/model/nativeClient";
 import type { PairedClient } from "@/api/gen/model/pairedClient";
+import type { SessionRow } from "@/api/gen/model/sessionRow";
 import type { StoredAccess } from "@/lib/password-gates";
 
 /** The two pairing protocols a device can be paired over. */
@@ -34,6 +35,10 @@ export interface PairedRow {
 	expiresUnix?: number | null;
 	/** The record goes when this device's last session does. Independent of `expiresUnix`. */
 	untilDisconnect?: boolean | null;
+	/** When it last opened a session (unix secs), native rows on a host that records it. */
+	lastSeenUnix?: number | null;
+	/** The OS the device last said it runs (`macos`, `web`), native rows only. */
+	platform?: string | null;
 }
 
 /** Whether the host reported access fields for this row (⇒ the chip and editor exist). */
@@ -56,6 +61,8 @@ export function pairedRows(
 				grants: c.grants,
 				expiresUnix: c.expires_unix,
 				untilDisconnect: c.until_disconnect,
+				lastSeenUnix: c.last_seen_unix,
+				platform: c.platform,
 			}),
 		),
 		...(moonlight ?? []).map(
@@ -134,6 +141,18 @@ export function storedAccess(
 		}
 	);
 }
+
+/**
+ * Whether the device with this certificate is streaming: a native session's `client` is its
+ * fingerprint's prefix. A `local` row's is the key `desk`, which names no device.
+ */
+export const isStreaming = (sessions: SessionRow[], fingerprint: string) =>
+	sessions.some(
+		(s) =>
+			s.plane !== "gamestream" &&
+			s.plane !== "local" &&
+			fingerprint.startsWith(s.client),
+	);
 
 /** The protocols holding a row; only those have an unpair-all endpoint worth calling. */
 export function planesWithRows(rows: PairedRow[]) {

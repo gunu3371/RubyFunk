@@ -1,33 +1,44 @@
 package io.unom.punktfunk.console
 
 import io.unom.punktfunk.kit.NativeBridge
+import io.unom.punktfunk.kit.R
+import io.unom.punktfunk.kit.Say
 import io.unom.punktfunk.kit.library.GameEntry
+import io.unom.punktfunk.kit.library.Hide
+import io.unom.punktfunk.kit.library.HideOutcome
 import io.unom.punktfunk.kit.library.InstallAction
 import io.unom.punktfunk.kit.library.InstallOutcome
 import io.unom.punktfunk.kit.library.LibraryCache
 import io.unom.punktfunk.kit.library.LibraryClient
 import io.unom.punktfunk.kit.library.LibraryResult
+import io.unom.punktfunk.kit.library.LibraryWatch
 import io.unom.punktfunk.kit.library.mgmtBase
 import io.unom.punktfunk.kit.pictureUrl
 import io.unom.punktfunk.kit.security.ClientIdentity
+import io.unom.punktfunk.kit.security.KnownHost
 import io.unom.punktfunk.posterHttp
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicLong
+import kotlin.concurrent.thread
 import okhttp3.CacheControl
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONObject
 
-// The console's library pipeline, run by [SkiaConsole]: the shelf fetch and its posters, and the
-// two title writes (end a game, change a download), each followed by a fresh read of the host.
+// The console's library pipeline, run by [SkiaConsole]: the shelf fetch and its posters, the
+// title writes (end a game, change a download, hide or show one), and a profile's hidden list.
 
 private val artPool = Executors.newFixedThreadPool(3) { r -> Thread(r, "pf-console-art").apply { isDaemon = true } }
 
 /** The library fetch in flight (its generation; a newer one supersedes it). */
 private val fetchGen = AtomicLong(0)
 
+/** The profile the console's shelf is for, and its cached catalog's: a remembered pick only. */
+internal fun consoleProfile(kh: KnownHost?): String? = kh?.asProfile?.takeIf { it.remember }?.id
+
 /** End a title this device launched, say how it went, then re-read what the host runs. */
 internal fun SkiaConsole.endGame(c: JSONObject) {
+    val res = appContext?.resources ?: return
     val addr = c.optString("addr"); val mgmt = c.optInt("mgmt"); val fp = c.optString("fp_hex")
     val appId = c.optString("app_id"); val title = c.optString("title")
     val id = identity
@@ -38,7 +49,7 @@ internal fun SkiaConsole.endGame(c: JSONObject) {
     ioPool.execute {
         val outcome = LibraryClient.endGame(id, addr, mgmt, fp, appId, streamPort(fp))
         state.launch {
-            notice(outcome.notice(title))
+            notice(outcome.notice(title).words(res))
             fetchLibrary(c, refreshOnly = true)
         }
     }
@@ -49,6 +60,7 @@ internal fun SkiaConsole.endGame(c: JSONObject) {
  * the whole catalog after a removal (the title's tile turns to "not installed"), else `/status`.
  */
 internal fun SkiaConsole.changeInstall(c: JSONObject) {
+    val res = appContext?.resources ?: return
     val addr = c.optString("addr"); val mgmt = c.optInt("mgmt"); val fp = c.optString("fp_hex")
     val appId = c.optString("app_id"); val title = c.optString("title")
     val action = runCatching { InstallAction.valueOf(c.optString("action")) }.getOrNull() ?: return
@@ -60,7 +72,7 @@ internal fun SkiaConsole.changeInstall(c: JSONObject) {
     ioPool.execute {
         val outcome = LibraryClient.changeInstall(id, addr, mgmt, fp, appId, action, streamPort(fp))
         state.launch {
-            notice(outcome.notice(action, title))
+            notice(outcome.notice(action, title).words(res))
             val removed = outcome == InstallOutcome.Done && action == InstallAction.Remove
             fetchLibrary(c, refreshOnly = !removed)
         }
@@ -82,7 +94,7 @@ internal fun SkiaConsole.fetchLibrary(c: JSONObject, refreshOnly: Boolean) {
     val kh = services.store.resolve(fp, addr, c.optInt("port"))
     val port = kh?.port ?: c.optInt("port")
     if (refreshOnly) {
-        // Silent path — no notice, but the failed load still gets its retry.
+        // Silent path — no notice, but blockedMessage() still re-kicks a failed identity load.
         if (id == null) { identities.blockedMessage(); return }
         // A newer fetch owns the shelf by the time a slow host answers: not its titles.
         val gen = fetchGen.get()
@@ -110,21 +122,27 @@ internal fun SkiaConsole.fetchLibrary(c: JSONObject, refreshOnly: Boolean) {
         c.optJSONObject("req")?.also { libraryReq = fp to it } ?: libraryReq?.takeIf { it.first == fp }?.second
     } ?: return // the console has moved off this host: no shelf to refill
     val gen = fetchGen.incrementAndGet()
+    shelfWatch = null
     NativeBridge.nativeConsoleLibraryBegin(handle)
     if (id == null) {
-        NativeBridge.nativeConsoleLibraryPhase(handle, ConsoleJson.libraryError(req, "Couldn't load the library", identities.blockedMessage(), true))
+        NativeBridge.nativeConsoleLibraryPhase(
+            handle, ConsoleJson.libraryError(req, app.getString(R.string.lib_load_failed), identities.blockedMessage(), true),
+        )
         return
     }
     val cache = LibraryCache.standard(app.cacheDir)
     val cacheKey = LibraryCache.keyFor(kh, fp)
+    // The console plays as a remembered pick only, so its shelf is that profile's.
+    val profile = consoleProfile(kh)
     val autoWake = state.now { settings.autoWakeEnabled }
     ioPool.execute {
-        val cached = cache.load(cacheKey)?.games?.takeIf { it.isNotEmpty() }
+        val cached = cache.load(cacheKey, profile)?.games?.takeIf { it.isNotEmpty() }
         if (cached != null) state.launch { if (gen == fetchGen.get()) NativeBridge.nativeConsoleLibraryGames(handle, ConsoleJson.libraryGames(req, cached), true) }
         val result = LibraryClient.fetchAcrossWake(
             addr, mgmt, id.certPem, id.privateKeyPem, fp,
             macs = kh?.mac.orEmpty(),
             autoWake = autoWake,
+            profile = profile,
             streamPort = port,
             isCancelled = { gen != fetchGen.get() },
             onWaking = { state.launch { if (gen == fetchGen.get()) NativeBridge.nativeConsoleLibraryStale(handle, 1) } },
@@ -133,7 +151,7 @@ internal fun SkiaConsole.fetchLibrary(c: JSONObject, refreshOnly: Boolean) {
         when (val r = result) {
             is LibraryResult.Ok -> {
                 val games = r.games
-                cache.store(cacheKey, games)
+                cache.store(cacheKey, r.profile, games)
                 val up = LibraryClient.fetchRunning(addr, mgmt, id.certPem, id.privateKeyPem, fp, port)
                 state.launch {
                     if (gen != fetchGen.get()) return@launch
@@ -142,13 +160,18 @@ internal fun SkiaConsole.fetchLibrary(c: JSONObject, refreshOnly: Boolean) {
                     NativeBridge.nativeConsoleLibraryRunning(handle, ConsoleJson.runningGames(up))
                 }
                 pumpArt(games, gen, id, addr, fp, offline = false)
+                val since = r.seq ?: return@execute
+                val known = games.mapTo(HashSet()) { it.id }
+                watchShelf(ShelfWatch(req, gen, id, addr, mgmt, port, fp, profile, cache, cacheKey, since, known))
             }
             is LibraryResult.Unauthorized -> {
                 if (cached != null) pumpArt(cached, gen, id, addr, fp, offline = true)
                 state.launch {
                     if (gen != fetchGen.get()) return@launch
                     if (cached != null) NativeBridge.nativeConsoleLibraryStale(handle, 2)
-                    else NativeBridge.nativeConsoleLibraryPhase(handle, ConsoleJson.libraryError(req, "Not paired", r.message, false))
+                    else NativeBridge.nativeConsoleLibraryPhase(
+                        handle, ConsoleJson.libraryError(req, app.getString(R.string.lib_load_not_paired), r.message.words(app.resources), false),
+                    )
                 }
             }
             is LibraryResult.Error -> {
@@ -156,11 +179,129 @@ internal fun SkiaConsole.fetchLibrary(c: JSONObject, refreshOnly: Boolean) {
                 state.launch {
                     if (gen != fetchGen.get()) return@launch
                     if (cached != null) NativeBridge.nativeConsoleLibraryStale(handle, 2)
-                    else NativeBridge.nativeConsoleLibraryPhase(handle, ConsoleJson.libraryError(req, "Couldn't load the library", r.message, true))
+                    else NativeBridge.nativeConsoleLibraryPhase(
+                        handle, ConsoleJson.libraryError(req, app.getString(R.string.lib_load_failed), r.message.words(app.resources), true),
+                    )
                 }
             }
             null -> {}
         }
+    }
+}
+
+/** The shelf's library watch (its generation; a newer watch or a [watchWhile] ends it). */
+private val watchGen = AtomicLong(0)
+
+/** The open shelf's watch, which [watchWhile] starts again; null until a list fetch answers a seq. */
+@Volatile private var shelfWatch: ShelfWatch? = null
+
+/** Parked behind the touch UI or a stream, and the app in the background: no watch runs then. */
+@Volatile private var parked = true
+@Volatile private var backgrounded = false
+
+/** The fetch a shelf's watch follows, and where it resumes: the [cursor] and the titles [known] of the list shown. */
+private class ShelfWatch(
+    val req: JSONObject,
+    val gen: Long,
+    val id: ClientIdentity,
+    val addr: String,
+    val mgmt: Int,
+    val port: Int,
+    val fp: String,
+    val profile: String?,
+    val cache: LibraryCache,
+    val cacheKey: String,
+    @Volatile var cursor: Long,
+    @Volatile var known: Set<String>,
+)
+
+/**
+ * The console was attached or parked ([attached]), the app started or stopped ([started]). The
+ * running watch ends, and the open shelf's starts again where it stood once the console is
+ * attached with the app started.
+ */
+internal fun SkiaConsole.watchWhile(attached: Boolean? = null, started: Boolean? = null) {
+    attached?.let { parked = !it }
+    started?.let { backgrounded = !it }
+    watchGen.incrementAndGet()
+    shelfWatch?.let { watchShelf(it) }
+}
+
+/**
+ * Replaces the console's titles in place as the host's library changes, from [w]'s cursor, on a
+ * thread of its own while [w]'s fetch owns the shelf, the console is attached and the app started:
+ * no Begin, so the console keeps its place, and posters only for titles new to it. A fetch that
+ * a newer one replaced starts nothing.
+ */
+private fun SkiaConsole.watchShelf(w: ShelfWatch) {
+    if (w.gen != fetchGen.get()) return
+    shelfWatch = w
+    if (parked || backgrounded) return
+    val mine = watchGen.incrementAndGet()
+    val live = { w.gen == fetchGen.get() && mine == watchGen.get() && !parked && !backgrounded }
+    thread(name = "pf-library-watch", isDaemon = true) {
+        LibraryWatch.watch(
+            w.addr, w.mgmt, w.port, w.id.certPem, w.id.privateKeyPem, w.fp, w.profile, w.cursor, live,
+        ) { catalog, cursor ->
+            w.cache.store(w.cacheKey, catalog.profile, catalog.games)
+            pumpArt(catalog.games.filter { it.id !in w.known }, w.gen, w.id, w.addr, w.fp, offline = false)
+            // The cursor moves with the list the console shows, so a resume replays a list it dropped.
+            state.launch {
+                if (!live()) return@launch
+                NativeBridge.nativeConsoleLibraryGames(handle, ConsoleJson.libraryGames(w.req, catalog.games), false)
+                w.cursor = cursor
+                w.known = catalog.games.mapTo(HashSet()) { it.id }
+            }
+            true
+        }
+    }
+}
+
+/** The titles the last hidden list held: a title shown again joins the cached catalog as it had it. */
+@Volatile private var lastHidden: List<GameEntry> = emptyList()
+
+/**
+ * `ConsoleCmd::SetHidden`: hide or show a title for the profile this device is the person of.
+ * What the host took, the cached catalog follows at once; the console moves the title and shows
+ * the answer's line.
+ */
+internal fun SkiaConsole.setHidden(c: JSONObject) {
+    val app = appContext ?: return
+    val addr = c.optString("addr"); val mgmt = c.optInt("mgmt"); val fp = c.optString("fp_hex")
+    val profile = c.optString("profile"); val name = c.optString("name")
+    val appId = c.optString("app_id"); val title = c.optString("title"); val hidden = c.optBoolean("hidden")
+    val id = identity
+    ioPool.execute {
+        val outcome = if (id == null) HideOutcome.Failed(Say.Text(identities.blockedMessage()))
+        else Hide.set(id, addr, mgmt, fp, profile, appId, hidden, streamPort(fp))
+        val done = outcome == HideOutcome.Done
+        if (done) {
+            val back = lastHidden.firstOrNull { it.id == appId }.takeIf { !hidden }
+            val key = LibraryCache.keyFor(services.store.getByFp(fp), fp)
+            LibraryCache.standard(app.cacheDir).noteHidden(key, profile, appId, back)
+        }
+        val json = ConsoleJson.hideAnswer(fp, profile, appId, hidden, done, outcome.notice(hidden, title, name).words(app.resources))
+        state.launch { if (handle != 0L) NativeBridge.nativeConsoleSetHideAnswer(handle, json) }
+    }
+}
+
+/** `ConsoleCmd::FetchHidden`: what a profile hides, for the console's hidden shelf, then their posters. */
+internal fun SkiaConsole.fetchHidden(c: JSONObject) {
+    val app = appContext ?: return
+    val addr = c.optString("addr"); val mgmt = c.optInt("mgmt"); val fp = c.optString("fp_hex")
+    val profile = c.optString("profile")
+    val id = identity
+    val gen = fetchGen.get()
+    ioPool.execute {
+        val result = if (id == null) null else Hide.fetch(id, addr, mgmt, fp, profile, streamPort(fp))
+        val json = when (result) {
+            is LibraryResult.Ok -> ConsoleJson.hiddenAnswer(result.games.also { lastHidden = it })
+            is LibraryResult.Unauthorized -> ConsoleJson.hiddenAnswer(null, result.message.words(app.resources))
+            is LibraryResult.Error -> ConsoleJson.hiddenAnswer(null, result.message.words(app.resources))
+            null -> ConsoleJson.hiddenAnswer(null, identities.blockedMessage())
+        }
+        state.launch { if (handle != 0L) NativeBridge.nativeConsoleSetHiddenList(handle, fp, profile, json) }
+        if (id != null && result is LibraryResult.Ok) pumpArt(result.games, gen, id, addr, fp, offline = false)
     }
 }
 
@@ -208,7 +349,8 @@ internal fun SkiaConsole.fetchAvatar(c: JSONObject) {
 
 /**
  * One poster: the candidates in order, first success wins. Any failure, a malformed URL
- * included, moves on to the next candidate; none left is no cover.
+ * included, moves on to the next candidate; none left is no cover. [client] bounds the body:
+ * [posterHttp] fails a reply past 16 MiB.
  */
 internal fun fetchArt(candidates: List<String>, client: OkHttpClient, offline: Boolean): ByteArray? {
     for (url in candidates) {
@@ -219,7 +361,7 @@ internal fun fetchArt(candidates: List<String>, client: OkHttpClient, offline: B
             // connect, and reports a miss on bytes that are sitting on disk.
             if (offline) req.cacheControl(CacheControl.FORCE_CACHE)
             client.newCall(req.build()).execute().use { resp ->
-                if (resp.code == 200) resp.body.bytes().takeIf { it.isNotEmpty() && it.size <= 16 shl 20 } else null
+                if (resp.code == 200) resp.body.bytes().takeIf { it.isNotEmpty() } else null
             }
         }.getOrNull()
         if (bytes != null) return bytes

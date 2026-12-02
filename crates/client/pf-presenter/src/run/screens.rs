@@ -11,11 +11,12 @@ use sdl3::rect::Rect;
 use sdl3::video::{Display, Window};
 
 /// The client's monitors as the stream's screens: the window's display first at `mode`, each
-/// other at its own native mode. Empty when SDL cannot say.
+/// other at its own native mode, scaled as [`scaled_ask`] says. Empty when SDL cannot say.
 pub(super) fn client_screens(
     video: &sdl3::VideoSubsystem,
     window: &Window,
     mode: Mode,
+    (render_scale, max_dim): (f64, u32),
 ) -> Vec<(Screen, Display)> {
     let (Ok(first), Ok(displays)) = (window.get_display(), video.displays()) else {
         return Vec::new();
@@ -39,7 +40,8 @@ pub(super) fn client_screens(
         if out.len() == SCREENS_MAX {
             break;
         }
-        let own = native_mode(m.w, m.h, m.pixel_density, m.refresh_rate);
+        let native = native_mode(m.w, m.h, m.pixel_density, m.refresh_rate);
+        let (own, view) = scaled_ask(native, render_scale, max_dim);
         let (x, y) = offset_px(origin, bounds, mode, own);
         out.push((
             Screen {
@@ -48,12 +50,29 @@ pub(super) fn client_screens(
                 x,
                 y,
                 primary: primary == Some(d),
+                view,
                 ..Default::default()
             },
             d,
         ));
     }
     out
+}
+
+/// A further monitor's mode at `native` and the view beside it: above 1x its pixels × the render
+/// scale, shown at its own, as screen 0's are. At 1x and below, its own pixels and no view.
+fn scaled_ask(native: Mode, render_scale: f64, max_dim: u32) -> (Mode, Option<(u32, u32)>) {
+    match super::stream::window_mode(native.width, native.height, render_scale, max_dim) {
+        ((width, height), Some(view)) => (
+            Mode {
+                width,
+                height,
+                ..native
+            },
+            Some(view),
+        ),
+        _ => (native, None),
+    }
 }
 
 /// Where `at` sits from `origin`, both in desktop coordinates, in the pixels of `mode` shown
@@ -106,6 +125,9 @@ fn took(presented: Presented<'_>) -> Took {
 struct ScreenWindow {
     index: u8,
     decode: ScreenDecode,
+    /// `decode.frames`. A send into the empty queue wakes the run loop
+    /// ([`super::stream::FrameQueue`]).
+    frames: super::stream::FrameQueue,
     /// The newest picture, kept while the swapchain has no image for it.
     held: Option<DecodedFrame>,
     /// A present failed: said once, then the window keeps trying quietly.
@@ -120,6 +142,7 @@ impl ScreenWindow {
     #[allow(clippy::too_many_arguments)]
     fn open(
         video: &sdl3::VideoSubsystem,
+        owner: &Window,
         display: Display,
         index: u8,
         connector: &Arc<NativeClient>,
@@ -127,6 +150,7 @@ impl ScreenWindow {
         opts: &SessionOpts,
         knobs: &crate::knobs::Knobs,
         backend: crate::backend::Backend,
+        wake: &std::task::Waker,
     ) -> Result<ScreenWindow> {
         let b = display
             .get_bounds()
@@ -148,6 +172,13 @@ impl ScreenWindow {
         let flags = builder.flags() | sdl3::video::WindowFlags::NOT_FOCUSABLE;
         builder.set_flags(flags);
         let window = builder.build().context("SDL window")?;
+        // Owned by the stream window on Windows, so it hides while that one is minimized and
+        // stays on its virtual desktop. On Wayland a parent makes it the stream window's dialog.
+        if cfg!(target_os = "windows") {
+            // SAFETY: both are live SDL windows. SDL destroys an owned window with its owner;
+            // `run_inner` drops the stream, and so this window, before the shell's window.
+            unsafe { sdl3::sys::video::SDL_SetWindowParent(window.raw(), owner.raw()) };
+        }
         let mut presenter = Presenter::new(
             backend,
             &window,
@@ -174,6 +205,7 @@ impl ScreenWindow {
         );
         Ok(ScreenWindow {
             index,
+            frames: super::stream::FrameQueue::new(decode.frames.clone(), wake.clone()),
             decode,
             held: None,
             failing: false,
@@ -185,7 +217,7 @@ impl ScreenWindow {
 
     /// Show the newest picture, or the one the swapchain had no image for last time.
     fn present(&mut self) -> Result<()> {
-        while let Ok(frame) = self.decode.frames.try_recv() {
+        while let Some(frame) = self.frames.try_recv() {
             self.held = Some(frame);
         }
         let Some(frame) = self.held.take() else {
@@ -258,10 +290,12 @@ impl ScreenWindow {
 }
 
 impl Drop for ScreenWindow {
-    /// As [`StreamState::shutdown`]: let go of the picture, join the decode, then idle.
+    /// As [`StreamState::shutdown`]: let go of the pictures, held and queued, join the
+    /// decode, then idle.
     fn drop(&mut self) {
         self.held = None;
         self.presenter.drop_video();
+        super::stream::drop_queued(&self.decode.frames);
         self.decode.close();
         self.presenter.wait_idle();
     }
@@ -278,6 +312,29 @@ pub(super) struct ScreenWindows {
     /// The host layout the windows follow, or the one current at the last ask: windows open
     /// only from a newer one. `0` before any.
     layout_gen: u32,
+    /// The screen a held-button drag is over, 0 for the main window, while SDL keeps the
+    /// pointer on the window the button went down in.
+    drag_over: Option<u8>,
+}
+
+/// A window of the stream: its id, then its position and size in SDL's window coordinates.
+type WindowRect = (u32, (i32, i32), (u32, u32));
+
+/// The window of `rects` the point `at` of window `from`, in `from`'s coordinates, lies
+/// over, and the point in that window's. `None` while it is inside `from` or over none.
+fn window_under(rects: &[WindowRect], from: u32, at: (f32, f32)) -> Option<(u32, f32, f32)> {
+    let inside = |&(_, _, (w, h)): &WindowRect, (x, y): (f32, f32)| {
+        x >= 0.0 && y >= 0.0 && x < w as f32 && y < h as f32
+    };
+    let src = rects.iter().find(|r| r.0 == from)?;
+    if inside(src, at) {
+        return None;
+    }
+    let global = (src.1 .0 as f32 + at.0, src.1 .1 as f32 + at.1);
+    rects.iter().find_map(|r| {
+        let local = (global.0 - r.1 .0 as f32, global.1 - r.1 .1 as f32);
+        (r.0 != from && inside(r, local)).then_some((r.0, local.0, local.1))
+    })
 }
 
 /// `planned` past the monitors in `closed`, each screen keeping its index. Screen 0 is the
@@ -327,6 +384,24 @@ impl ScreenWindows {
         self.displays.iter().map(|(s, _)| *s).collect()
     }
 
+    /// Every further window as a [`WindowRect`].
+    fn rects(&self) -> impl Iterator<Item = WindowRect> + '_ {
+        self.windows
+            .iter()
+            .map(|w| (w.window.id(), w.window.position(), w.window.size()))
+    }
+
+    /// Set every further window's keyboard grab to `grab`. SDL grabs only the focused window
+    /// and takes the grab from another as one gains focus, so a further window that holds
+    /// focus (Wayland and X11 give it) keeps system chords off the local shell.
+    fn hold_keyboard(&mut self, grab: bool) {
+        for w in &mut self.windows {
+            if w.window.keyboard_grab() != grab {
+                w.window.set_keyboard_grab(grab);
+            }
+        }
+    }
+
     /// The screen whose window `window_id` is.
     pub(super) fn screen_of(&self, window_id: u32) -> Option<u8> {
         self.windows
@@ -356,16 +431,20 @@ impl ScreenWindows {
         ))
     }
 
-    /// Open a window for each screen the host's newest layout adds, close the ones it dropped,
-    /// and show each one's newest picture.
+    /// Open a window for each screen the host's newest layout adds, owned by the stream window
+    /// `owner`, close the ones it dropped, and show each one's newest picture. Each window's
+    /// frames wake the run loop through `wake`.
+    #[allow(clippy::too_many_arguments)]
     fn tick(
         &mut self,
         video: &sdl3::VideoSubsystem,
+        owner: &Window,
         connector: &Arc<NativeClient>,
         decoder: &str,
         opts: &SessionOpts,
         knobs: &crate::knobs::Knobs,
         backend: crate::backend::Backend,
+        wake: &std::task::Waker,
     ) {
         let (newest, layout) = connector.screen_layout();
         if self.follow(newest) {
@@ -378,7 +457,7 @@ impl ScreenWindows {
                     continue;
                 };
                 match ScreenWindow::open(
-                    video, display, s.index, connector, decoder, opts, knobs, backend,
+                    video, owner, display, s.index, connector, decoder, opts, knobs, backend, wake,
                 ) {
                     Ok(w) => self.windows.push(w),
                     Err(e) => tracing::warn!(
@@ -397,20 +476,35 @@ impl ScreenWindows {
 }
 
 impl Shell {
-    /// Per pass: the further screens' windows, and the local cursor hidden over them while the
-    /// host's pointer is drawn into their pictures.
+    /// Per pass: the further screens' windows, the capture's keyboard grab on each window of
+    /// the stream, and the local cursor hidden over them while the host's pointer is drawn
+    /// into their pictures.
     pub(super) fn screens_tick(&mut self, st: &mut StreamState) {
         let Some(connector) = st.connector.clone() else {
             return;
         };
         st.screens.tick(
             &self.sdl_video,
+            &self.window,
             &connector,
             &st.params.decoder,
             &self.opts,
             &self.knobs,
             self.backend,
+            st.frames.waker(),
         );
+        // A further window that took focus also took the grab from the main window.
+        let grab = st.capture.as_ref().is_some_and(|cap| {
+            crate::route::keyboard_grab(
+                cap.captured(),
+                self.opts.inhibit_shortcuts,
+                cap.grants() & punktfunk_core::quic::GRANT_KEYBOARD != 0,
+            )
+        });
+        st.screens.hold_keyboard(grab);
+        if !st.screens.windows.is_empty() && self.window.keyboard_grab() != grab {
+            self.window.set_keyboard_grab(grab);
+        }
         let desktop = st
             .capture
             .as_ref()
@@ -442,10 +536,53 @@ impl Shell {
 
     /// The pointer is over one of the further screens' windows.
     pub(super) fn over_screen(&self, st: &StreamState) -> bool {
-        self.mouse
-            .focused_window_id()
-            .and_then(|id| st.screens.screen_of(id))
-            .is_some()
+        match st.screens.drag_over {
+            Some(screen) => screen > 0,
+            None => self
+                .mouse
+                .focused_window_id()
+                .and_then(|id| st.screens.screen_of(id))
+                .is_some(),
+        }
+    }
+
+    /// A held-button drag past its window's edge, as motion on the stream window under the
+    /// pointer. SDL keeps the motion on the window the button went down in, in its
+    /// coordinates, so a drag would stop at that monitor's edge instead of crossing it.
+    pub(super) fn across_windows(&self, stream: &mut Option<StreamState>, event: Event) -> Event {
+        let Some(st) = stream.as_mut().filter(|st| !st.screens.windows.is_empty()) else {
+            return event;
+        };
+        let Event::MouseMotion {
+            timestamp,
+            window_id,
+            which,
+            mousestate,
+            x,
+            y,
+            xrel,
+            yrel,
+        } = event
+        else {
+            return event;
+        };
+        let main = (self.window.id(), self.window.position(), self.window.size());
+        let rects: Vec<WindowRect> = std::iter::once(main).chain(st.screens.rects()).collect();
+        let Some((to, x, y)) = window_under(&rects, window_id, (x, y)) else {
+            st.screens.drag_over = None;
+            return event;
+        };
+        st.screens.drag_over = Some(st.screens.screen_of(to).unwrap_or(0));
+        Event::MouseMotion {
+            timestamp,
+            window_id: to,
+            which,
+            mousestate,
+            x,
+            y,
+            xrel,
+            yrel,
+        }
     }
 
     /// The client's monitors changed, or the stream window moved to another: ask the host for
@@ -454,7 +591,8 @@ impl Shell {
         let Some(connector) = st.connector.as_ref() else {
             return;
         };
-        let planned = client_screens(&self.sdl_video, &self.window, connector.mode());
+        let scale = (self.opts.render_scale, self.opts.render_scale_max_dim);
+        let planned = client_screens(&self.sdl_video, &self.window, connector.mode(), scale);
         let ask = st.screens.plan(&planned, connector.screen_layout().0);
         tracing::info!(
             screens = ask.len(),
@@ -487,7 +625,8 @@ impl Shell {
         if !wants {
             return Vec::new();
         }
-        let planned = client_screens(&self.sdl_video, &self.window, mode);
+        let scale = (self.opts.render_scale, self.opts.render_scale_max_dim);
+        let planned = client_screens(&self.sdl_video, &self.window, mode, scale);
         if planned.len() < 2 {
             return Vec::new();
         }
@@ -507,6 +646,7 @@ mod tests {
             width,
             height,
             refresh_hz: 60,
+            refresh_mhz: 0,
         };
         let first = Rect::new(0, 0, 2560, 1440);
         let (hidpi, fhd) = (mode(5120, 2880), mode(1920, 1080));
@@ -531,6 +671,52 @@ mod tests {
                 fhd
             ),
             (-1920, 0)
+        );
+    }
+
+    /// A drag that left the main window's right edge is over the window right of it, at
+    /// that window's own coordinates; inside its window, or past every window, it stays put.
+    #[test]
+    fn a_drag_past_the_edge_lands_on_the_window_under_it() {
+        let rects = [(1, (0, 0), (2560, 1440)), (2, (2560, 0), (2560, 1440))];
+        assert_eq!(
+            window_under(&rects, 1, (2600.0, 10.0)),
+            Some((2, 40.0, 10.0))
+        );
+        assert_eq!(
+            window_under(&rects, 2, (-1.0, 700.0)),
+            Some((1, 2559.0, 700.0))
+        );
+        assert_eq!(window_under(&rects, 1, (100.0, 100.0)), None);
+        assert_eq!(window_under(&rects, 1, (6000.0, 10.0)), None);
+        assert_eq!(window_under(&rects, 1, (100.0, -5.0)), None);
+        assert_eq!(window_under(&rects, 9, (6000.0, 10.0)), None);
+    }
+
+    /// Above 1x a further monitor asks for its pixels × the scale, shown at its own; at 1x and
+    /// below, and where the codec wall leaves nothing to shrink, its own pixels and no view.
+    #[test]
+    fn a_further_monitor_supersamples_like_the_first() {
+        let qhd = Mode {
+            width: 2560,
+            height: 1440,
+            refresh_hz: 144,
+            refresh_mhz: 0,
+        };
+        let at = |w, h| Mode {
+            width: w,
+            height: h,
+            ..qhd
+        };
+        assert_eq!(
+            scaled_ask(qhd, 1.5, 8192),
+            (at(3840, 2160), Some((2560, 1440)))
+        );
+        assert_eq!(scaled_ask(qhd, 1.0, 8192), (qhd, None));
+        assert_eq!(scaled_ask(qhd, 0.5, 8192), (qhd, None));
+        assert_eq!(
+            scaled_ask(at(4096, 2304), 2.0, 4096),
+            (at(4096, 2304), None)
         );
     }
 

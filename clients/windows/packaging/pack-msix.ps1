@@ -4,13 +4,11 @@
 
 .DESCRIPTION
   Builds a packaging layout from a release `cargo build` output (exes + the SDL3 auto-staged DLL
-  + the checked-in Assets + the manifest), runs makeappx, and
-  signs with signtool. Idempotent; safe to re-run.
+  + the checked-in Assets + the manifest), signs each exe and SDL3.dll, runs makeappx, and
+  signs the package with signtool. Idempotent; safe to re-run.
 
-  NO FFmpeg DLLs since M10 (design/client-native-decode.md §6): the client decodes natively
-  (pf-vkdecode / pf-dxvadec / openh264+rav1d) and link-imports no libav* at all, so the
-  wildcard copy and its LGPL notice are gone with it. The HOST installer is unchanged —
-  packaging/windows/pack-host-installer.ps1 still ships them for its amf-qsv encode path.
+  No FFmpeg DLLs and no FFmpeg LGPL notice (design/client-native-decode.md §6): the client
+  decodes natively (pf-vkdecode / pf-dxvadec / openh264+rav1d) and link-imports no libav*.
 
   Signing cert precedence:
     0. Azure Artifact Signing (formerly Trusted Signing) when AZURE_CODESIGNING_ENDPOINT/_ACCOUNT/
@@ -107,18 +105,22 @@ New-Item -ItemType Directory -Force -Path (Join-Path $layout 'Assets') | Out-Nul
 # binaries + SDL3.dll, which the sdl3 crate stages. punktfunk-session.exe is the Vulkan
 # session client the shell spawns for every stream (sibling resolution — see clients/windows/
 # src/spawn.rs); Skia links statically and vulkan-1.dll is a GPU-driver component.
-$required = @('punktfunk-client.exe', 'punktfunk-session.exe', 'punktfunk-console.exe', 'punktfunk.exe', 'SDL3.dll')
+# Cargo builds the shell as punktfunk-client-windows.exe; it ships under the name the manifest,
+# the installer and every written shortcut use.
+$required = @('punktfunk-client-windows.exe', 'punktfunk-session.exe', 'punktfunk-console.exe', 'punktfunk.exe', 'SDL3.dll')
+$shippedAs = @{ 'punktfunk-client-windows.exe' = 'punktfunk-client.exe' }
 foreach ($f in $required) {
     $src = Join-Path $TargetDir $f
     if (-not (Test-Path $src)) { throw "missing build artifact '$f' in $TargetDir (did 'cargo build --release' run?)" }
-    Copy-Item $src (Join-Path $layout $f) -Force
+    $dest = if ($shippedAs.ContainsKey($f)) { $shippedAs[$f] } else { $f }
+    Copy-Item $src (Join-Path $layout $dest) -Force
 }
 
 # The VC++ runtime, app-local. Everything here links the DYNAMIC CRT (/MD): the Rust exes,
-# SDL3.dll, and Skia — whose bundled HarfBuzz locks a std::mutex on every text shape. A
-# msvcp140.dll older than 14.40 (VS 17.10's constexpr std::mutex) reads a null vtable on that
-# lock, and the session dies with 0xC0000005 in MSVCP140.dll one second in. Shipping the
-# toolset's own DLLs beside the exe wins the loader search over System32 on every machine.
+# SDL3.dll, and Skia, whose bundled HarfBuzz locks a std::mutex. A msvcp140.dll older than
+# 14.40 (VS 17.10's constexpr std::mutex) dereferences null on that lock, and the session dies
+# with 0xC0000005 in MSVCP140.dll. Shipping the toolset's own DLLs beside the exe wins the
+# loader search over System32 on every machine.
 $crt = Find-VcRedistCrt $Arch
 $crtDlls = Get-ChildItem -Path $crt -File | Where-Object { $_.Name -match '^(msvcp140|vcruntime140)[^\\]*\.dll$' }
 if ($crtDlls.Count -lt 3) { throw "expected msvcp140*.dll + vcruntime140*.dll in $crt, found $($crtDlls.Count)" }
@@ -129,8 +131,7 @@ Write-Host "VC++ runtime from $crt : $(($crtDlls | ForEach-Object Name) -join ',
 # project's own MIT/Apache texts plus the generated third-party notices, which is where every
 # vendored/statically-linked dependency's attribution lives (openh264 BSD-2, rav1d BSD-2, …).
 #
-# The FFmpeg LGPL notice + license texts that used to be copied here went with the DLLs at M10:
-# nothing in this package links libav* any more, so shipping an LGPL notice would be claiming a
+# No FFmpeg LGPL notice ships: nothing in this package links libav*, so one would claim a
 # dependency that is not there.
 #
 # For the same reason the notices come from clients/windows/ and NOT from the repo root: the root
@@ -163,7 +164,7 @@ if (-not (Test-Path $font)) { throw "missing Assets\lucide.ttf in the layout —
 
 # manifest with version + publisher + architecture substituted
 $manifest = (Get-Content -Raw $manifestTemplate).Replace('{VERSION}', $Version).Replace('{PUBLISHER}', $Publisher).Replace('{ARCH}', $Arch)
-# The ARM64 session is built without the console (no Skia for the target): no tile for it.
+# The ARM64 session is built --no-default-features, which drops its Skia console: no tile for it.
 if ($Arch -eq 'arm64') {
     $manifest = [regex]::Replace($manifest, '(?s)\s*<!-- console:begin -->.*?<!-- console:end -->', '')
     if ($manifest -match 'PunktfunkConsole') { throw 'the console entry survived the arm64 strip' }
@@ -191,19 +192,24 @@ Move-Item $priOut (Join-Path $layout 'resources.pri') -Force
 Write-Host "layout assembled at $layout :"
 Get-ChildItem $layout -Recurse -File | ForEach-Object { "  $($_.FullName.Substring($layout.Length + 1))" }
 
-# --- pack ---
-New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
-$msix = Join-Path $OutDir "punktfunk-client-windows_${Version}_${Arch}.msix"
-& $makeappx pack /o /d $layout /p $msix
-if ($LASTEXITCODE -ne 0) { throw "makeappx pack failed ($LASTEXITCODE)" }
-
-# --- sign (signing.ps1: Azure, then MSIX_CERT_PFX_B64, then ephemeral) ---
+# --- sign the binaries, pack, sign the package (signing.ps1: Azure, then MSIX_CERT_PFX_B64, then ephemeral) ---
 # The .pfx modes export the .cer users import once (Trusted People); a stable .pfx keeps that import
 # good across upgrades. Azure emits none, so MSIX_CER_PATH stays unset.
+New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
 $cerPath = Join-Path $OutDir "punktfunk-client-windows_${Version}_${Arch}.cer"
 $signing = Resolve-SigningMode -OutDir $OutDir -Publisher $Publisher -FriendlyName 'punktfunk MSIX (self-signed)' `
     -PfxBase64 $PfxBase64 -PfxPassword $PfxPassword -AzureEndpoint $AzureEndpoint -AzureAccount $AzureAccount `
     -AzureProfile $AzureProfile -AzureDlib $AzureDlib -RequireSignedCert $RequireSignedCert -CerPath $cerPath
+# Each exe and SDL3.dll carries its own signature. The package signature vouches for them only
+# inside the package; the firewall, Defender and the portable build read the file. Signed before
+# makeappx, which hashes every file into the block map.
+foreach ($f in $required) {
+    $name = if ($shippedAs.ContainsKey($f)) { $shippedAs[$f] } else { $f }
+    Sign-File $signing (Join-Path $layout $name)
+}
+$msix = Join-Path $OutDir "punktfunk-client-windows_${Version}_${Arch}.msix"
+& $makeappx pack /o /d $layout /p $msix
+if ($LASTEXITCODE -ne 0) { throw "makeappx pack failed ($LASTEXITCODE)" }
 Sign-File $signing $msix -Package
 Remove-SigningPfx
 Remove-Item $signing.Metadata -Force -ErrorAction SilentlyContinue

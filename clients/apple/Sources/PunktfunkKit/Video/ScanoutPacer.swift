@@ -16,12 +16,11 @@ import QuartzCore
 ///
 /// So a present's hold (issue → callback) against the content interval decides: a median of the
 /// last `window` above `blendedHold` intervals switches to `composited`, whose booked presents may
-/// keep the window composited themselves. While the app's own window state allows Direct
-/// (`setDirectPossible`: fullscreen, nothing of its own over the video), `composited` probes
-/// `direct` again after `backoff`; a probe that fails within `probeSpan` doubles the backoff, up
-/// to `maxBackoff`. A window the app knows cannot be Direct is probed once per state change,
-/// since each failed probe costs `window` frames. Lock-guarded: the render thread issues, Metal
-/// callback threads report. Internal for tests.
+/// keep the window composited themselves. While the window is fullscreen (`setDirectPossible`),
+/// `composited` probes `direct` again after `backoff`; a probe that fails within `probeSpan`
+/// doubles the backoff, up to `maxBackoff`. A window that is not fullscreen is probed once per
+/// state change, since each failed probe costs `window` frames. Lock-guarded: the render thread
+/// issues, Metal callback threads report. Internal for tests.
 final class ScanoutPacer: @unchecked Sendable {
     enum Mode: Equatable { case direct, composited }
 
@@ -43,15 +42,18 @@ final class ScanoutPacer: @unchecked Sendable {
     /// The presents in flight, oldest first, whichever mode issued them.
     private var inFlight: [Present] = []
     private var holds: [CFTimeInterval] = []
-    private var switchedAt: CFTimeInterval
+    /// The last mode switch; never before the first, so creation does not start a probe span.
+    private var switchedAt = -CFTimeInterval.infinity
     private var backoff = ScanoutPacer.baseBackoff
     private var switches = 0
-    /// The app's window state allows Direct scanout; `setDirectPossible` keeps it.
+    /// The window is fullscreen; `setDirectPossible` keeps it. True until a view reports, so
+    /// the first frames probe Direct.
     private var directPossible = true
-
-    init(now: CFTimeInterval = CACurrentMediaTime()) {
-        switchedAt = now
-    }
+    /// A view reported the window's state through `setDirectPossible`.
+    private var reported = false
+    /// The window is in front (`setVisible`): it shows on a screen, in the active app. Any
+    /// other window holds each synced present.
+    private var visible = true
 
     /// The mode for a frame issued now; a due probe turns `composited` into `direct` here.
     func mode(now: CFTimeInterval) -> Mode {
@@ -104,16 +106,33 @@ final class ScanoutPacer: @unchecked Sendable {
         switchLocked(to: .composited, now: now)
     }
 
-    /// Whether the app's own window state allows Direct scanout: fullscreen, with nothing of its
-    /// own over the video. A change to possible probes at once; impossible stops the timed
-    /// probes and leaves the mode to the holds, since a slow stream shows every frame blended.
+    /// Whether the window is fullscreen, the one state that scans out Direct. A change to
+    /// possible probes at once; impossible stops the timed probes and leaves the mode to the
+    /// holds, since a slow stream shows every frame blended.
     func setDirectPossible(_ possible: Bool, now: CFTimeInterval = CACurrentMediaTime()) {
         lock.lock()
         defer { lock.unlock() }
+        reported = true
         guard possible != directPossible else { return }
         directPossible = possible
         backoff = Self.baseBackoff
         if possible, current == .composited { switchLocked(to: .direct, now: now) }
+    }
+
+    /// Whether a view reported the window fullscreen and it is in front: the window state a
+    /// synced present needs. The probing default does not count, so a window whose
+    /// view never reports is not fullscreen here.
+    var isFullscreen: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return reported && directPossible && visible
+    }
+
+    /// Whether the window is in front. Probing does not read it.
+    func setVisible(_ inFront: Bool) {
+        lock.lock()
+        visible = inFront
+        lock.unlock()
     }
 
     /// Mode switches since the last call, for the pf-present line.

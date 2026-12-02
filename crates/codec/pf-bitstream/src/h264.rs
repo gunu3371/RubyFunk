@@ -44,7 +44,7 @@ use cros_codecs::codec::h264::picture::PictureData;
 use cros_codecs::codec::h264::picture::RcPictureData;
 use cros_codecs::codec::h264::picture::Reference;
 use cros_codecs::Resolution;
-use tracing::trace;
+use tracing::{info, trace};
 
 pub use cros_codecs::codec::h264::parser::Level;
 pub use cros_codecs::codec::h264::parser::SliceHeader;
@@ -289,9 +289,9 @@ impl From<&Sps> for NegotiationInfo {
     }
 }
 
-/// Mainstream hardware DPB slots: DXVA's H.264 picparams array is 16 entries;
-/// Vulkan Video reports the same. Backends need one extra slot for the picture
-/// in flight, so a 16-frame DPB demands 17 and is refused.
+/// Mainstream hardware DPB slots: DXVA's H.264 picparams array is 16 entries.
+/// Backends need one extra slot for the picture in flight, so a 16-frame DPB
+/// demands 17.
 const MAINSTREAM_MAX_DPB_SLOTS: usize = 16;
 
 /// DPB size in frames. Same question as [`crate::h265::dpb_limit`], different
@@ -310,6 +310,21 @@ fn dpb_limit(sps: &Sps) -> usize {
     // A.3.1 cap, VUI override, and `max_num_ref_frames` floor live in the parser.
     // This is the named place the result is interpreted.
     sps.max_dpb_frames()
+}
+
+/// Pictures held before output, and whether the stream stated the bound.
+///
+/// 0 for `pic_order_cnt_type` 2 (8.2.1.3: output order is decoding order, whatever
+/// the VUI says). Otherwise the VUI `max_num_reorder_frames`, or the DPB depth when
+/// none is stated (E.2.1). A stated bound above the DPB reads as 0.
+fn reorder_bound(sps: &Sps, max_dpb_frames: usize) -> (usize, bool) {
+    let bound = sps.max_num_order_frames() as usize;
+    let frames = if sps.pic_order_cnt_type == 2 || bound > max_dpb_frames {
+        0
+    } else {
+        bound
+    };
+    (frames, !dpb_is_level_derived(sps))
 }
 
 /// True when [`dpb_limit`] used A.3.1's level ceiling, not a VUI `bitstream_restriction`.
@@ -714,7 +729,8 @@ impl H264Planner {
         self.report.flush(live)
     }
 
-    /// Reject interlaced and separate-colour-plane streams; hosts never emit them.
+    /// Reject interlaced and separate-colour-plane streams (hosts never emit them),
+    /// and a DPB deeper than [`MAINSTREAM_MAX_DPB_SLOTS`] frames.
     fn check_envelope(sps: &Sps) -> Result<(), PlanError> {
         if !sps.frame_mbs_only_flag {
             return Err(PlanError::OutsideEnvelope(
@@ -1266,15 +1282,13 @@ impl H264Planner {
             });
         }
         let interlaced = !sps.frame_mbs_only_flag;
-        let max_num_order_frames = sps.max_num_order_frames() as usize;
-        // 8.2.1.3: `pic_order_cnt_type` 2 makes output order the decoding order,
-        // whatever the VUI states. NVENC codes it and states no bound.
-        let max_num_reorder_frames =
-            if sps.pic_order_cnt_type == 2 || max_num_order_frames > max_dpb_frames {
-                0
-            } else {
-                max_num_order_frames
-            };
+        let (max_num_reorder_frames, reorder_stated) = reorder_bound(sps, max_dpb_frames);
+        // Once per applied SPS. A stream with no stated bound holds each picture for
+        // the DPB depth.
+        info!(
+            poc_type = sps.pic_order_cnt_type,
+            reorder_stated, max_num_reorder_frames, max_dpb_frames, "h264 output reorder bound"
+        );
 
         self.dpb.set_limits(max_dpb_frames, max_num_reorder_frames);
         self.dpb.set_interlaced(interlaced);
@@ -1821,8 +1835,8 @@ mod tests {
     }
 
     /// Picture-level warnings, dropping [`PlanWarning::LevelDerivedDpb`].
-    /// [`base_sps`] is 64×64 with no VUI restriction, so A.3.1 saturates
-    /// (`MaxDpbMbs(L1)=396` / 16 MBs) and every plan carries that warning.
+    /// [`authored_sps_pps`] is level 4 at 64×64 with no VUI restriction, so A.3.1
+    /// saturates (`MaxDpbMbs(L4)=32768` / 16 MBs) and every plan carries that warning.
     fn picture_warnings(plan: &AuPlan) -> Vec<&PlanWarning> {
         plan.warnings
             .iter()
@@ -2326,7 +2340,7 @@ mod tests {
 
     /// Consumer-side pin: `dpb_limit + 1 <= 16` for the (picture, level, VUI)
     /// triples hosts actually emit. Producer-side HEVC equivalent:
-    /// `pf-encode`'s `rfi_dpb_fits_a_mainstream_vulkan_decoder`.
+    /// `pf-encode-core`'s `rfi_dpb_fits_a_mainstream_vulkan_decoder`.
     #[test]
     fn every_reachable_h264_stream_fits_a_mainstream_slot_pool() {
         // (picture, level, VUI max_dec_frame_buffering)
@@ -2417,6 +2431,54 @@ mod tests {
             let slots = dpb_limit(&sps) + 1; // + the picture in flight
             assert!(slots <= MAINSTREAM_MAX_DPB_SLOTS, "{w}x{h} L{level:?}");
         }
+    }
+
+    /// E.2.1 requires `max_dec_frame_buffering >= max_num_ref_frames`. A stream that states
+    /// less would fill a one-frame DPB with its reference and refuse every picture after.
+    #[test]
+    fn a_vui_dpb_depth_below_max_num_ref_frames_keeps_the_reference_floor() {
+        // `sps_at` sets max_num_ref_frames to 3.
+        let sps = sps_at(1280, 720, Level::L4_1, Some(1));
+        assert_eq!(dpb_limit(&sps), 3);
+
+        let sps = sps_at(1280, 720, Level::L4_1, Some(5));
+        assert_eq!(
+            dpb_limit(&sps),
+            5,
+            "a larger statement is still the stream's own"
+        );
+    }
+
+    /// C.4.4: a picture the current one unmarks leaves the DPB before the current one is stored.
+    /// Here a frame_num gap's placeholder takes the last free buffer of a four-frame DPB, as a
+    /// loss before a recovery picture does.
+    #[test]
+    fn a_picture_unmarked_after_a_gap_leaves_room_for_the_next() {
+        let sps = base_sps()
+            .resolution(64, 64)
+            .bitstream_restriction(0)
+            .build();
+        let pps = PpsBuilder::new(Rc::clone(&sps))
+            .pic_parameter_set_id(0)
+            .pic_init_qp(26)
+            .build();
+        let mut au0 = param_set_au(&sps, &pps);
+        au0.extend(write_idr_slice());
+        let mut planner = H264Planner::new();
+        planner.plan_au(&au0).unwrap();
+        for n in 1..3 {
+            planner
+                .plan_au(&write_p_slice(n, 2 * n, 1, 1, None))
+                .unwrap();
+        }
+        // frame_num 3 is lost. MMCO 1 unmarks picture 0: pic num 4 - (3 + 1).
+        let plan = planner
+            .plan_au(&write_p_slice(4, 8, 1, 1, Some(&[(1, 3)])))
+            .expect("the unmarked picture made room");
+        assert!(plan
+            .warnings
+            .iter()
+            .any(|w| matches!(w, PlanWarning::FrameNumGap { .. })));
     }
 
     #[test]
@@ -2727,8 +2789,8 @@ mod tests {
     }
 
     /// An IDR that fails to plan restarts nothing. Clearing the latch on sight
-    /// of the IDR let the P behind it plan on an empty DPB and be stored as a
-    /// reference for everything after.
+    /// of the IDR would let the P behind it plan on an empty DPB and be stored as
+    /// a reference for everything after.
     #[test]
     fn an_idr_that_fails_to_plan_keeps_the_planner_awaiting_an_idr() {
         let (sps, pps) = authored_sps_pps();
@@ -2899,8 +2961,8 @@ mod tests {
         assert_eq!(output_lags(sps), vec![0; 40]);
     }
 
-    /// NVENC's shape: no VUI restriction, `pic_order_cnt_type` 2. 8.2.1.3 makes
-    /// output order the decoding order, so nothing waits.
+    /// `pic_order_cnt_type` 2 with no VUI restriction: 8.2.1.3 makes output order the
+    /// decoding order, so nothing waits.
     #[test]
     fn poc_type_2_shows_each_picture_in_its_own_au_with_no_stated_bound() {
         let sps = base_sps().resolution(64, 64).pic_order_cnt_type(2).build();
@@ -2914,6 +2976,22 @@ mod tests {
         let sps = base_sps().resolution(64, 64).build();
         let depth = sps.max_dpb_frames();
         assert_eq!(output_lags(sps), vec![depth; 40 - depth]);
+    }
+
+    /// The bound the planner applies and the `reorder_stated` flag its log carries.
+    #[test]
+    fn the_reorder_bound_says_whether_the_stream_stated_it() {
+        let bound = |sps: Rc<Sps>| reorder_bound(&sps, sps.max_dpb_frames());
+        let stated = base_sps()
+            .resolution(64, 64)
+            .bitstream_restriction(0)
+            .build();
+        assert_eq!(bound(stated), (0, true));
+        let poc2 = base_sps().resolution(64, 64).pic_order_cnt_type(2).build();
+        assert_eq!(bound(poc2), (0, false));
+        let unstated = base_sps().resolution(64, 64).build();
+        let depth = unstated.max_dpb_frames();
+        assert_eq!(bound(unstated), (depth, false));
     }
 
     // 8.2.1 tables. MaxPicOrderCntLsb and MaxFrameNum are both 16.

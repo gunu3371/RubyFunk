@@ -8,6 +8,7 @@
 
 use crate::console::{Console, ConsoleEntry, ConsoleHandles, FrameCost};
 use crate::shell::{ConsoleOptions, Shell};
+use crate::stream_chrome::{chrome_px, chrome_w, draw_hint_pill, draw_hud, Hud};
 use crate::theme::{fill, Fonts, W};
 use anyhow::{anyhow, Context as _, Result};
 use ash::vk as avk;
@@ -16,11 +17,12 @@ use pf_client_core::menu_nav::{MenuEvent, MenuPulse};
 use pf_client_core::trust::HudCorner;
 use pf_presenter::overlay::{
     FrameCtx, HudLine, Overlay, OverlayAction, OverlayFrame, PointerInput, RingCommand, RingInput,
-    Role, SessionPhase, SharedDevice,
+    SessionPhase, SharedDevice,
 };
 use skia_safe::gpu::vk as skvk;
 use skia_safe::gpu::{self, DirectContext, SurfaceOrigin};
-use skia_safe::{Canvas, Color4f, Font, Point, RRect, Rect, Surface};
+use skia_safe::{Canvas, Color4f, Rect, Surface};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// An idle console redraws at most this often. 30 Hz keeps the aurora moving.
@@ -39,6 +41,8 @@ struct Slot {
     width: u32,
     height: u32,
     ten_bit: bool,
+    /// What the last render drew, as [`OverlayFrame::rects`]: `None` until a HUD-only render.
+    rects: Option<Arc<[avk::Rect2D]>>,
 }
 
 impl Slot {
@@ -49,28 +53,21 @@ impl Slot {
             format: self.format,
             width: self.width,
             height: self.height,
+            rects: self.rects.clone(),
         }
     }
 }
 
-/// Damage key for the current ring slot — re-render only when this changes.
-#[derive(PartialEq, Clone, Default)]
-struct Drawn {
+/// Damage key for the current ring slot, without its texts ([`Drawn`]).
+#[derive(PartialEq, Clone, Copy, Default)]
+struct DrawnKey {
     width: u32,
     height: u32,
-    stats: Option<Vec<HudLine>>,
     /// The stats panel's corner (`HudCorner::ALL` index) and size in percent.
     stats_corner: u8,
     stats_pct: u16,
-    hint: Option<String>,
-    /// Chip text. Countdown ticks once a minute, so a still chip is free per frame.
-    access: Option<String>,
-    /// Access toast; occupies the hint pill's slot while up.
-    notice: Option<String>,
     /// The microphone's notice: muted, live, or none showing.
     mic_notice: Option<bool>,
-    /// The speakers' mute badge: the sentence, or empty while none shows.
-    audio_mute: String,
     /// UI scale in percent. Text is identical across monitors, so scale must live in the key.
     scale_pct: u16,
     /// Banner alpha, quantized: a fade step redraws, a steady alpha does not.
@@ -81,18 +78,42 @@ struct Drawn {
     ring: u64,
 }
 
-/// Chrome metrics in px at 100 % (96 dpi). Multiply by `FrameCtx::scale`: the overlay
-/// is 1:1 in physical pixels, so an unscaled 14 px OSD is half-size on a 200 % panel.
-mod base {
-    /// OSD/hint size, and the size the shared `Font` is built at — scale is a multiplier on this.
-    pub const FONT_PX: f32 = 14.0;
-    pub const OSD_MARGIN: f32 = 12.0;
-    pub const OSD_PAD_X: f32 = 10.0;
-    pub const OSD_PAD_Y: f32 = 8.0;
-    pub const OSD_RADIUS: f32 = 8.0;
-    pub const PILL_PAD_X: f32 = 14.0;
-    pub const PILL_PAD_Y: f32 = 8.0;
-    pub const PILL_BOTTOM: f32 = 24.0;
+/// What the current ring slot shows — re-render only when this changes. The texts are
+/// compared with the next frame's before any of them is copied.
+#[derive(Default)]
+struct Drawn {
+    key: DrawnKey,
+    stats: Option<Vec<HudLine>>,
+    hint: Option<String>,
+    /// Chip text. Countdown ticks once a minute, so a still chip is free per frame.
+    access: Option<String>,
+    /// Access toast; occupies the hint pill's slot while up.
+    notice: Option<String>,
+    /// The speakers' mute badge: the sentence, or empty while none shows.
+    audio_mute: String,
+}
+
+impl Drawn {
+    /// The slot already shows `key` with `ctx`'s texts.
+    fn shows(&self, key: DrawnKey, ctx: &FrameCtx) -> bool {
+        self.key == key
+            && self.stats.as_deref() == ctx.stats
+            && self.hint.as_deref() == ctx.hint
+            && self.access.as_deref() == ctx.access
+            && self.notice.as_deref() == ctx.notice
+            && self.audio_mute == ctx.audio_mute.unwrap_or_default()
+    }
+
+    fn of(key: DrawnKey, ctx: &FrameCtx) -> Drawn {
+        Drawn {
+            key,
+            stats: ctx.stats.map(<[HudLine]>::to_vec),
+            hint: ctx.hint.map(str::to_owned),
+            access: ctx.access.map(str::to_owned),
+            notice: ctx.notice.map(str::to_owned),
+            audio_mute: ctx.audio_mute.unwrap_or_default().to_owned(),
+        }
+    }
 }
 
 pub struct SkiaOverlay {
@@ -102,8 +123,7 @@ pub struct SkiaOverlay {
     /// Slot of the last returned frame; the next render takes the other.
     current: usize,
     drawn: Drawn,
-    /// Stats OSD face: Geist, as the console.
-    font: Option<Font>,
+    /// The console's faces, which the stream chrome draws in too.
     fonts: Option<Fonts>,
     /// `--browse` shell. `None` for a plain `--connect` session.
     shell: Option<Shell>,
@@ -145,7 +165,6 @@ impl SkiaOverlay {
             slots: [None, None],
             current: 0,
             drawn: Drawn::default(),
-            font: None,
             fonts: None,
             shell: None,
             streaming_since: None,
@@ -174,15 +193,12 @@ impl SkiaOverlay {
         o.fonts = Some(fonts);
         Ok((o, handles))
     }
-
-    fn console_visible(&self) -> bool {
-        self.shell.as_ref().is_some_and(|s| !s.in_stream)
-    }
 }
 
 impl Drop for SkiaOverlay {
     /// The run loop quiesces the queue before drop. Views + Skia surfaces (which
-    /// free their VkImages) can then go. Field order drops slots before DirectContext.
+    /// free their VkImages) can then go. The loop takes the slots here, so their surfaces
+    /// drop before `gpu` (declared first) drops the DirectContext.
     fn drop(&mut self) {
         if let Some(gpu) = &mut self.gpu {
             for slot in self.slots.iter_mut().flat_map(Option::take) {
@@ -193,7 +209,7 @@ impl Drop for SkiaOverlay {
                 drop(slot.surface);
             }
             let _q = gpu.queue_lock.guard(); // queue external sync vs FFmpeg's pump
-            gpu.context.flush_and_submit();
+            let _ = gpu.context.flush_and_submit();
         }
     }
 }
@@ -234,7 +250,7 @@ impl Overlay for SkiaOverlay {
             ),
             &get_proc,
             // Must be the presenter's declared version, never `None`.
-            // `None` leaves Skia's `fMaxAPIVersion` at 0, so Skia calls
+            // `None` leaves Skia's `fMaxAPIVersion` at 0, so Skia takes
             // `vkEnumerateInstanceVersion()` (the loader's ceiling, not ours)
             // and validates a newer table against a 1.3 instance.
             Some(skvk::Version::from(shared.api_version)),
@@ -259,8 +275,6 @@ impl Overlay for SkiaOverlay {
         if self.fonts.is_none() {
             self.fonts = Some(crate::theme::build_fonts()?);
         }
-        let fonts = self.fonts.as_ref().expect("built above");
-        self.font = Some(fonts.font(W::Medium, f64::from(base::FONT_PX)));
 
         self.gpu = Some(Gpu {
             device: shared.device.clone(),
@@ -275,6 +289,19 @@ impl Overlay for SkiaOverlay {
     }
 
     fn handle_event(&mut self, event: &sdl3::event::Event) -> bool {
+        // Focus is the shell's to read, never to consume: it brings the console back over a
+        // title playing here.
+        if let sdl3::event::Event::Window { win_event, .. } = event {
+            use sdl3::event::WindowEvent;
+            let gained = match win_event {
+                WindowEvent::FocusGained => Some(true),
+                WindowEvent::FocusLost => Some(false),
+                _ => None,
+            };
+            if let (Some(gained), Some(shell)) = (gained, self.shell.as_mut()) {
+                shell.focus(gained);
+            }
+        }
         // Console keys/text only while visible. Chord-modified keys stay the
         // run loop's. During a stream, only the open ring consumes keys.
         if !self.console_visible() {
@@ -319,6 +346,10 @@ impl Overlay for SkiaOverlay {
             }
             sdl3::event::Event::TextInput { text, .. } => {
                 shell.text_input(text);
+                true
+            }
+            sdl3::event::Event::TextEditing { text, .. } => {
+                shell.preedit(text);
                 true
             }
             _ => false,
@@ -376,8 +407,26 @@ impl Overlay for SkiaOverlay {
         self.ring.open()
     }
 
+    fn ring_visible(&self) -> bool {
+        self.ring.visible()
+    }
+
+    fn console_visible(&self) -> bool {
+        self.shell.as_ref().is_some_and(|s| !s.in_stream)
+    }
+
     fn holds_stream(&self) -> bool {
         self.shell.as_ref().is_some_and(Shell::holds_stream)
+    }
+
+    fn playing_here(&self) -> bool {
+        self.shell.as_ref().is_some_and(Shell::playing_here)
+    }
+
+    fn tick(&mut self) {
+        if let Some(shell) = &mut self.shell {
+            shell.sync();
+        }
     }
 
     fn take_ring_command(&mut self) -> Option<RingCommand> {
@@ -393,6 +442,16 @@ impl Overlay for SkiaOverlay {
             && (self.shell.as_ref())
                 .and_then(Shell::edit_field)
                 .is_some_and(|f| f.secure)
+    }
+
+    fn text_input_area(&self) -> Option<(sdl3::rect::Rect, i32)> {
+        if !self.text_input_active() {
+            return None;
+        }
+        let (field, caret) = self.shell.as_ref()?.ui.caret.get()?;
+        let (w, h) = (field.width().round(), field.height().round());
+        let at = sdl3::rect::Rect::new(field.left as i32, field.top as i32, w as u32, h as u32);
+        Some((at, caret.round() as i32))
     }
 
     fn session_phase(&mut self, phase: SessionPhase) {
@@ -462,10 +521,13 @@ impl Overlay for SkiaOverlay {
                 ctx.pad_pref,
                 ctx.pads,
             );
+            slot.rects = None; // opaque, window-wide
+            let budget = crate::shell::gpu_cache_budget(shell.gpu_cache_bytes, shell.last_k);
+            set_cache_limit(&mut gpu.context, budget);
             {
                 // Queue external sync vs FFmpeg's pump-thread submits (same queue).
                 let _q = gpu.queue_lock.guard();
-                gpu.context.flush_surface_with_texture_state(
+                let _ = gpu.context.flush_surface_with_texture_state(
                     &mut slot.surface,
                     &gpu::FlushInfo::default(),
                     Some(&skvk::mutable_texture_states::new_vulkan(
@@ -496,6 +558,10 @@ impl Overlay for SkiaOverlay {
         // A cost window never spans a stream: it would report minutes for a few frames.
         self.console_at = None;
         self.console_cost = FrameCost::default();
+        // The console's covers stay cached through a stream only up to the unscaled budget.
+        let base = (self.shell.as_ref())
+            .map_or(crate::shell::DEFAULT_GPU_CACHE_BYTES, |s| s.gpu_cache_bytes);
+        set_cache_limit(&mut self.gpu.as_mut().expect("init ran").context, base);
 
         let banner_alpha = self.banner_alpha(ctx);
         let banner_step = (banner_alpha * 32.0).round() as u8;
@@ -530,26 +596,21 @@ impl Overlay for SkiaOverlay {
         // 1 %: fine enough that no real display scale rounds into another, coarse
         // enough that float noise on the same monitor cannot churn the damage gate.
         let scale = ctx.scale.clamp(0.5, 4.0);
-        let want = Drawn {
+        let key = DrawnKey {
             width: ctx.width,
             height: ctx.height,
-            stats: ctx.stats.map(<[HudLine]>::to_vec),
             stats_corner: HudCorner::ALL
                 .iter()
                 .position(|c| *c == ctx.stats_corner)
                 .unwrap_or(0) as u8,
             stats_pct: (ctx.stats_scale * 100.0).round() as u16,
-            hint: ctx.hint.map(str::to_owned),
-            access: ctx.access.map(str::to_owned),
-            notice: ctx.notice.map(str::to_owned),
             mic_notice: ctx.mic_notice,
-            audio_mute: ctx.audio_mute.unwrap_or_default().to_owned(),
             scale_pct: (scale * 100.0).round() as u16,
             banner_step,
             resize_step,
             ring: ring_key,
         };
-        if want == self.drawn {
+        if self.drawn.shows(key, ctx) {
             return Ok(self.slots[self.current].as_ref().map(Slot::frame));
         }
 
@@ -563,62 +624,34 @@ impl Overlay for SkiaOverlay {
         canvas.clear(Color4f::new(0.0, 0.0, 0.0, 0.0));
         // Size the face per drawer, don't scale the canvas: Skia hints at the
         // requested size. A magnified 14 px bitmap is mush.
-        let font = self.font.as_ref().expect("init ran");
+        let fonts = self.fonts.as_ref().expect("init ran");
         // The stream's chrome draws in the look the console last drew; a plain connect in
         // the default one.
         let fallback = crate::theme::Frame::default();
         let ui = self.shell.as_ref().map_or(&fallback, |s| &s.ui);
         // Scrim under OSD/hint so those stay legible.
         if let Some(phase) = resize_phase {
-            draw_resize_scrim(canvas, ui, font, ctx.width, ctx.height, phase, scale);
+            draw_resize_scrim(canvas, ui, fonts, ctx.width, ctx.height, phase, scale);
         }
-        if let Some(stats) = &want.stats {
-            let osd_scale = scale * ctx.stats_scale.clamp(0.5, 4.0);
-            let size = (ctx.width, ctx.height);
-            draw_osd_panel(canvas, font, stats, size, osd_scale, ctx.stats_corner);
-        }
-        // Top-right, stacked in a fixed order, and top-left while the stats panel holds the
-        // top right: never under the panel or the bottom pill, even at stats Off. A host
-        // mute stands; the player's own switches say so for a moment and go.
-        let left = want.stats.is_some() && ctx.stats_corner == HudCorner::TopRight;
-        let mut row = 0;
-        if let Some(muted) = want.mic_notice {
-            let at = (ctx.width, row, left);
-            let text = punktfunk_core::client::mic_mute_label(muted);
-            corner_pill(canvas, font, text, muted, at, scale);
-            row += 1;
-        }
-        if !want.audio_mute.is_empty() {
-            let at = (ctx.width, row, left);
-            corner_pill(canvas, font, &want.audio_mute, true, at, scale);
-            row += 1;
-        }
-        // The access chip (preset label + countdown) stacks under them. A full-control
-        // permanent session has none.
-        if let Some(access) = &want.access {
-            corner_pill(canvas, font, access, false, (ctx.width, row, left), scale);
-        }
-        // Access toast outranks the capture hint for its few seconds.
-        if let Some(notice) = &want.notice {
-            draw_hint_pill(canvas, font, notice, ctx.width, ctx.height, 1.0, scale);
-        } else if let Some(hint) = &want.hint {
-            draw_hint_pill(canvas, font, hint, ctx.width, ctx.height, 1.0, scale);
-        } else if banner_step > 0 {
-            // The exit hint, fading out.
-            if let Some(text) = &self.banner_text {
-                draw_hint_pill(
-                    canvas,
-                    font,
-                    text,
-                    ctx.width,
-                    ctx.height,
-                    banner_alpha as f32,
-                    scale,
-                );
-            }
+        let hud = Hud {
+            stats: ctx.stats,
+            stats_corner: ctx.stats_corner,
+            stats_scale: ctx.stats_scale,
+            mic_notice: ctx.mic_notice,
+            audio_mute: ctx.audio_mute.unwrap_or_default(),
+            access: ctx.access,
+            // Access toast outranks the capture hint for its few seconds.
+            pill: ctx.notice.or(ctx.hint),
+        };
+        let hud_rects = draw_hud(canvas, fonts, &hud, (ctx.width, ctx.height), scale);
+        // The exit hint, fading out, where no other pill stands.
+        let banner = hud.pill.is_none() && banner_step > 0;
+        if let Some(text) = self.banner_text.as_ref().filter(|_| banner) {
+            let alpha = banner_alpha as f32;
+            draw_hint_pill(canvas, fonts, text, ctx.width, ctx.height, alpha, scale);
         }
 
-        // Ring on top. Needs console fonts, which `--connect` never loads.
+        // Ring on top.
         if ring_key != 0 {
             let dt = ring_dt(&mut self.ring_drawn_at);
             if let Some(fonts) = self.fonts.as_ref() {
@@ -627,12 +660,16 @@ impl Overlay for SkiaOverlay {
                 self.ring_k = f64::from(scale);
             }
         }
+        // The scrim, the banner and the ring are blended over the whole window, the HUD
+        // only where it drew.
+        let hud_only = resize_phase.is_none() && !banner && ring_key == 0;
+        slot.rects = hud_only.then(|| hud_rects.iter().map(vk_rect).collect());
 
         // Flush on the shared queue, ending SHADER_READ_ONLY on our family
         // (the layout the composite samples). Lock: vs FFmpeg's pump submits.
         {
             let _q = gpu.queue_lock.guard();
-            gpu.context.flush_surface_with_texture_state(
+            let _ = gpu.context.flush_surface_with_texture_state(
                 &mut slot.surface,
                 &gpu::FlushInfo::default(),
                 Some(&skvk::mutable_texture_states::new_vulkan(
@@ -644,7 +681,7 @@ impl Overlay for SkiaOverlay {
         }
 
         self.current = next;
-        self.drawn = want;
+        self.drawn = Drawn::of(key, ctx);
         Ok(Some(
             self.slots[next].as_ref().expect("just rendered").frame(),
         ))
@@ -675,7 +712,7 @@ impl SkiaOverlay {
             self.banner_text = None;
             return 0.0;
         }
-        self.banner_text = Some(exit_hint(ctx.pad.is_some()).to_string());
+        self.banner_text = exit_hint(ctx.shortcuts, ctx.pad.is_some());
         ((BANNER_S - age) / BANNER_FADE_S).min(1.0)
     }
 
@@ -697,6 +734,8 @@ impl SkiaOverlay {
 
     /// `ten_bit` follows the swapchain: a deep slot under an 8-bit blit gains nothing. F16,
     /// not 10/10/10/2: the overlay blends over video, and two bits of alpha step its fades.
+    /// Unbudgeted: the slot lives as long as the surface, and in the budget it would only
+    /// crowd out the covers (two 4K F16 slots are 133 MB).
     fn ensure_slot(&mut self, i: usize, width: u32, height: u32, ten_bit: bool) -> Result<()> {
         if self.slots[i]
             .as_ref()
@@ -706,9 +745,10 @@ impl SkiaOverlay {
         }
         let gpu = self.gpu.as_mut().expect("init ran");
         if let Some(old) = self.slots[i].take() {
-            // SAFETY: the view belongs to the slot being replaced. Sampling of this
-            // slot ended two presents ago (ring alternates; presenter waits its fence
-            // before each record), so the GPU is done with it.
+            // SAFETY: the view belongs to the slot being replaced, not the one last handed
+            // out. Each present waits the previous submit's fence before it records, so the
+            // GPU is done with this slot once a later present has submitted; a `Busy`
+            // glass-gate frame submits nothing.
             unsafe { gpu.device.destroy_image_view(old.view, None) };
         }
         let info = skia_safe::ImageInfo::new(
@@ -723,7 +763,7 @@ impl SkiaOverlay {
         );
         let mut surface = gpu::surfaces::render_target(
             &mut gpu.context,
-            gpu::Budgeted::Yes,
+            gpu::Budgeted::No,
             &info,
             None,
             SurfaceOrigin::TopLeft,
@@ -768,8 +808,30 @@ impl SkiaOverlay {
             width,
             height,
             ten_bit,
+            rects: None,
         });
         Ok(())
+    }
+}
+
+/// Skia's cache ceiling to `bytes`; a lower one purges down to it at once.
+fn set_cache_limit(context: &mut DirectContext, bytes: usize) {
+    if context.resource_cache_limit() != bytes {
+        context.set_resource_cache_limit(bytes);
+    }
+}
+
+/// A drawn rect as [`OverlayFrame::rects`] holds it.
+fn vk_rect(r: &skia_safe::IRect) -> avk::Rect2D {
+    avk::Rect2D {
+        offset: avk::Offset2D {
+            x: r.left,
+            y: r.top,
+        },
+        extent: avk::Extent2D {
+            width: r.width().max(0) as u32,
+            height: r.height().max(0) as u32,
+        },
     }
 }
 
@@ -795,162 +857,31 @@ fn key_of(sc: sdl3::keyboard::Scancode) -> Option<crate::input::Key> {
     })
 }
 
-/// Chrome face at `scale`. `with_size` fails only on a nonsensical size (caller clamps);
-/// the unscaled face is still better than no text.
-fn chrome_font(font: &Font, scale: f32) -> Font {
-    font.with_size(base::FONT_PX * scale)
-        .unwrap_or_else(|| font.clone())
-}
-
-/// Shrink `scale` until `width_at_scale` (linear in scale) fits `budget`. DPI-up
-/// is only an improvement while the result still fits: the capture hint is ~150
-/// chars and already fills a 1280 px window at 100 %.
-fn fit_scale(scale: f32, width_at_scale: f32, budget: f32) -> f32 {
-    if width_at_scale > budget && width_at_scale > 0.0 {
-        (scale * budget / width_at_scale).max(0.1)
-    } else {
-        scale
-    }
-}
-
-/// How to leave a stream, in one line: the pad chord when a pad is forwarded, else the key.
-pub(crate) fn exit_hint(pad: bool) -> &'static str {
-    if pad {
-        "Hold L1 + R1 + Start + Select to leave"
-    } else {
-        "Ctrl+Alt+Shift+D to leave"
-    }
-}
-
-/// Stats OSD: translucent rounded panel in `corner`, one line each, painted by role.
-fn draw_osd_panel(
-    canvas: &Canvas,
-    base_font: &Font,
-    lines: &[HudLine],
-    (width, height): (u32, u32),
-    scale: f32,
-    corner: HudCorner,
-) {
-    // Width is linear in scale; measure once, then fit so Detailed-tier lines stay in-window.
-    let width_at = |s: f32| {
-        let font = chrome_font(base_font, s);
-        let widest = lines
-            .iter()
-            .map(|l| font.measure_str(&l.text, None).0)
-            .fold(0.0f32, f32::max);
-        widest + 2.0 * (base::OSD_PAD_X + base::OSD_MARGIN) * s
-    };
-    let scale = fit_scale(scale, width_at(scale), width as f32);
-    let font = chrome_font(base_font, scale);
-
-    let (_, metrics) = font.metrics();
-    let line_h = metrics.descent - metrics.ascent + metrics.leading;
-    let widest = lines
-        .iter()
-        .map(|l| font.measure_str(&l.text, None).0)
-        .fold(0.0f32, f32::max);
-    let (pad_x, pad_y) = (base::OSD_PAD_X * scale, base::OSD_PAD_Y * scale);
-    let (w, h) = (
-        widest + 2.0 * pad_x,
-        line_h * lines.len() as f32 + 2.0 * pad_y,
-    );
-    let margin = base::OSD_MARGIN * scale;
-    let x = if corner.right() {
-        width as f32 - w - margin
-    } else {
-        margin
-    };
-    let y = if corner.bottom() {
-        height as f32 - h - margin
-    } else {
-        margin
-    };
-    let panel = Rect::from_xywh(x, y, w, h);
-    let radius = base::OSD_RADIUS * scale;
-    canvas.draw_rrect(
-        RRect::new_rect_xy(panel, radius, radius),
-        &fill(Color4f::new(0.0, 0.0, 0.0, 0.62)),
-    );
-    for (i, line) in lines.iter().enumerate() {
-        canvas.draw_str(
-            &line.text,
-            Point::new(x + pad_x, y + pad_y - metrics.ascent + line_h * i as f32),
-            &font,
-            &fill(role_color(line.role)),
-        );
-    }
-}
-
-/// Headline bright, breakdowns softer, asides dimmer, warnings in status red.
-fn role_color(role: Role) -> Color4f {
-    match role {
-        Role::Primary => Color4f::new(1.0, 1.0, 1.0, 0.92),
-        Role::Detail => Color4f::new(1.0, 1.0, 1.0, 0.78),
-        Role::Muted => Color4f::new(1.0, 1.0, 1.0, 0.6),
-        Role::Warn => crate::theme::ERROR,
-    }
-}
-
-/// A standing pill in a top corner, `row` pills down: words, led by an error-colour dot when
-/// `dot`. `at` is the window width, the row and whether it sits top-left. Drawn from state,
-/// not from the stats text, so it survives stats Off. Words, not a mute glyph Geist lacks.
-/// Every pill is one line tall, so rows stack on one pitch.
-fn corner_pill(
-    canvas: &Canvas,
-    base_font: &Font,
-    text: &str,
-    dot: bool,
-    (width, row, left): (u32, usize, bool),
-    scale: f32,
-) {
-    // Short; it fits any stream window, so take the display scale as-is.
-    let font = &chrome_font(base_font, scale);
-    let (_, metrics) = font.metrics();
-    let line_h = metrics.descent - metrics.ascent;
-    let (pad_x, pad_y) = (base::PILL_PAD_X * scale, base::PILL_PAD_Y * scale);
-    let dot_r = 4.0 * scale;
-    let lead = if dot { 2.0 * dot_r + 8.0 * scale } else { 0.0 };
-    let w = font.measure_str(text, None).0 + lead + 2.0 * pad_x;
-    let h = line_h + 2.0 * pad_y;
-    let margin = base::OSD_MARGIN * scale;
-    let x = if left {
-        margin
-    } else {
-        width as f32 - w - margin
-    };
-    let y = margin + row as f32 * (h + 8.0 * scale);
-    canvas.draw_rrect(
-        RRect::new_rect_xy(Rect::from_xywh(x, y, w, h), h / 2.0, h / 2.0),
-        &fill(Color4f::new(0.0, 0.0, 0.0, 0.62)),
-    );
-    if dot {
-        canvas.draw_circle(
-            Point::new(x + pad_x + dot_r, y + h / 2.0),
-            dot_r,
-            &fill(crate::theme::ERROR),
-        );
-    }
-    canvas.draw_str(
-        text,
-        Point::new(x + pad_x + lead, y + pad_y - metrics.ascent),
-        font,
-        &fill(Color4f::new(1.0, 1.0, 1.0, 0.92)),
-    );
+/// How to leave a stream, in one line: the pad's End stream when a pad is forwarded, else the
+/// keyboard's. `None` when neither ends it.
+pub(crate) fn exit_hint(
+    shortcuts: &pf_client_core::shortcuts::Shortcuts,
+    pad: bool,
+) -> Option<String> {
+    use pf_client_core::shortcuts::Device;
+    use pf_presenter::overlay::leave_line;
+    pad.then(|| leave_line(shortcuts, Device::Pad))
+        .flatten()
+        .or_else(|| leave_line(shortcuts, Device::Keyboard))
 }
 
 /// Mid-stream resize cover: full-screen scrim + spinner + "Resizing…". The overlay
-/// cannot sample the video to blur it, so an opaque scrim hides the stretched
+/// cannot sample the video to blur it, so a dark scrim covers the stretched
 /// in-between frame instead.
 fn draw_resize_scrim(
     canvas: &Canvas,
     ui: &crate::theme::Frame,
-    base_font: &Font,
+    fonts: &Fonts,
     width: u32,
     height: u32,
     phase: f64,
     scale: f32,
 ) {
-    let font = &chrome_font(base_font, scale);
     let (wf, hf) = (width as f32, height as f32);
     canvas.draw_rect(
         Rect::from_wh(wf, hf),
@@ -959,51 +890,16 @@ fn draw_resize_scrim(
     let (cx, cy) = (f64::from(width) / 2.0, f64::from(height) / 2.0);
     let r = (f64::from(width.min(height)) * 0.045).clamp(16.0, 44.0);
     crate::theme::spinner(canvas, ui, cx, cy - r, r, phase);
-    let (_, metrics) = font.metrics();
-    let label = "Resizing\u{2026}";
-    let tw = font.measure_str(label, None).0;
-    canvas.draw_str(
+    let (_, metrics) = fonts.font(W::Medium, chrome_px(scale)).metrics();
+    let label = pf_l10n::client::notice_resizing();
+    let tw = chrome_w(fonts, label, scale);
+    fonts.draw(
+        canvas,
         label,
-        Point::new((wf - tw) / 2.0, (cy + r * 0.9) as f32 - metrics.ascent),
-        font,
-        &fill(Color4f::new(1.0, 1.0, 1.0, 0.9)),
-    );
-}
-
-/// Capture hint / start banner: centered pill near the bottom. `scale` is the
-/// display UI scale (size already rides in `font`).
-fn draw_hint_pill(
-    canvas: &Canvas,
-    base_font: &Font,
-    text: &str,
-    width: u32,
-    height: u32,
-    alpha: f32,
-    scale: f32,
-) {
-    // Capture hint already fills most of a 1280 px window at 100 %; fit to the
-    // window (4 % gutter) so 2× scale does not overrun both edges.
-    let pill_w =
-        |s: f32| chrome_font(base_font, s).measure_str(text, None).0 + 2.0 * base::PILL_PAD_X * s;
-    let scale = fit_scale(scale, pill_w(scale), width as f32 * 0.96);
-    let font = &chrome_font(base_font, scale);
-
-    let (_, metrics) = font.metrics();
-    let line_h = metrics.descent - metrics.ascent;
-    let text_w = font.measure_str(text, None).0;
-    let (pad_x, pad_y) = (base::PILL_PAD_X * scale, base::PILL_PAD_Y * scale);
-    let w = text_w + 2.0 * pad_x;
-    let h = line_h + 2.0 * pad_y;
-    let x = (width as f32 - w) / 2.0;
-    let y = height as f32 - h - base::PILL_BOTTOM * scale;
-    canvas.draw_rrect(
-        RRect::new_rect_xy(Rect::from_xywh(x, y, w, h), h / 2.0, h / 2.0),
-        &fill(Color4f::new(0.0, 0.0, 0.0, 0.62 * alpha)),
-    );
-    canvas.draw_str(
-        text,
-        Point::new(x + pad_x, y + pad_y - metrics.ascent),
-        font,
-        &fill(Color4f::new(1.0, 1.0, 1.0, 0.92 * alpha)),
+        f64::from((wf - tw) / 2.0),
+        cy + r * 0.9 - f64::from(metrics.ascent),
+        W::Medium,
+        chrome_px(scale),
+        Color4f::new(1.0, 1.0, 1.0, 0.9),
     );
 }

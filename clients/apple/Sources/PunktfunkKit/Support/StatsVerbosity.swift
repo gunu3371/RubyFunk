@@ -2,8 +2,8 @@
 // `DefaultsKey.statsVerbosity` stores the tier a session STARTS at; the in-stream cycle (⌃⌥⇧S,
 // the three-finger tap, Select + X) moves only the session it was pressed in.
 //
-// Lives in PunktfunkKit (not the app) because the kit's input paths (TouchMouse's three-finger
-// tap, InputCapture's captured-state ⌃⌥⇧S) ask for the cycle directly.
+// Lives in PunktfunkKit (not the app) because the kit's input paths (`TouchMouse`'s three-finger
+// tap, `GamepadCapture`, `Sc2Capture`, `SiriRemotePointer`) ask for the cycle directly.
 
 import Foundation
 import PunktfunkShared
@@ -16,10 +16,10 @@ public enum StatsVerbosity: String, CaseIterable, Sendable {
     /// User-facing tier label (Settings pickers, the gamepad settings row).
     public var label: String {
         switch self {
-        case .off: return "Off"
-        case .compact: return "Compact"
-        case .normal: return "Normal"
-        case .detailed: return "Detailed"
+        case .off: return String(localized: L10n.playerStatsVerbosityOff)
+        case .compact: return String(localized: L10n.playerStatsVerbosityCompact)
+        case .normal: return String(localized: L10n.playerStatsVerbosityNormal)
+        case .detailed: return String(localized: L10n.playerStatsVerbosityDetailed)
         }
     }
 
@@ -34,16 +34,11 @@ public enum StatsVerbosity: String, CaseIterable, Sendable {
         }
     }
 
-    /// The persisted tier. When `statsVerbosity` has never been written, migrates from the
-    /// legacy `hudEnabled` bool the pre-tiered clients stored: absent-or-true → `.normal`
-    /// (the old "on" look minus the equation lines), explicit false → `.off`.
+    /// The persisted tier. `EffectiveSettings.storedStatsVerbosity` decides it, migrating the
+    /// legacy `hudEnabled` bool of the pre-tiered clients: explicit false → `.off`, otherwise
+    /// `SettingDefault.statsVerbosity`.
     public static var current: StatsVerbosity {
         StatsVerbosity(rawValue: EffectiveSettings.storedStatsVerbosity(.standard)) ?? .normal
-    }
-
-    /// Persist a tier (the Settings pickers write the same key via @AppStorage).
-    public static func store(_ tier: StatsVerbosity) {
-        UserDefaults.standard.set(tier.rawValue, forKey: DefaultsKey.statsVerbosity)
     }
 
     /// Ask `connection`'s session to advance its overlay one tier. nil asks every session, for

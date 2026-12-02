@@ -45,6 +45,8 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
+import androidx.compose.ui.res.stringResource
+import io.unom.punktfunk.kit.R
 import io.unom.punktfunk.kit.discovery.HostDiscovery
 import io.unom.punktfunk.kit.link.DeepLinkResult
 import io.unom.punktfunk.kit.link.DeepLinks
@@ -52,7 +54,6 @@ import io.unom.punktfunk.kit.link.HostResolution
 import io.unom.punktfunk.kit.link.StartScreen
 import io.unom.punktfunk.kit.link.host
 import io.unom.punktfunk.kit.SessionEndReason
-import io.unom.punktfunk.kit.security.KnownHost
 import io.unom.punktfunk.kit.security.KnownHostStore
 import io.unom.punktfunk.console.SkiaConsole
 import io.unom.punktfunk.console.SkiaConsoleShell
@@ -78,16 +79,17 @@ fun App(forceGamepadUi: Boolean = false) {
     // navigation state does not outlive the stream. Cleared once the shell has consumed it, so a
     // later manual Back out of the library is not undone by a stale value.
     var reopenLibrary by remember { mutableStateOf<LibraryReturn?>(null) }
-    // Which host's game library the TOUCH shell is showing, and which of its pinned cards opened it
-    // (null = the host's own card). Held here beside `tab` rather than inside the tab content: it is
-    // a PUSH over the whole shell, and a `remember` down in ConnectScreen would not survive the
-    // stream that a launch off the shelf starts — which is exactly what `reopenLibrary` restores.
-    var touchLibrary by remember { mutableStateOf<Pair<KnownHost, String?>?>(null) }
-    // …and whether that shelf should dial the host's desktop as it opens (`start_in = stream`).
-    // Only the cold-start effect below ever sets it; every other route to the library is a
-    // deliberate press and must not start a stream on its own. Any launch off the shelf disarms
-    // it: the stream screen replaces the shelf, so ending one composes a fresh shelf that would
-    // otherwise read this as a cold start and dial again.
+    // The shelf the Library tab shows, as a [Shelf] id: a card's Browse library, Start in and a
+    // game's exit set it; null is the shelf the tab last showed. Held here beside `tab`: a
+    // `remember` inside the tab does not outlive the stream a launch off the shelf starts.
+    var shelfId by remember { mutableStateOf<String?>(null) }
+    fun showShelf(hostId: String, presetId: String?) {
+        shelfId = Shelf.id(hostId, presetId).also { LibraryLayout.rememberShelf(context, it) }
+        tab = Tab.Library
+    }
+    // Whether that shelf dials the host's desktop as it opens (`start_in = stream`). Only the
+    // cold start sets it. A launch off the shelf, a picked shelf and a tab switch disarm it: a
+    // shelf composed again would read it as a cold start and dial again.
     var touchAutoStream by remember { mutableStateOf(false) }
 
     // A stream's capture hides the pad it claims (a Sony pad's forced USB claim, the paused SC2
@@ -132,10 +134,7 @@ fun App(forceGamepadUi: Boolean = false) {
         if (granted) {
             discovery.restart()
         } else if (gamepadUi) {
-            SkiaConsole.notice(
-                "Punktfunk can't find or reach hosts without local network access. " +
-                    "Allow it in Android's app settings.",
-            )
+            SkiaConsole.notice(context.getString(R.string.android_lnp_denied_body))
         }
     }
     val nearbyLauncher = rememberLauncherForActivityResult(
@@ -174,12 +173,10 @@ fun App(forceGamepadUi: Boolean = false) {
         })
     }
 
-    // System bars have ONE owner: this effect. The stream and the console shell both want the
-    // whole panel (bars hidden, a swipe shows them transiently); the touch shell wants them back.
-    // It cannot live inside the screens themselves: `AnimatedContent` below keeps the outgoing
-    // screen composed until its fade ends, so a per-screen `onDispose { show(...) }` fired AFTER
-    // the incoming screen's hide — console → stream left the status and gesture bars parked over
-    // the video. Keyed on the resolved intent, not the screens.
+    // System bars have ONE owner: this effect, keyed on the resolved intent. The stream and the
+    // console shell hide them (a swipe shows them transiently); the touch shell shows them. A
+    // per-screen `onDispose { show(...) }` would run AFTER the incoming screen's hide, because
+    // `AnimatedContent` below keeps the outgoing screen composed until its fade ends.
     val immersive = session != null || gamepadUi
     DisposableEffect(immersive) {
         val window = activity?.window ?: return@DisposableEffect onDispose {}
@@ -206,7 +203,11 @@ fun App(forceGamepadUi: Boolean = false) {
     val pendingLink = activity?.pendingDeepLink
     LaunchedEffect(pendingLink, session) {
         val url = pendingLink ?: return@LaunchedEffect
-        val live = session ?: return@LaunchedEffect // not streaming: ConnectScreen routes it
+        // Not streaming: the Hosts tab routes it, so a link that finds another tab up shows it.
+        val live = session ?: run {
+            tab = Tab.Connect
+            return@LaunchedEffect
+        }
         activity.pendingDeepLink = null
         val parsed = DeepLinks.parse(url) as? DeepLinkResult.Parsed ?: return@LaunchedEffect
         val target = DeepLinks.resolveHost(parsed.link, KnownHostStore(context).all())
@@ -214,25 +215,24 @@ fun App(forceGamepadUi: Boolean = false) {
         if (!sameHost) {
             Toast.makeText(
                 context,
-                "Already streaming — end this session first.",
+                context.getString(R.string.android_already_streaming),
                 Toast.LENGTH_LONG,
             ).show()
         }
     }
 
-    // Where a bare launch opens (design/default-host.md). Once per PROCESS, not per composition:
-    // `LaunchedEffect(Unit)` in this composable runs on a cold start and never again, so
-    // foregrounding, a finished stream and a return from Settings all land where the shell would
-    // land anyway. Never with a link waiting — explicit intent wins — and never while the console
+    // Where a bare launch opens (design/default-host.md). `LaunchedEffect(Unit)` runs once per
+    // composition of App: a cold start, not a foregrounding, a finished stream or a return from
+    // Settings. Never with a link waiting — explicit intent wins — and never while the console
     // shell is up, which resolves the same policy for itself in `SkiaConsole.ensure`.
     LaunchedEffect(Unit) {
         if (gamepadUi || pendingLink != null || session != null) return@LaunchedEffect
         val hosts = KnownHostStore(context).all()
         val start = StartScreen.resolve(settings.startIn, settings.defaultHost, hosts)
         val host = start.host ?: return@LaunchedEffect
-        // Stream is the library PLUS a connect, not a fourth screen: the shelf goes up either
+        // Stream is the library plus a connect, not a fourth screen: the shelf goes up either
         // way, so a cancelled or refused dial lands there rather than back on the host grid.
-        touchLibrary = host to null
+        showShelf(host.id, null)
         touchAutoStream = start is StartScreen.Stream
     }
 
@@ -246,7 +246,7 @@ fun App(forceGamepadUi: Boolean = false) {
         KnownHostStore(context).all().firstOrNull { it.id == id }?.let { kh ->
             // A pin unpinned while the game was running is no longer a shelf: fall back to the
             // host's own, rather than a card that no longer exists.
-            touchLibrary = kh to pinId?.takeIf { it in kh.pinnedPresetIds }
+            showShelf(kh.id, pinId?.takeIf { it in kh.pinnedPresetIds })
         }
         reopenLibrary = null
     }
@@ -282,7 +282,7 @@ fun App(forceGamepadUi: Boolean = false) {
                 if (wait == null) {
                     Toast.makeText(
                         context,
-                        "Lost the connection to $name — the host may be asleep. Wake it to reconnect.",
+                        context.getString(R.string.android_redial_gave_up, name),
                         Toast.LENGTH_LONG,
                     ).show()
                     break
@@ -296,7 +296,9 @@ fun App(forceGamepadUi: Boolean = false) {
                     is HostServices.Failed -> if (!dialed.unreachable) {
                         Toast.makeText(
                             context,
-                            dialed.said.ifEmpty { ConnectErrors.connectMessage(dialed.token, requestAccess = false) },
+                            dialed.said.ifEmpty {
+                                context.getString(ConnectErrors.connectMessage(dialed.token, requestAccess = false))
+                            },
                             Toast.LENGTH_LONG,
                         ).show()
                         break
@@ -317,7 +319,9 @@ fun App(forceGamepadUi: Boolean = false) {
                 is HostServices.Connected -> owner.open(dialed.session)
                 is HostServices.Failed -> Toast.makeText(
                     context,
-                    dialed.said.ifEmpty { ConnectErrors.connectMessage(dialed.token, requestAccess = false) },
+                    dialed.said.ifEmpty {
+                        context.getString(ConnectErrors.connectMessage(dialed.token, requestAccess = false))
+                    },
                     Toast.LENGTH_LONG,
                 ).show()
                 HostServices.Cancelled -> {}
@@ -338,8 +342,6 @@ fun App(forceGamepadUi: Boolean = false) {
         },
         label = "StreamTransition"
     ) { active ->
-        // Read once: `touchLibrary` is a `var`, so it does not smart-cast through the branch.
-        val library = touchLibrary
         when {
             active != null -> StreamScreen(
                 active,
@@ -391,21 +393,7 @@ fun App(forceGamepadUi: Boolean = false) {
                 reopenLibrary = reopenLibrary,
                 onReopenLibraryHandled = { reopenLibrary = null },
             )
-            // The touch shell's library is a PUSHED screen, not a tab: it belongs to one host, so
-            // it takes the whole window (bar included) and Back — the arrow or the system gesture —
-            // returns to the grid.
-            library != null -> LibraryScreen(
-                host = library.first,
-                settings = settings,
-                onLaunched = { touchAutoStream = false; owner.open(it) },
-                onBack = {
-                    touchLibrary = null
-                    touchAutoStream = false
-                },
-                pinnedPresetId = library.second,
-                autoStream = touchAutoStream,
-            )
-            else -> TouchTabs(tab, onTab = { tab = it }) { targetTab ->
+            else -> TouchTabs(tab, onTab = { tab = it; touchAutoStream = false }) { targetTab ->
                 when (targetTab) {
                     Tab.Connect -> ConnectScreen(
                         settings = settings,
@@ -413,13 +401,25 @@ fun App(forceGamepadUi: Boolean = false) {
                         onSettingsChange = { settings = it; settingsStore.save(it) },
                         deepLink = pendingLink,
                         onDeepLinkHandled = { activity?.pendingDeepLink = null },
-                        // "Browse library…" in a card's overflow — the touch route to the shelf
-                        // the console shell reaches with Y.
-                        onOpenLibrary = { kh, pinId -> touchLibrary = kh to pinId },
+                        // A card's Browse library: the Library tab, on that card's shelf.
+                        onOpenLibrary = { kh, pinId -> showShelf(kh.id, pinId) },
                         lnpGranted = lnpGranted,
                         onAskLocalNetwork = {
                             localNetLauncher.launch(Manifest.permission.ACCESS_LOCAL_NETWORK)
                         },
+                    )
+                    Tab.Library -> LibraryTab(
+                        settings = settings,
+                        shelfId = shelfId,
+                        onShelf = { id ->
+                            shelfId = id
+                            LibraryLayout.rememberShelf(context, id)
+                            touchAutoStream = false
+                        },
+                        autoStream = touchAutoStream,
+                        lnpGranted = lnpGranted,
+                        onLaunched = { touchAutoStream = false; owner.open(it) },
+                        onShowHosts = { tab = Tab.Connect },
                     )
                     Tab.Settings -> SettingsScreen(
                         initial = settings,
@@ -472,15 +472,15 @@ private fun TouchTabs(tab: Tab, onTab: (Tab) -> Unit, content: @Composable (Tab)
                         NavigationRailItem(
                             selected = tab == t,
                             onClick = { onTab(t) },
-                            icon = { Icon(t.icon, contentDescription = t.label) },
-                            label = { Text(t.label) },
+                            icon = { Icon(t.icon, contentDescription = stringResource(t.label)) },
+                            label = { Text(stringResource(t.label)) },
                         )
                     }
                     Spacer(Modifier.weight(1f))
                 }
-                // The rail handles its own insets; the content pane insets itself (the screens
-                // don't, since they used to rely on the Scaffold's padding). Cutout included:
-                // a tablet in landscape puts its punch on exactly this pane's leading edge.
+                // The rail handles its own insets; the content pane insets itself, since the
+                // screens don't. Cutout included: a tablet in landscape puts its punch on
+                // exactly this pane's leading edge.
                 Box(Modifier.weight(1f).fillMaxHeight().safeArea()) { tabContent(true) }
             }
         } else {
@@ -491,8 +491,8 @@ private fun TouchTabs(tab: Tab, onTab: (Tab) -> Unit, content: @Composable (Tab)
                             NavigationBarItem(
                                 selected = tab == t,
                                 onClick = { onTab(t) },
-                                icon = { Icon(t.icon, contentDescription = t.label) },
-                                label = { Text(t.label) },
+                                icon = { Icon(t.icon, contentDescription = stringResource(t.label)) },
+                                label = { Text(stringResource(t.label)) },
                             )
                         }
                     }

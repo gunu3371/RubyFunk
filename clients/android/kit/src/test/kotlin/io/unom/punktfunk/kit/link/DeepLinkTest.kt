@@ -1,5 +1,6 @@
 package io.unom.punktfunk.kit.link
 
+import io.unom.punktfunk.kit.Say
 import io.unom.punktfunk.kit.security.KnownHost
 import java.io.File
 import org.json.JSONObject
@@ -40,7 +41,7 @@ class DeepLinkVectorTest {
                 val refusal = result as? DeepLinkResult.Refused
                     ?: throw AssertionError("$name: expected ${case.getString("error")}, parsed ok")
                 assertEquals(name, case.getString("error"), refusal.error.code)
-                assertTrue("$name: a refusal must be explainable", refusal.message().isNotEmpty())
+                assertTrue("$name: a refusal must be explainable", refusal.message() is Say.Msg)
                 continue
             }
             val link = (result as? DeepLinkResult.Parsed)?.link
@@ -87,6 +88,19 @@ class DeepLinkResolutionTest {
     private fun resolve(url: String) =
         DeepLinks.resolveHost((DeepLinks.parse(url) as DeepLinkResult.Parsed).link, hosts)
 
+    /** A typed address is stored bare: no brackets, and a pasted port wins over the field. */
+    @Test
+    fun aTypedHostIsStoredBare() {
+        assertEquals("200:abcd::1" to 9777, DeepLinks.typedHost("[200:abcd::1]", 9777))
+        assertEquals("200:abcd::1" to 9800, DeepLinks.typedHost("[200:abcd::1]:9800", 9777))
+        assertEquals("200:abcd::1" to 9777, DeepLinks.typedHost("200:abcd::1", 9777))
+        assertEquals("fd00::9777" to 9800, DeepLinks.typedHost("fd00::9777", 9800))
+        assertEquals("desk.lan" to 9800, DeepLinks.typedHost(" desk.lan:9800 ", 9777))
+        assertEquals("192.168.1.9" to 9801, DeepLinks.typedHost("192.168.1.9", 9801))
+        // What reads as no host stays as typed, for the form to refuse.
+        assertEquals("[::1" to 9777, DeepLinks.typedHost("[::1", 9777))
+    }
+
     @Test
     fun idBeatsNameBeatsAddress() {
         assertEquals(desk, (resolve("punktfunk://connect/${desk.id}") as HostResolution.Record).host)
@@ -112,7 +126,7 @@ class DeepLinkResolutionTest {
         assertEquals(HostResolution.Confirm(desk), resolve("punktfunk://connect/DESK"))
         assertEquals(HostResolution.Confirm(desk), resolve("punktfunk://connect/192.168.1.50"))
         assertEquals(HostResolution.Confirm(desk), resolve("punktfunk://connect/192.168.1.50:9777"))
-        // …including the `host=` recovery path, exactly as its own doc always claimed.
+        // …including the `host=` recovery path, as `resolveHost`'s doc says.
         assertEquals(
             HostResolution.Confirm(desk),
             resolve("punktfunk://connect/00000000-0000-4000-8000-000000000000?host=192.168.1.50"),

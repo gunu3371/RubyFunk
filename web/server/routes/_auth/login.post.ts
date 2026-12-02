@@ -1,7 +1,7 @@
 // POST /_auth/login {password} — verify the shared password against its stored argon2id hash,
 // then seal an authenticated session cookie. Public (allowlisted in the gate) so an
 // unauthenticated user can actually log in. Brute force is bounded by an in-memory per-IP
-// throttle (loginThrottle); the argon2 verify costs ~50 ms, which that throttle already covers.
+// throttle (loginThrottle); the argon2 verify costs ~60 ms or more, which the throttle covers.
 import {
 	createError,
 	defineEventHandler,
@@ -17,11 +17,8 @@ import {
 	sessionEpoch,
 	verifyUiPassword,
 } from "../../util/auth";
-import {
-	recordLoginFailure,
-	recordLoginSuccess,
-	throttleRetryAfterMs,
-} from "../../util/loginThrottle";
+import { recordLoginSuccess, takeAttempt } from "../../util/loginThrottle";
+import { endSession } from "../../util/person";
 
 export default defineEventHandler(async (event) => {
 	if (!authConfigured()) {
@@ -35,8 +32,8 @@ export default defineEventHandler(async (event) => {
 	// entry this is the real peer; the shared "unknown" bucket is only a last-resort fallback.
 	const ip = peerAddress(event);
 
-	// Throttle BEFORE touching the password so a locked-out client can't keep the guess loop spinning.
-	const wait = throttleRetryAfterMs(ip);
+	// Counted before the first await, so a burst of parallel guesses meets the lockout it arms.
+	const wait = takeAttempt(ip);
 	if (wait > 0) {
 		setResponseHeader(event, "Retry-After", Math.ceil(wait / 1000));
 		throw createError({
@@ -48,11 +45,12 @@ export default defineEventHandler(async (event) => {
 	const body = await readBody<{ password?: string }>(event);
 	const password = String(body?.password ?? "");
 	if (!(await verifyUiPassword(password))) {
-		recordLoginFailure(ip);
 		throw createError({ statusCode: 401, statusMessage: "invalid password" });
 	}
 	recordLoginSuccess(ip);
 	const session = await useSession<SessionData>(event, sessionConfig());
 	await session.update({ authenticated: true, epoch: sessionEpoch() });
+	// The operator signed in: a person's console in this browser ends rather than outranking them.
+	await endSession(event);
 	return { ok: true };
 });

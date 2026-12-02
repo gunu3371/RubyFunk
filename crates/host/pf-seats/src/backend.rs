@@ -1,16 +1,18 @@
-//! Platform boundary for account, session, and process ownership.
+//! The boundary to the platform: everything that touches an account, a session or a process.
 //!
-//! The portable core allocates and persists seat identity and resources, then
-//! asks this trait to provision, start, stop, remove, and inspect them. Methods
-//! receive complete validated seat records; platform secrets never enter the
-//! ledger or control responses. Windows supplies the production implementation.
-//! Tests use an in-memory fake, while other targets return a stable unsupported
-//! diagnostic without pretending that a seat is running.
+//! The portable core allocates and saves each seat's identity and resources. Then it asks this
+//! trait to provision, start, stop, remove and inspect the seat. Every method receives a
+//! complete, validated seat record. A platform's secrets never enter the ledger or a response.
+//!
+//! `WindowsBackend` and `LinuxBackend` are the production implementations. Tests use an
+//! in-memory fake. `UnsupportedBackend` answers with a stable "unsupported" diagnostic and never
+//! pretends that a seat is running.
 
 use crate::ipc::{Diagnostic, SeatingStatus};
 use crate::model::{Ledger, RuntimeStatus, Seat};
 use crate::secret::Secret;
 use crate::unlock::DeviceList;
+use std::collections::BTreeMap;
 
 pub trait PlatformBackend: Send + Sync + 'static {
     fn provision(&self, seat: &Seat) -> Result<(), BackendError>;
@@ -39,6 +41,12 @@ pub trait PlatformBackend: Send + Sync + 'static {
         Ok(Vec::new())
     }
 
+    /// The box's seat limit as it stands now: a new seat is refused once the ledger holds that
+    /// many rows ([`Ledger::room`]).
+    fn seat_limit(&self) -> usize {
+        pf_paths::seat::DEFAULT_SEAT_LIMIT
+    }
+
     /// The config dir `seat`'s host runs with, where it keeps its own identity.
     fn host_config_dir(&self, _seat: &Seat) -> Option<std::path::PathBuf> {
         None
@@ -48,6 +56,12 @@ pub trait PlatformBackend: Send + Sync + 'static {
     /// and prepare what its host reads. Nothing is created: the account is the owner's own.
     fn adopt(&self, _seat: &Seat) -> Result<(), BackendError> {
         Err(UnsupportedBackend::unavailable())
+    }
+
+    /// Linux: the uid of the owner whose row this backend last prepared, by [`Self::adopt`] or at
+    /// the supervisor's start. `None` before then, and on other platforms.
+    fn owner_uid(&self) -> Option<u32> {
+        None
     }
 
     /// Linux: the uid of `account`, an existing user a new row may adopt, or why it may not. The
@@ -64,10 +78,9 @@ pub trait PlatformBackend: Send + Sync + 'static {
     }
 
     /// Make `seat`, a new adopted row, ready to run on its person's account with `password`. A
-    /// refusal undoes its own steps. `Ok(true)`: adopt put the account in Remote Desktop Users.
-    /// Windows verifies the password here and seals it; Linux has had [`Self::check_password`]
-    /// pass and ignores it.
-    fn adopt_account(&self, _seat: &Seat, _password: &Secret) -> Result<bool, BackendError> {
+    /// refusal undoes its own steps; the answer is what release must take back. Windows verifies
+    /// the password here and seals it; Linux has had [`Self::check_password`] pass and ignores it.
+    fn adopt_account(&self, _seat: &Seat, _password: &Secret) -> Result<Adopted, BackendError> {
         Err(UnsupportedBackend::unavailable())
     }
 
@@ -136,10 +149,116 @@ pub trait PlatformBackend: Send + Sync + 'static {
     fn remove_flatpak(&self, _id: &str, _purge: bool) -> Result<(), BackendError> {
         Err(no_flatpaks())
     }
+
+    /// Install the catalog emulator `id`, already checked, for every account on the box, or
+    /// update it, and answer hermir's row for the copy as JSON.
+    fn install_emulator(&self, _id: &str) -> Result<String, BackendError> {
+        Err(no_box_emulators())
+    }
+
+    /// Remove the box-wide emulator `id`, already checked.
+    fn remove_emulator(&self, _id: &str) -> Result<(), BackendError> {
+        Err(no_box_emulators())
+    }
+
+    /// Every game controller plugged into the box that may be lent, and every plugged-in one a
+    /// row of `ledger` holds.
+    fn desk_pads(&self, _ledger: &Ledger) -> Result<Vec<PresentPad>, BackendError> {
+        Err(no_lending())
+    }
+
+    /// The plugged-in pad `key` names, when it may be lent: a game controller and nothing else.
+    /// A key a row of `ledger` lends names the pad that lend does. The backend reads the
+    /// hardware itself; nothing the caller says about it counts.
+    fn lendable_pad(&self, _key: &str, _ledger: &Ledger) -> Result<PresentPad, BackendError> {
+        Err(no_lending())
+    }
+
+    /// Hands each pad in `keys` to the holder that `ledger` names now, or to the desk when no row
+    /// holds it, and closes what the last holder had open. The service saved `ledger` first and
+    /// holds `ops`.
+    ///
+    /// Between such changes the backend keeps each row's pads in step with the row's seat by
+    /// itself:
+    ///
+    /// - live before [`Self::start`] runs anything of the seat's
+    /// - parked once [`Self::stop`] or a failure ends the seat ([`Self::reconcile`])
+    /// - the desk's again after [`Self::remove`]
+    fn settle_pads(&self, _ledger: &Ledger, _keys: &[String]) -> Result<(), BackendError> {
+        Err(no_lending())
+    }
+
+    /// Copies the owner's library into the box's library copy now. `true` when the copy
+    /// changed. A platform whose box host lists the library it writes itself keeps no copy.
+    fn sync_library(&self) -> Result<bool, BackendError> {
+        Ok(false)
+    }
+}
+
+/// A game controller plugged into the box, as the backend reads it now.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PresentPad {
+    /// [`crate::model::valid_pad_key`] holds for it.
+    pub key: String,
+    /// What the hardware calls itself, cleaned by [`crate::model::pad_name`].
+    pub name: String,
+    pub vendor_id: u16,
+    pub product_id: u16,
+    /// Where it is plugged in, for [`crate::model::LentPad::port`].
+    pub port: Option<String>,
+}
+
+pub(crate) fn no_lending() -> BackendError {
+    BackendError::new(
+        "pads_unsupported",
+        "Giving a controller to a profile isn't available on this system.",
+    )
+    .said("pads_unsupported")
+}
+
+/// The pad a lend names isn't plugged in.
+pub fn pad_not_present() -> BackendError {
+    BackendError::new(
+        "pad_not_present",
+        "That controller isn't plugged in. Plug it in, then try again.",
+    )
+    .said("pad_not_present")
+}
+
+/// The device a lend names is no game controller.
+pub fn pad_not_a_controller() -> BackendError {
+    BackendError::new(
+        "pad_not_a_controller",
+        "Only game controllers can be given to a profile.",
+    )
+    .said("pad_not_a_controller")
+}
+
+/// The hardware didn't change hands.
+pub fn pad_handover() -> BackendError {
+    BackendError::new(
+        "pad_handover",
+        "Couldn't hand the controller over. Unplug it, plug it back in, then try again.",
+    )
+    .said("pad_handover")
+}
+
+/// What [`PlatformBackend::adopt_account`] found and changed on a person's account. The row keeps
+/// both, so release takes back only what adopt gave.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Adopted {
+    /// Adopt put the account in Remote Desktop Users.
+    pub rdp_granted: bool,
+    /// The account already held the console deny before adopt.
+    pub console_deny_kept: bool,
 }
 
 fn no_flatpaks() -> BackendError {
     BackendError::new("not_supported", "box-wide Flatpaks are Linux's")
+}
+
+fn no_box_emulators() -> BackendError {
+    BackendError::new("not_supported", "box-wide emulator installs are Linux's")
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
@@ -147,6 +266,10 @@ fn no_flatpaks() -> BackendError {
 pub struct BackendError {
     pub code: String,
     pub message: String,
+    /// When `message` is a sentence for a person: the code of the host message
+    /// `apierr_<said>` it is the English of, worded with `params`.
+    pub said: Option<String>,
+    pub params: BTreeMap<String, String>,
 }
 
 impl BackendError {
@@ -154,7 +277,21 @@ impl BackendError {
         Self {
             code: code.into(),
             message: message.into(),
+            said: None,
+            params: BTreeMap::new(),
         }
+    }
+
+    /// Marks `message` as the English of the host message `apierr_<code>`.
+    pub fn said(mut self, code: &str) -> Self {
+        self.said = Some(code.to_string());
+        self
+    }
+
+    /// Fills the placeholder `name` of that message.
+    pub fn param(mut self, name: &str, value: impl ToString) -> Self {
+        self.params.insert(name.to_string(), value.to_string());
+        self
     }
 }
 

@@ -1,8 +1,7 @@
 //! Resolve a library id or operator command into the per-OS line the host runs.
 //!
-//! Scanners enumerate only. This module owns the `kind` vocabulary, charset
-//! validators, and resolvers so a plugin lift does not take launch with it.
-//! A client sends an entry id; the host holds the [`LaunchSpec`]
+//! Plugins enumerate only. This module owns the `kind` vocabulary, charset
+//! validators, and resolvers. A client sends an entry id; the host holds the [`LaunchSpec`]
 //! (design/library-scanner-plugins.md D1).
 //!
 //! Linux (`posix.rs`): the host runs the resolved shell command (nested gamescope
@@ -34,15 +33,16 @@ use self::posix as plat;
 /// Display identity for a launched title.
 #[derive(Clone, Debug, Default)]
 pub struct GameRef {
-    /// Store-qualified id (`steam:570`). `None` = typed `apps.json` command.
+    /// Store-qualified id (`steam:570`). `None` for a launch that names no title: a typed
+    /// `apps.json` command, or a seat's home launch (`big_picture_launch`).
     pub id: Option<String>,
     pub store: Option<String>,
     /// Display title; never empty in the UI (falls back to id, then command).
     pub title: String,
 }
 
-/// Library enumeration hits every store's on-disk metadata, so handshake
-/// resolves this once and threads it through the data plane.
+/// Resolved once per session at the handshake ([`resolve_launch`]) and threaded
+/// through the data plane.
 pub struct LaunchTarget {
     pub game: GameRef,
     /// Launcher tile (design D4): no game-exit to detect; the lease stays untracked.
@@ -88,19 +88,59 @@ pub fn game_mode_launch() -> Option<LaunchTarget> {
     Some(target)
 }
 
-/// Map a store-qualified library id to a [`LaunchTarget`] from the host's library.
-/// `None` = unknown id, or on Linux a title with no runnable recipe.
+/// Map a store-qualified library id to a [`LaunchTarget`] from the library in `view`.
+/// `None` = unknown or hidden id, a profile's own title off its seat host, or on Linux a title
+/// with no runnable recipe.
 ///
 /// Shared by both planes. Linux runs the command (nested gamescope or live
 /// session). Windows has no nest: `launch_title` resolves the process later.
-pub fn resolve_launch(id: &str) -> Option<LaunchTarget> {
-    let entry = all_games().into_iter().find(|g| g.id == id)?;
+pub fn resolve_launch(view: &View, id: &str) -> Option<LaunchTarget> {
+    if is_own_id(id) && !keeps_own_titles() {
+        return None;
+    }
+    let entry = find_game_for(view, id)?;
     let game = GameRef {
         id: Some(entry.id.clone()),
         store: Some(entry.store.clone()),
         title: entry.title.clone(),
     };
     plat::launch_target(entry, game)
+}
+
+/// Whether `view`'s library has `id` and leaves it out by a hide or a source switch, the box's
+/// or its profile's: the rules [`all_games_for`] applies, not what this host can play. A
+/// profile's own title has no source; a hide holds it back.
+pub fn held_back(view: &View, id: &str) -> bool {
+    let (by_box, by_profile) = hidden_layers(view);
+    let hidden = by_box.contains(id) || by_profile.contains(id);
+    if is_own_id(id) {
+        return hidden;
+    }
+    let catalog = catalog();
+    let Some(e) = catalog.entries.iter().find(|e| has_library_id(e, id)) else {
+        return false;
+    };
+    hidden || source_id_for(e).is_some_and(|src| disabled_scanners(view).contains(src))
+}
+
+/// The message id and sentence a launch of `id` that [`resolve_launch`] found nothing for in
+/// `view` is refused with. A host that reads the box's library tells a title held back in `view`
+/// from one this desktop can't start, and so does any host for a profile's own title, which
+/// starts on its seat alone; the box says its library lacks any other.
+pub fn launch_refusal(view: &View, id: &str) -> (&'static str, &'static str) {
+    let elsewhere = pf_paths::seat::box_library_dir().is_some() || is_own_id(id);
+    if elsewhere && !held_back(view, id) {
+        (
+            "launch_title_not_on_desktop",
+            "Couldn't start that title — this desktop doesn't have its emulator, launcher or game \
+             files.",
+        )
+    } else {
+        (
+            "launch_title_not_in_library",
+            "Couldn't start that title — this host doesn't have it in its library any more.",
+        )
+    }
 }
 
 /// Recipe for an `exec` entry, built from the owning plugin's manifest, or an `emulator` entry,
@@ -113,7 +153,7 @@ fn exec_recipe(entry: &GameEntry) -> Option<ExecRecipe> {
     exec::recipe(entry).or_else(|| emulator::recipe(entry))
 }
 
-// Per-kind launch values. Scanners supply the VALUE; the host builds the URI.
+// Per-kind launch values. Plugins supply the VALUE; the host builds the URI.
 // Lives here so URI construction stays with launch (design D1). Unparseable
 // or hostile → `None`, never a partial command.
 
@@ -154,6 +194,46 @@ pub(crate) fn valid_playnite_id(value: &str) -> bool {
         }
     }
     parts.next().is_none()
+}
+
+/// Epic URI from a `<namespace>:<catalogItemId>:<appName>` triple or a bare
+/// `appName`. Charset-checked so the URI stays one argv token.
+#[cfg_attr(
+    not(any(windows, target_os = "macos")),
+    allow(dead_code, reason = "Windows and macOS launch Epic")
+)]
+pub(crate) fn epic_launch_uri(value: &str) -> Option<String> {
+    let ok = |s: &str| {
+        !s.is_empty()
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    };
+    let inner = match value.split(':').collect::<Vec<_>>().as_slice() {
+        [ns, cat, app] if ok(ns) && ok(cat) && ok(app) => format!("{ns}%3A{cat}%3A{app}"),
+        [app] if ok(app) => (*app).to_string(),
+        _ => return None,
+    };
+    Some(format!(
+        "com.epicgames.launcher://apps/{inner}?action=launch&silent=true"
+    ))
+}
+
+/// `<runner>:<appName>` → `heroic://launch?…`, the link every OS's Heroic launch opens. `None`
+/// for another runner, or an appName that would not stay one URI token (Epic/Amazon alnum, GOG
+/// digits).
+pub(crate) fn heroic_launch_uri(value: &str) -> Option<String> {
+    let (runner, app) = value.split_once(':')?;
+    if !matches!(runner, "legendary" | "gog" | "nile") {
+        return None;
+    }
+    if app.is_empty()
+        || !app
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return None;
+    }
+    Some(format!("heroic://launch?appName={app}&runner={runner}"))
 }
 
 /// Ubisoft Connect game id, interpolated into `uplay://launch/<id>/0`: digits only.
@@ -225,24 +305,27 @@ pub(crate) fn valid_gamebar_exe(value: &str) -> bool {
         && !value.chars().any(|c| c == '"' || c.is_control())
 }
 
+#[cfg_attr(not(windows), allow(unused_imports))]
+pub(crate) use pf_paths::on_local_disk;
+
 /// `launcher_ui` values this OS can open (design D4). One kind; a value names
 /// a UI (`heroic` vs `heroic-console`; Windows `playnite` is Fullscreen).
 ///
-/// Unknown *kind* is an unlaunchable tile; unknown *value* is a 400 that
-/// refuses the whole reconcile. Platform-gated so a plugin gets 400 inbound
-/// instead of a tile that fails at launch. `command` is operator-only, so a
-/// plugin cannot publish a launcher without this kind.
+/// Unknown *kind* is an unlaunchable tile; an unknown *value* drops that entry
+/// from the reconcile, with its reason ([`super::validate_provider_payload`]).
+/// Platform-gated so the entry drops inbound instead of failing at launch.
+/// `command` is operator-only, so a plugin cannot publish a launcher without this kind.
 ///
 /// Vocabulary: is `value` a launcher this OS knows? A miss is a plugin bug;
-/// installing software will not fix it, so reconcile refuses the payload.
+/// installing software will not fix it.
 pub(crate) fn known_launcher_ui(value: &str) -> bool {
     plat::LAUNCHER_UI_STORES.contains(&value)
 }
 
 /// Environment: can this box open `value` *now*? Separate from
-/// [`known_launcher_ui`]: unknown value is a plugin bug (400); known-but-missing
-/// is an ordinary fact. Conflating them 400'd whole libraries over one tile
-/// ([`super::sanitize_launcher_entries`] drops the tile; games still sync).
+/// [`known_launcher_ui`]: unknown value is a plugin bug; known-but-missing
+/// is an ordinary fact, so [`super::sanitize_launcher_entries`] drops only that
+/// tile and the games still sync.
 pub(crate) fn resolvable_launcher_ui(value: &str) -> bool {
     known_launcher_ui(value) && plat::launcher_ui_installed(value)
 }
@@ -281,6 +364,37 @@ mod tests {
         assert!(!valid_steam_appid(""));
         assert!(!valid_steam_appid("570; rm -rf ~"));
         assert!(!valid_steam_appid("-1"));
+    }
+    #[test]
+    fn epic_launch_uri_triple_bare_and_guard() {
+        assert_eq!(
+            epic_launch_uri("fn:abc:Fortnite").as_deref(),
+            Some("com.epicgames.launcher://apps/fn%3Aabc%3AFortnite?action=launch&silent=true")
+        );
+        assert_eq!(
+            epic_launch_uri("Fortnite").as_deref(),
+            Some("com.epicgames.launcher://apps/Fortnite?action=launch&silent=true")
+        );
+        assert!(epic_launch_uri("bad part:x:y").is_none());
+        assert!(epic_launch_uri("Fortnite' ; touch x").is_none());
+        assert!(epic_launch_uri("").is_none());
+    }
+    #[test]
+    fn heroic_launch_uri_names_the_runner_and_guards() {
+        assert_eq!(
+            heroic_launch_uri("nile:amzn1.adg.product.abc-123").as_deref(),
+            Some("heroic://launch?appName=amzn1.adg.product.abc-123&runner=nile")
+        );
+        for bad in [
+            "sideload:x",
+            "legendary:bad name",
+            "gog:1&runner=legendary",
+            "gog:1\" & calc",
+            "gog:",
+            "Quail",
+        ] {
+            assert!(heroic_launch_uri(bad).is_none(), "{bad}");
+        }
     }
     #[test]
     fn rockstar_uninstall_entries_name_their_title() {

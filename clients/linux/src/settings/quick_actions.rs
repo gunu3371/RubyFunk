@@ -6,18 +6,20 @@
 //! dragged onto another swaps the two, and the picker offers the same swap for a keyboard.
 //! Under the ring the shortcuts sit as rows; a row opens the shortcut editor — a name, the four
 //! modifiers, the key on a keyboard-shaped grid or pressed on the real keyboard — as subpages
-//! of the preferences dialog. The blob lives in the dialog's state and is written with the other
-//! rows when the dialog closes; the model (catalogue, geometry, chords, icons) is
+//! of the preferences dialog. The blob lives in the dialog's state and the binder writes it on
+//! every edit, like any other row; the model (catalogue, geometry, chords, icons) is
 //! `pf_client_core`'s.
 
 use adw::prelude::*;
 use gtk::gdk;
 use gtk::glib;
 use pf_client_core::overlay_actions::{
-    catalogue, chord_chip, key_legend, slot_icon, Chord, OverlayConfig, RingPlatform, Shortcut,
-    SlotId, CHORD_MODIFIERS, KEY_GRID, RING_SLOTS,
+    catalogue, chord_chip, describe, key_legend, short_label, slot_icon, CatalogueGroup,
+    OverlayConfig, RingPlatform, Shortcut, ShortcutDraft, SlotId, CHORD_MODIFIERS, KEY_GRID,
+    RING_SLOTS,
 };
 use pf_client_core::ring::{slot_offset, CENTRE_DIAMETER, RING_RADIUS, SLOT_DIAMETER};
+use pf_l10n::{client, common, desktop};
 use std::cell::RefCell;
 use std::rc::Rc;
 
@@ -28,20 +30,14 @@ const STAGE_H: i32 = 340;
 /// that, so a disc reads the same weight in the editor as it does in the stream.
 const ICON_PX: i32 = (SLOT_DIAMETER * 1.05 / 2.0) as i32;
 
-const CLOCK: [&str; RING_SLOTS] = [
-    "12 o'clock",
-    "2 o'clock",
-    "4 o'clock",
-    "6 o'clock",
-    "8 o'clock",
-    "10 o'clock",
-];
+/// The hour each slot sits at on the ring, top first.
+const CLOCK_HOURS: [u32; RING_SLOTS] = [12, 2, 4, 6, 8, 10];
 
 type ChangedFns = Rc<RefCell<Vec<Box<dyn Fn()>>>>;
 /// The editor page's "draw it all again from the blob", handed to every control that edits.
 type Rebuild = Rc<RefCell<Option<Rc<dyn Fn()>>>>;
 
-/// The editor's state, shared by the row, the subpages and the dialog's close handler.
+/// The editor's state, shared by the row, the subpages and the binder.
 #[derive(Clone)]
 struct Shared {
     dialog: glib::WeakRef<adw::PreferencesDialog>,
@@ -93,46 +89,8 @@ fn summary(cfg: &OverlayConfig) -> String {
         .join("  ")
 }
 
-/// The word a disc carries — the console ring's short labels, so the two desktop rings read
-/// alike. A shortcut carries its chord.
-fn short_label(cfg: &OverlayConfig, slot: &SlotId) -> String {
-    match slot {
-        SlotId::EndStream => "End".into(),
-        SlotId::EndGame => "Quit".into(),
-        SlotId::DisconnectLinger => "Leave".into(),
-        SlotId::TouchMode => "Touch".into(),
-        SlotId::Keyboard => "Keys".into(),
-        SlotId::Stats => "Stats".into(),
-        SlotId::Mic => "Mic".into(),
-        SlotId::Pad => "Pad".into(),
-        SlotId::SendText => "Text".into(),
-        SlotId::Guide => "Guide".into(),
-        SlotId::Qam => "QAM".into(),
-        SlotId::PadMouse => "Mouse".into(),
-        SlotId::PadType => "Pad type".into(),
-        SlotId::StreamMute => "Mute".into(),
-        SlotId::SwapScreens => "Swap".into(),
-        SlotId::Host(_) => "Power".into(),
-        SlotId::Shortcut(id) => cfg
-            .shortcut(id)
-            .map(|s| chord_chip(&s.keys))
-            .unwrap_or_default(),
-    }
-}
-
-/// A slot's full name and its availability note on this shell, from the shared catalogue.
-fn describe(cfg: &OverlayConfig, slot: &SlotId) -> (String, String) {
-    let id = slot.id();
-    catalogue(cfg, RingPlatform::Desktop)
-        .into_iter()
-        .flat_map(|g| g.entries)
-        .find(|e| e.id == id)
-        .map(|e| (e.label, e.note))
-        .unwrap_or((id, String::new()))
-}
-
 /// Our name for a GDK key, or `None` for one the wire does not carry.
-fn key_name(key: gdk::Key) -> Option<&'static str> {
+pub(super) fn key_name(key: gdk::Key) -> Option<&'static str> {
     use gdk::Key as K;
     Some(match key.to_lower() {
         K::Escape => "escape",
@@ -177,9 +135,9 @@ fn key_name(key: gdk::Key) -> Option<&'static str> {
 }
 
 /// The name of the key at this physical position with NOTHING held, for a chord whose
-/// shifted symbol the grid cannot name — `Shift+1` arrives as `!` on a US layout, and the
-/// whole chord used to be dropped instead of read as Shift plus `1`.
-fn unshifted_key_name(keycode: u32) -> Option<&'static str> {
+/// shifted symbol the grid cannot name — `Shift+1` arrives as `!` on a US layout, and is read
+/// as Shift plus `1`.
+pub(super) fn unshifted_key_name(keycode: u32) -> Option<&'static str> {
     let entries = gdk::Display::default()?.map_keycode(keycode)?;
     entries
         .iter()
@@ -187,8 +145,20 @@ fn unshifted_key_name(keycode: u32) -> Option<&'static str> {
         .and_then(|(_, keyval)| key_name(*keyval))
 }
 
+/// The chord's name for a modifier key itself.
+fn modifier_of(key: gdk::Key) -> Option<&'static str> {
+    use gdk::Key as K;
+    match key {
+        K::Control_L | K::Control_R => Some("ctrl"),
+        K::Alt_L | K::Alt_R | K::Meta_L | K::Meta_R => Some("alt"),
+        K::Shift_L | K::Shift_R => Some("shift"),
+        K::Super_L | K::Super_R => Some("win"),
+        _ => None,
+    }
+}
+
 /// The modifiers held with a key, as the chord names them.
-fn held_modifiers(state: gdk::ModifierType) -> Vec<String> {
+pub(super) fn held_modifiers(state: gdk::ModifierType) -> Vec<String> {
     let mut v = Vec::new();
     if state.contains(gdk::ModifierType::CONTROL_MASK) {
         v.push("ctrl".into());
@@ -215,7 +185,7 @@ impl QuickActions {
     /// The row for the Input page, seeded with the scope's effective blob.
     pub fn new(dialog: &adw::PreferencesDialog, blob: &str) -> QuickActions {
         let row = adw::ActionRow::builder()
-            .title(super::spec::QUICK_ACTIONS.title)
+            .title(super::spec::QUICK_ACTIONS.title())
             .use_markup(false)
             .activatable(true)
             .build();
@@ -266,11 +236,13 @@ fn editor_page(shared: &Shared) -> adw::NavigationPage {
         .orientation(gtk::Orientation::Vertical)
         .spacing(18)
         .build();
+    let opens = super::shortcuts::ring_chords()
+        .map(|(keys, pad)| desktop::desktop_ring_editor_open_hint(&keys, &pad));
     let caption = gtk::Label::builder()
-        .label(
-            "Click a button to change it, or drag one onto another to swap the two. \
-             Ctrl+Alt+Shift+O, a two-finger twist or Select+A opens this dial in a stream.",
-        )
+        .label(match opens {
+            Some(opens) => format!("{} {opens}", desktop::desktop_ring_editor_hint()),
+            None => desktop::desktop_ring_editor_hint().into(),
+        })
         .wrap(true)
         .xalign(0.0)
         .css_classes(["dim-label"])
@@ -289,7 +261,9 @@ fn editor_page(shared: &Shared) -> adw::NavigationPage {
         .css_classes(["dim-label"])
         .build();
     content.append(&hint);
-    let shortcuts = adw::PreferencesGroup::builder().title("Shortcuts").build();
+    let shortcuts = adw::PreferencesGroup::builder()
+        .title(glib::markup_escape_text(client::ring_editor_shortcuts()))
+        .build();
     content.append(&shortcuts);
     let reset_group = adw::PreferencesGroup::builder().build();
     content.append(&reset_group);
@@ -317,7 +291,7 @@ fn editor_page(shared: &Shared) -> adw::NavigationPage {
     }
 
     let reset = gtk::Button::builder()
-        .label("Reset to default")
+        .label(client::ring_reset())
         .halign(gtk::Align::Start)
         .css_classes(["destructive-action"])
         .build();
@@ -325,10 +299,13 @@ fn editor_page(shared: &Shared) -> adw::NavigationPage {
         let (shared, content, rebuild) = (shared.clone(), content.clone(), rebuild.clone());
         reset.connect_clicked(move |_| {
             let alert = adw::AlertDialog::new(
-                Some("Reset quick actions?"),
-                Some("The dial goes back to the platform default and the shortcuts are removed."),
+                Some(desktop::desktop_ring_reset_title()),
+                Some(desktop::desktop_ring_reset_body()),
             );
-            alert.add_responses(&[("cancel", "Cancel"), ("reset", "Reset")]);
+            alert.add_responses(&[
+                ("cancel", common::common_cancel()),
+                ("reset", common::common_reset()),
+            ]);
             alert.set_response_appearance("reset", adw::ResponseAppearance::Destructive);
             alert.set_default_response(Some("cancel"));
             let (shared, rebuild) = (shared.clone(), rebuild.clone());
@@ -361,7 +338,7 @@ fn editor_page(shared: &Shared) -> adw::NavigationPage {
     let view = adw::ToolbarView::new();
     view.add_top_bar(&adw::HeaderBar::new());
     view.set_content(Some(&scroll));
-    adw::NavigationPage::new(&view, "Quick actions")
+    adw::NavigationPage::new(&view, client::ring_editor_title())
 }
 
 /// A disc's face: the slot's Lucide mark, or a stacked keycap for a shortcut (the modifiers
@@ -377,7 +354,7 @@ fn disc_face(cfg: &OverlayConfig, slot: Option<&SlotId>) -> gtk::Widget {
         let keys = cfg.shortcut(id).map(|s| s.keys.clone()).unwrap_or_default();
         return keycap(&keys).upcast();
     }
-    if let Some(name) = slot_icon(&slot.id(), "") {
+    if let Some(name) = slot_icon(&slot.id(), false) {
         return crate::widgets::lucide::icon(name, ICON_PX).upcast();
     }
     gtk::Label::builder()
@@ -447,7 +424,7 @@ fn build_ring(
         .css_classes(["pf-ring-centre"])
         .width_request(CENTRE_DIAMETER as i32)
         .height_request(CENTRE_DIAMETER as i32)
-        .tooltip_text("More — the rest of the actions, in the stream")
+        .tooltip_text(desktop::desktop_ring_centre_tooltip())
         .build();
     // The mark has to EXPAND to be centred. A `gtk::Box` is horizontal by default and packs a
     // single child at the start, so a child narrower than the box's requested width sits on its
@@ -462,13 +439,14 @@ fn build_ring(
         cy - CENTRE_DIAMETER as f64 / 2.0,
     );
 
-    for (k, clock) in CLOCK.iter().enumerate() {
+    for (k, hour) in CLOCK_HOURS.iter().enumerate() {
+        let clock = client::ring_slot_clock(hour);
         let (dx, dy) = slot_offset(k, RING_RADIUS);
         let slot = cfg.ring[k].clone();
         let (label, note) = slot
             .as_ref()
-            .map(|s| describe(cfg, s))
-            .unwrap_or(("Empty".into(), String::new()));
+            .map(|s| describe(cfg, RingPlatform::Desktop, s))
+            .unwrap_or((client::ring_slot_empty().into(), String::new()));
         let button = gtk::Button::builder()
             .css_classes(["circular", "pf-ring-disc"])
             .width_request(disc as i32)
@@ -481,9 +459,10 @@ fn build_ring(
             button.set_tooltip_text(Some(&label));
         }
         button.set_child(Some(&disc_face(cfg, slot.as_ref())));
-        button.update_property(&[gtk::accessible::Property::Label(&format!(
-            "{clock}, {label}"
-        ))]);
+        button.update_property(&[
+            gtk::accessible::Property::Label(&label),
+            gtk::accessible::Property::Description(&clock),
+        ]);
         stage.put(
             &button,
             cx + dx as f64 - disc / 2.0,
@@ -553,11 +532,31 @@ fn build_ring(
     }
 }
 
-/// The picker over a slot: the catalogue by group with each entry's note and the current
-/// pick marked, then the swap targets for a keyboard.
+/// The picker over a slot: the catalogue by group, the slot's pick marked.
 fn picker(button: &gtk::Button, k: usize, shared: &Shared, rebuild: Option<Rc<dyn Fn()>>) {
     let cfg = shared.cfg();
     let current = cfg.ring[k].as_ref().map(SlotId::id).unwrap_or_default();
+    let shared = shared.clone();
+    let groups = catalogue(&cfg, RingPlatform::Desktop);
+    action_picker(button, groups, &current, move |id| {
+        let mut cfg = shared.cfg();
+        cfg.ring[k] = SlotId::parse(&id);
+        shared.write(&cfg);
+        if let Some(f) = &rebuild {
+            f();
+        }
+    });
+}
+
+/// `groups` in a popover on `anchor`, each entry's note under it and `current` marked. A pick
+/// closes the popover and hands `on_pick` the entry's id.
+pub(super) fn action_picker(
+    anchor: &impl IsA<gtk::Widget>,
+    groups: Vec<CatalogueGroup>,
+    current: &str,
+    on_pick: impl Fn(String) + 'static,
+) {
+    let on_pick = Rc::new(on_pick);
     let list = gtk::ListBox::builder()
         .selection_mode(gtk::SelectionMode::None)
         .css_classes(["boxed-list"])
@@ -578,7 +577,7 @@ fn picker(button: &gtk::Button, k: usize, shared: &Shared, rebuild: Option<Rc<dy
             )
             .build()
     };
-    for group in catalogue(&cfg, RingPlatform::Desktop) {
+    for group in groups {
         list.append(&header(group.title));
         for entry in group.entries {
             let row = adw::ActionRow::builder()
@@ -592,16 +591,10 @@ fn picker(button: &gtk::Button, k: usize, shared: &Shared, rebuild: Option<Rc<dy
             if entry.id == current {
                 row.add_suffix(&crate::widgets::lucide::row_icon("check"));
             }
-            let (shared, rebuild, popover, id) =
-                (shared.clone(), rebuild.clone(), popover.clone(), entry.id);
+            let (on_pick, popover, id) = (on_pick.clone(), popover.clone(), entry.id);
             row.connect_activated(move |_| {
-                let mut cfg = shared.cfg();
-                cfg.ring[k] = SlotId::parse(&id);
-                shared.write(&cfg);
                 popover.popdown();
-                if let Some(f) = &rebuild {
-                    f();
-                }
+                on_pick(id.clone());
             });
             list.append(&row);
         }
@@ -620,7 +613,7 @@ fn picker(button: &gtk::Button, k: usize, shared: &Shared, rebuild: Option<Rc<dy
         .build();
     scroll.set_size_request(380, -1);
     popover.set_child(Some(&scroll));
-    popover.set_parent(button);
+    popover.set_parent(anchor);
     // A popover must leave its parent once closed, or GTK complains when the disc goes; the
     // rebuild that follows a pick drops the disc, so unparent a beat later.
     popover.connect_closed(|p| {
@@ -643,7 +636,7 @@ fn build_shortcuts(
     }
     if group.header_suffix().is_none() {
         let add = gtk::Button::builder()
-            .label("Add shortcut")
+            .label(client::ring_shortcut_add())
             .css_classes(["flat"])
             .build();
         let (shared, rebuild) = (shared.clone(), rebuild.clone());
@@ -655,7 +648,7 @@ fn build_shortcuts(
         group.set_header_suffix(Some(&add));
     }
     if cfg.shortcuts.is_empty() {
-        group.set_description(Some("A new shortcut takes the first empty dial slot."));
+        group.set_description(Some(client::ring_editor_shortcuts_hint()));
     } else {
         group.set_description(None);
     }
@@ -692,24 +685,6 @@ fn build_shortcuts(
     }
 }
 
-/// One shortcut being edited.
-#[derive(Clone, Default)]
-struct Draft {
-    id: Option<String>,
-    label: String,
-    chord: Chord,
-}
-
-impl Draft {
-    fn of(sc: &Shortcut) -> Draft {
-        Draft {
-            id: Some(sc.id.clone()),
-            label: sc.label.clone(),
-            chord: Chord::parse(&sc.keys),
-        }
-    }
-}
-
 /// The shortcut editor: the disc as the ring will draw it, the name, the modifiers as toggles,
 /// the key on a keyboard-shaped grid or captured from the real keyboard, Save and Remove.
 fn shortcut_page(
@@ -718,7 +693,7 @@ fn shortcut_page(
     rebuild: Option<Rc<dyn Fn()>>,
 ) -> adw::NavigationPage {
     let draft = Rc::new(RefCell::new(
-        existing.as_ref().map(Draft::of).unwrap_or_default(),
+        existing.as_ref().map(ShortcutDraft::of).unwrap_or_default(),
     ));
     let content = gtk::Box::builder()
         .orientation(gtk::Orientation::Vertical)
@@ -742,7 +717,7 @@ fn shortcut_page(
         .xalign(0.0)
         .build();
     let legend_note = gtk::Label::builder()
-        .label("How the dial will draw it")
+        .label(client::ring_shortcut_preview())
         .css_classes(["dim-label"])
         .xalign(0.0)
         .build();
@@ -765,7 +740,11 @@ fn shortcut_page(
             let keys = draft.borrow().chord.keys();
             face_holder.append(&keycap(&keys));
             let chip = chord_chip(&keys);
-            legend.set_text(if chip.is_empty() { "Pick a key" } else { &chip });
+            legend.set_text(if chip.is_empty() {
+                client::ring_shortcut_no_key()
+            } else {
+                &chip
+            });
         })
     };
     refresh_preview();
@@ -773,7 +752,7 @@ fn shortcut_page(
     // The name.
     let name_group = adw::PreferencesGroup::new();
     let name = adw::EntryRow::builder()
-        .title("Name")
+        .title(client::ring_shortcut_name())
         .text(&draft.borrow().label)
         .build();
     {
@@ -785,8 +764,10 @@ fn shortcut_page(
 
     // The modifiers as toggles, and "press the chord" for a real keyboard.
     let mods_group = adw::PreferencesGroup::builder()
-        .title("Chord")
-        .description("Hold the modifiers marked on, then the key.")
+        .title(glib::markup_escape_text(desktop::desktop_shortcut_chord()))
+        .description(glib::markup_escape_text(
+            client::ring_shortcut_modifiers_hint(),
+        ))
         .build();
     let mods_row = gtk::Box::builder()
         .orientation(gtk::Orientation::Horizontal)
@@ -807,8 +788,8 @@ fn shortcut_page(
         mod_buttons.push(b);
     }
     let capture = gtk::ToggleButton::builder()
-        .label("Press the chord…")
-        .tooltip_text("Then press the keys on your keyboard")
+        .label(desktop::desktop_shortcut_capture())
+        .tooltip_text(desktop::desktop_shortcut_capture_tooltip())
         .css_classes(["suggested-action"])
         .margin_start(12)
         .build();
@@ -817,7 +798,9 @@ fn shortcut_page(
     content.append(&mods_group);
 
     // The key grid: one group of toggles, so exactly one key is on.
-    let grid_group = adw::PreferencesGroup::builder().title("Key").build();
+    let grid_group = adw::PreferencesGroup::builder()
+        .title(glib::markup_escape_text(client::ring_shortcut_key()))
+        .build();
     let grid = gtk::Box::builder()
         .orientation(gtk::Orientation::Vertical)
         .spacing(6)
@@ -857,47 +840,61 @@ fn shortcut_page(
     grid_group.add(&grid);
     content.append(&grid_group);
 
-    // Pressing the chord on the real keyboard fills the modifiers and the key in one go.
+    // Pressing the chord on the real keyboard fills the modifiers and the key in one go. A
+    // modifier pressed alone is taken when it lifts: Win by itself opens the Start menu.
     {
         let key = gtk::EventControllerKey::new();
         key.set_propagation_phase(gtk::PropagationPhase::Capture);
-        let (capture, draft, refresh, mod_buttons, key_buttons) = (
-            capture.clone(),
-            draft.clone(),
-            refresh_preview.clone(),
-            mod_buttons.clone(),
-            key_buttons.clone(),
-        );
+        let take: Rc<dyn Fn(Vec<String>, Option<&'static str>)> = {
+            let (capture, draft, refresh, mod_buttons, key_buttons) = (
+                capture.clone(),
+                draft.clone(),
+                refresh_preview.clone(),
+                mod_buttons.clone(),
+                key_buttons.clone(),
+            );
+            Rc::new(move |mods, name| {
+                {
+                    let mut d = draft.borrow_mut();
+                    for (i, m) in CHORD_MODIFIERS.iter().enumerate() {
+                        d.chord.mods[i] = mods.iter().any(|x| x == m);
+                    }
+                    d.chord.key = name.map(str::to_string);
+                }
+                // Copy out first: `set_active` emits `toggled` synchronously, and that handler
+                // takes the draft mutably — a borrow still live inside the call panics.
+                let mods = draft.borrow().chord.mods;
+                for (i, b) in mod_buttons.iter().enumerate() {
+                    b.set_active(mods[i]);
+                }
+                for (n, b) in key_buttons.borrow().iter() {
+                    b.set_active(Some(*n) == name);
+                }
+                capture.set_active(false);
+                refresh();
+            })
+        };
+        let lone = Rc::new(std::cell::Cell::new(false));
+        let capture_up = capture.clone();
+        let (capture, on_press, pressed_alone) = (capture.clone(), take.clone(), lone.clone());
         key.connect_key_pressed(move |_, keyval, keycode, state| {
             if !capture.is_active() {
                 return glib::Propagation::Proceed;
             }
-            let Some(name) = key_name(keyval).or_else(|| unshifted_key_name(keycode)) else {
-                // A lone modifier: keep waiting for the key.
-                return glib::Propagation::Stop;
-            };
-            let mods = held_modifiers(state);
-            {
-                let mut d = draft.borrow_mut();
-                for (i, m) in CHORD_MODIFIERS.iter().enumerate() {
-                    d.chord.mods[i] = mods.iter().any(|x| x == m);
-                }
-                d.chord.key = Some(name.to_string());
+            let name = key_name(keyval).or_else(|| unshifted_key_name(keycode));
+            pressed_alone.set(name.is_none() && modifier_of(keyval).is_some());
+            if let Some(name) = name {
+                on_press(held_modifiers(state), Some(name));
             }
-            // Copy out first: `set_active` emits `toggled` synchronously, and that handler
-            // takes the draft mutably — a borrow still live inside the call panics.
-            let mods = draft.borrow().chord.mods;
-            for (i, b) in mod_buttons.iter().enumerate() {
-                b.set_active(mods[i]);
-            }
-            for (n, b) in key_buttons.borrow().iter() {
-                if *n == name {
-                    b.set_active(true);
-                }
-            }
-            capture.set_active(false);
-            refresh();
             glib::Propagation::Stop
+        });
+        key.connect_key_released(move |_, keyval, _, state| {
+            if !capture_up.is_active() || !lone.replace(false) {
+                return;
+            }
+            let mut mods = held_modifiers(state);
+            mods.extend(modifier_of(keyval).map(String::from));
+            take(mods, None);
         });
         content.add_controller(key);
     }
@@ -909,9 +906,9 @@ fn shortcut_page(
         .build();
     let save = gtk::Button::builder()
         .label(if existing.is_some() {
-            "Save"
+            common::common_save()
         } else {
-            "Add shortcut"
+            common::common_add()
         })
         .css_classes(["suggested-action"])
         .build();
@@ -924,9 +921,10 @@ fn shortcut_page(
         );
         save.connect_clicked(move |_| {
             let d = draft.borrow().clone();
-            if d.chord.key.is_none() {
-                let toast = adw::AlertDialog::new(Some("Pick a key first"), None);
-                toast.add_responses(&[("ok", "OK")]);
+            if d.chord.keys().is_empty() {
+                let toast =
+                    adw::AlertDialog::new(Some(client::ring_shortcut_pick_key_first()), None);
+                toast.add_responses(&[("ok", common::common_ok())]);
                 toast.present(Some(&content));
                 return;
             }
@@ -944,7 +942,7 @@ fn shortcut_page(
     actions.append(&save);
     if let Some(sc) = &existing {
         let remove = gtk::Button::builder()
-            .label("Remove shortcut")
+            .label(client::ring_shortcut_remove())
             .css_classes(["destructive-action"])
             .build();
         let (shared, rebuild, id) = (shared.clone(), rebuild.clone(), sc.id.clone());
@@ -981,9 +979,9 @@ fn shortcut_page(
     adw::NavigationPage::new(
         &view,
         if existing.is_some() {
-            "Shortcut"
+            client::ring_shortcut_title()
         } else {
-            "New shortcut"
+            client::ring_shortcut_new_title()
         },
     )
 }
@@ -992,8 +990,8 @@ fn shortcut_page(
 mod tests {
     use super::*;
 
-    /// Every GDK key the grid lists maps to its own name, a letter maps whatever its case,
-    /// and a key the wire does not carry maps to nothing.
+    /// GDK keys map to the chord's names, a letter whatever its case and the keypad Enter as
+    /// Enter; a modifier and a key the wire does not carry map to nothing.
     #[test]
     fn gdk_keys_map_to_the_chord_names() {
         assert_eq!(key_name(gdk::Key::Escape), Some("escape"));
@@ -1014,20 +1012,11 @@ mod tests {
     }
 
     /// The row's summary is the ring in order, a dot for an empty slot, the chord for a
-    /// shortcut — and the draft reads a shortcut back the way the editor wrote it.
+    /// shortcut.
     #[test]
-    fn the_summary_and_the_draft_read_the_blob_back() {
+    fn the_summary_reads_the_ring_in_order() {
         let blob = r#"{"v":2,"ring":["end_stream",null,"shortcut:s1",null,null,null],"shortcuts":[{"id":"s1","label":"Tasks","keys":["ctrl","shift","escape"]}]}"#;
         let cfg = OverlayConfig::parse(blob, RingPlatform::Desktop);
         assert_eq!(summary(&cfg), "End  ·  Ctrl+Shift+Esc  ·  ·  ·");
-        let d = Draft::of(&cfg.shortcuts[0]);
-        assert_eq!(d.chord.mods, [true, false, true, false]);
-        assert_eq!(d.chord.key.as_deref(), Some("escape"));
-        assert_eq!(d.chord.keys(), vec!["ctrl", "shift", "escape"]);
-        let (label, note) = describe(&cfg, &SlotId::Pad);
-        assert_eq!(
-            (label.as_str(), note.as_str()),
-            ("Virtual controller", "Phones and tablets only")
-        );
     }
 }

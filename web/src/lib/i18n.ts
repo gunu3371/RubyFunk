@@ -1,8 +1,8 @@
 // Thin reactive layer over Paraglide, made SSR-safe.
 //
 // The problem it solves: Paraglide's client strategies (localStorage / preferredLanguage) resolve
-// the locale synchronously at load, so a `de` user's FIRST client render used German while the
-// server render (which has no localStorage / no request-locale wiring) used the base locale `en` —
+// the locale synchronously at load, so a `de` user's FIRST client render would use German while the
+// server render (which has no localStorage / no request-locale wiring) uses the base locale `en` —
 // a hydration mismatch plus a flash of English on every full page load.
 //
 // The fix: take over the READ side via `overwriteGetLocale`, returning a single `rendered` locale
@@ -19,6 +19,7 @@ import {
 	overwriteGetLocale,
 	setLocale,
 } from "@/paraglide/runtime";
+import { localeFallback, matchLocale } from "./locale-match";
 
 /** The available locales as a union (`'en' | 'de'`), derived from Paraglide's `locales`. */
 export type Locale = (typeof locales)[number];
@@ -40,8 +41,9 @@ export function changeLocale(locale: Locale) {
 }
 
 /**
- * Adopt the user's persisted (localStorage) or browser (navigator) locale — call ONCE from a root
- * effect, AFTER hydration, so the switch never races the initial render (which must match SSR).
+ * Adopt the user's persisted (localStorage) or browser (navigator) locale. Call ONCE, after the
+ * page has hydrated: a root effect is too early, as the page hydrates in its own later pass and
+ * would then render in another language than the server HTML (__root.tsx, `AdoptLocale`).
  */
 export function adoptStoredLocale() {
 	if (typeof window === "undefined") return;
@@ -50,8 +52,10 @@ export function adoptStoredLocale() {
 	if (stored && isLocale(stored)) {
 		target = stored;
 	} else {
-		const nav = navigator.language?.slice(0, 2);
-		if (nav && isLocale(nav)) target = nav;
+		const asked = navigator.languages?.length
+			? navigator.languages
+			: [navigator.language];
+		target = matchLocale(asked, locales, localeFallback) ?? target;
 	}
 	if (target !== rendered) changeLocale(target);
 }

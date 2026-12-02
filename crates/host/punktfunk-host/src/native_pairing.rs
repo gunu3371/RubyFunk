@@ -31,7 +31,7 @@ mod store;
 
 pub use approval::{classify_source, KnockSource, PairingDecision, PendingRequest, Relay, Via};
 pub use arming::PinAttempt;
-pub use store::{Access, PairedClient};
+pub use store::{stored_grants, Access, PairedClient, GRANTS_REV};
 
 /// Counts one live session while held. Last-out for a "this session" record
 /// starts [`RECONNECT_GRACE`]; a later last-out invalidates that waiter so the
@@ -101,6 +101,8 @@ pub struct AccessState {
     pub revoked: bool,
 }
 
+/// A name the operator types, cleaned like a device's own.
+pub(crate) use sanitize::clean_name;
 /// Shared by the stream marker's quoting and the plugin-text sanitizers.
 pub(crate) use sanitize::is_spoofy_char;
 /// Stable path for the native accept loop.
@@ -124,6 +126,8 @@ pub struct NativePairing {
     /// Fingerprint (lowercased) → live-session channel. Senders stay after unpair so a
     /// late subscriber cannot race a close; a re-pair publishes on the same channel.
     access_watch: Mutex<HashMap<String, watch::Sender<AccessState>>>,
+    /// Woken by each [`Self::subscribe`], so a seat host's box watch republishes at once.
+    subscribe_wake: tokio::sync::Notify,
     /// Live session counts plus last-out generation, keyed by lowercased fingerprint.
     /// Every admitted session counts; only a "this session" record reads the total.
     live: Mutex<Live>,
@@ -144,15 +148,15 @@ struct Live {
 pub struct NativePairingStatus {
     pub armed: bool,
     pub pin: Option<String>,
-    /// Seconds left. `None` = no expiry (CLI `--allow-pairing`).
+    /// Seconds left. `None` = no expiry (the `punktfunk1-host` start-up arm).
     pub expires_in_secs: Option<u64>,
     pub paired_clients: u32,
 }
 
 impl NativePairing {
-    /// Load the trust store. `store_path = None` uses the default path. `arm_at_start` (CLI
-    /// `--allow-pairing` / `--require-pairing`) arms immediately with `fixed_pin` or a random
-    /// PIN and no expiry.
+    /// Load the trust store. `store_path = None` uses the default path. `arm_at_start` (the
+    /// standalone `punktfunk1-host` CLI) arms immediately with `fixed_pin` or a random PIN and
+    /// no expiry.
     pub fn load_with(
         store_path: Option<PathBuf>,
         fixed_pin: Option<String>,
@@ -160,10 +164,13 @@ impl NativePairing {
     ) -> Result<NativePairing> {
         let store = store::TrustStore::open(store_path)?;
         let np = NativePairing::with_store(store, fixed_pin, arm_at_start);
-        // A host with no seats answers `Some(false)`, and a seat host's read-only store never
-        // sweeps. The door, and a Windows host with seats on, ask the seat hosts for 10 s at most.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        np.drop_session_only_records(|fp| crate::seats::plays_on_a_seat_by(fp, deadline));
+        // A seat host's read-only store never sweeps, and a host with no seats has no guest on
+        // one. The door, and a Windows host with seats on, ask each guest's seat for 10 s at most.
+        if !np.store.read_only() {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            np.drop_session_only_records(crate::seats::sent::on_seat_at_start(deadline));
+            crate::seats::sent::save();
+        }
         Ok(np)
     }
 
@@ -178,6 +185,7 @@ impl NativePairing {
             store,
             approval: approval::ApprovalQueue::new(),
             access_watch: Mutex::new(HashMap::new()),
+            subscribe_wake: tokio::sync::Notify::new(),
             live: Mutex::new(Live {
                 counts: HashMap::new(),
                 last_out: HashMap::new(),
@@ -255,8 +263,8 @@ impl NativePairing {
         self.arm.arm_for(ttl, bound_fp, access)
     }
 
-    /// Access choice on the current window (`None` if disarmed, expired, or unset). The PIN
-    /// ceremony reads this before consuming the window; [`Self::disarm`] wipes it with the PIN.
+    /// Access choice on the current window (`None` if disarmed, expired, or unset).
+    #[cfg(test)]
     pub fn armed_access(&self) -> Option<Access> {
         self.arm.armed_access()
     }
@@ -280,8 +288,15 @@ impl NativePairing {
         self.arm.disarm()
     }
 
-    /// Current valid PIN, or `None` if disarmed/expired. Read per attempt so a window that
-    /// lapses mid-connection no longer pairs.
+    /// Consume the window `pin` belongs to: its access choice (`Some(None)` is full/permanent),
+    /// or `None` when it lapsed or was re-armed, which leaves the live window armed. A PIN is
+    /// taken once, however many ceremonies hold it.
+    pub fn take_window(&self, pin: &str) -> Option<Option<Access>> {
+        self.arm.take(pin)
+    }
+
+    /// Current valid PIN, or `None` if disarmed/expired.
+    #[cfg(test)]
     pub fn current_pin(&self) -> Option<String> {
         self.arm.current_pin()
     }
@@ -310,6 +325,21 @@ impl NativePairing {
         self.store.effective(fp_hex, now_unix)
     }
 
+    /// Whether `fp_hex` is authorized here within `wait`. A seat host's store is a copy of the
+    /// box's file, so a device the box paired a moment ago arrives with the next copy.
+    pub async fn admits_within(&self, fp_hex: &str, wait: Duration) -> bool {
+        let deadline = tokio::time::Instant::now() + wait;
+        loop {
+            if self.effective(fp_hex, crate::clock::unix_secs()).is_some() {
+                return true;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    }
+
     /// GameStream grant for this fingerprint. No row means ungoverned full control — that plane's
     /// pairing authority is its cert list, not this store. A row that exists governs as native
     /// (`effective`): mask, reserved bits cleared, expiry → `None`. One snapshot: `is_paired`
@@ -322,10 +352,7 @@ impl NativePairing {
                 if c.expires_unix.is_some_and(|t| now_unix >= t) {
                     None
                 } else {
-                    Some(
-                        punktfunk_core::quic::normalize_legacy_full(c.grants.unwrap_or(GRANT_ALL))
-                            & GRANT_ALL,
-                    )
+                    Some(stored_grants(&c))
                 }
             }
         }
@@ -364,7 +391,7 @@ impl NativePairing {
             if let Some(stored) = self.store.get(fp_hex) {
                 crate::events::emit(crate::events::EventKind::AccessGranted {
                     device,
-                    grants: stored.grants.unwrap_or(GRANT_ALL) & GRANT_ALL,
+                    grants: stored_grants(&stored),
                     expires_unix: stored.expires_unix,
                 });
             }
@@ -383,12 +410,12 @@ impl NativePairing {
         // Read the stored record so hooks see masked bits actually in force.
         if let Some(stored) = self.store.get(fp_hex) {
             crate::events::emit(crate::events::EventKind::AccessChanged {
+                grants: stored_grants(&stored),
                 device: crate::events::DeviceRef {
                     name: stored.name,
                     fingerprint: fp_hex.to_ascii_lowercase(),
                     plane: crate::events::Plane::Native,
                 },
-                grants: stored.grants.unwrap_or(GRANT_ALL) & GRANT_ALL,
                 expires_unix: stored.expires_unix,
             });
         }
@@ -397,18 +424,31 @@ impl NativePairing {
     }
 
     /// Subscribe to this fingerprint's access. Current value is the state now (unpaired ⇒
-    /// already `revoked`); later pair/edit/unpair arrive as change notifications.
+    /// already `revoked`), read from the store first: a seat host's box watch skips its
+    /// republish while nobody listens. Later pair/edit/unpair arrive as change notifications,
+    /// and the wake moves the box watch to its 1 s cadence ([`Self::subscribed`]).
     pub fn subscribe(&self, fp_hex: &str) -> watch::Receiver<AccessState> {
-        let mut map = self.access_watch.lock().unwrap();
-        map.entry(fp_hex.to_ascii_lowercase())
-            .or_insert_with(|| watch::channel(self.current_state(fp_hex)).0)
-            .subscribe()
+        self.publish_current(fp_hex);
+        let rx = self.access_watch.lock().unwrap()[&fp_hex.to_ascii_lowercase()].subscribe();
+        self.subscribe_wake.notify_one();
+        rx
+    }
+
+    /// Resolves after the next [`Self::subscribe`], or at once if one came since the last wait.
+    pub async fn subscribed(&self) {
+        self.subscribe_wake.notified().await;
+    }
+
+    /// Whether a session or a stream still listens to any fingerprint's access.
+    pub fn watched(&self) -> bool {
+        let map = self.access_watch.lock().unwrap();
+        map.values().any(|tx| tx.receiver_count() > 0)
     }
 
     fn current_state(&self, fp_hex: &str) -> AccessState {
         match self.store.get(fp_hex) {
             Some(c) => AccessState {
-                grants: c.grants.unwrap_or(GRANT_ALL) & GRANT_ALL,
+                grants: stored_grants(&c),
                 deadline_unix: c.expires_unix,
                 revoked: false,
             },
@@ -445,9 +485,10 @@ impl NativePairing {
 
     /// Publishes every watched fingerprint from the store as it is now. A seat host's store is
     /// the box's file, so its edits arrive here and not through a mutator. A file that is missing
-    /// or garbled says nothing, so a glitch in the copy doesn't end every session.
+    /// or garbled says nothing, so a glitch in the copy doesn't end every session. With nobody
+    /// listening the file is not read.
     pub fn republish_watched(&self) {
-        if !self.store.readable() {
+        if !self.watched() || !self.store.readable() {
             return;
         }
         let watched: Vec<String> = self.access_watch.lock().unwrap().keys().cloned().collect();
@@ -470,6 +511,21 @@ impl NativePairing {
     /// `false` (no write) for an unknown fingerprint.
     pub fn set_pad_slot(&self, fp_hex: &str, slot: Option<u8>) -> Result<bool> {
         self.store.set_pad_slot(fp_hex, slot)
+    }
+
+    /// Record that `fp_hex` opened a session now, on `platform` when known: what the Devices
+    /// list shows. A seat host reads the box's store, and the box records it. A failed save is
+    /// logged; the session goes on.
+    pub fn note_session(&self, fp_hex: &str, platform: Option<&str>) {
+        if self.store.read_only() {
+            return;
+        }
+        if let Err(e) = self
+            .store
+            .note_session(fp_hex, crate::clock::unix_secs(), platform)
+        {
+            tracing::warn!(error = %format!("{e:#}"), "paired device's last session not saved");
+        }
     }
 
     /// Hold a live-session count for `fp_hex` until the guard drops. Every admitted
@@ -524,7 +580,8 @@ impl NativePairing {
     /// Wait [`RECONNECT_GRACE`], then drop a "this session" record if this last-out
     /// is still the latest and the device did not come back. `session_started` and
     /// this waiter share the `live` lock so a reconnect cannot land between the live
-    /// check and the remove. Lock order is live → store → watch.
+    /// check and the remove. The store lock is innermost: `live` and the watch map each take
+    /// it, never the reverse.
     async fn drop_session_only_after_grace(&self, fp_hex: &str, last_out: u64) {
         // A seat host reads the box's store; the box drops the record.
         if self.store.read_only() {
@@ -670,10 +727,14 @@ impl NativePairing {
         })
     }
 
-    /// Keep the page `fp_hex` came from on its record, unless the record names one already. A
-    /// page on a record is familiar ([`Self::knows_origin`]). A failed save is logged: the pairing
-    /// stands, and the next session tries again.
+    /// Keep the page `fp_hex` came from on its record, unless the record names one already or
+    /// the page is not one to keep ([`Via::of_record`]). A page on a record is familiar
+    /// ([`Self::knows_origin`]). A failed save is logged: the pairing stands, and the next
+    /// session tries again.
     pub fn remember_origin(&self, fp_hex: &str, origin: &str) {
+        if !Via::of_record(origin) {
+            return;
+        }
         if let Err(e) = self.store.remember_origin(fp_hex, origin) {
             tracing::warn!(error = %format!("{e:#}"), "paired device's page not saved");
         }
@@ -739,7 +800,7 @@ impl NativePairing {
 
 #[cfg(test)]
 mod tests {
-    /// Knocks in these tests come from the couch unless a test says otherwise. `None` now
+    /// Knocks in these tests come from the couch unless a test says otherwise. `None`
     /// classifies as WAN, which refuses a bare approve — that is the point of the rule.
     const LAN_KNOCK: std::net::IpAddr =
         std::net::IpAddr::V4(std::net::Ipv4Addr::new(192, 168, 1, 44));
@@ -852,6 +913,27 @@ mod tests {
         np.add("Second", "ab12").unwrap();
         assert_eq!(np.list().len(), 1, "re-add must replace, not duplicate");
         assert_eq!(np.list()[0].name, "Second");
+    }
+
+    #[test]
+    fn a_session_stamps_the_record_it_opened_on() {
+        let (_temp, p) = temp();
+        let np = NativePairing::load_with(Some(p.clone()), None, false).unwrap();
+        np.add("Deck", "AB12").unwrap();
+        assert_eq!(np.list()[0].last_seen_unix, None);
+        let before = crate::clock::unix_secs();
+        np.note_session("ab12", Some("linux"));
+        np.note_session("ffff", Some("linux"));
+        let seen = np.list()[0].last_seen_unix.expect("stamped");
+        assert!(seen >= before, "{seen} < {before}");
+        assert_eq!(np.list().len(), 1, "an unknown device gets no record");
+        // A client that does not say keeps the platform an earlier session stated.
+        np.note_session("ab12", None);
+        assert_eq!(np.list()[0].platform.as_deref(), Some("linux"));
+        // It is persisted, not only held in memory.
+        let reread = NativePairing::load_with(Some(p), None, false).unwrap();
+        assert!(reread.list()[0].last_seen_unix >= Some(seen));
+        assert_eq!(reread.list()[0].platform.as_deref(), Some("linux"));
     }
 
     #[test]
@@ -1307,7 +1389,7 @@ mod tests {
     /// The address table the admission rules read. Anything not on a network the operator
     /// already let the peer onto is WAN, and an address we could not read is WAN too.
     /// A page server's header makes a knock strict whatever it names: a LAN peer naming a LAN
-    /// address, `unknown` and garbage alike. No header classifies the peer as before.
+    /// address, `unknown` and garbage alike. No header classifies the peer by its own address.
     #[test]
     fn a_relayed_knock_is_strict_whatever_it_names() {
         let wan: IpAddr = "203.0.113.5".parse().unwrap();
@@ -1501,6 +1583,30 @@ mod tests {
         assert!(np.pending().len() <= PENDING_CAP, "global cap still holds");
     }
 
+    /// A public IPv6 peer that rotates through its /64 is still one source. Devices on a
+    /// private network keep an address each.
+    #[test]
+    fn a_public_ipv6_64_is_one_source_for_the_pending_cap() {
+        let (_temp, p) = temp();
+        let np = NativePairing::load_with(Some(p.clone()), None, false).unwrap();
+        for i in 0..(MAX_PENDING_PER_IP as u16 * 3) {
+            let ip = IpAddr::from([0x2a02, 0x8070, 1, 2, 0, 0, 0, i + 1]);
+            np.note_pending(
+                "rotates",
+                &format!("rot{i:03}"),
+                Some(ip),
+                &Via::DIRECT,
+                None,
+            );
+        }
+        assert_eq!(np.pending().len(), MAX_PENDING_PER_IP);
+        for i in 0..(MAX_PENDING_PER_IP as u16 + 2) {
+            let ip = IpAddr::from([0xfd00, 0, 0, 0, 0, 0, 0, i + 1]);
+            np.note_pending("home", &format!("lan{i:03}"), Some(ip), &Via::DIRECT, None);
+        }
+        assert_eq!(np.pending().len(), MAX_PENDING_PER_IP * 2 + 2);
+    }
+
     fn wall_now() -> i64 {
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -1640,6 +1746,22 @@ mod tests {
         assert_eq!(np.list().len(), 1, "the row survives for the console");
     }
 
+    /// The box watch idles while nobody listens, and a subscriber wakes it at once.
+    #[tokio::test]
+    async fn a_subscriber_wakes_the_box_watch() {
+        let (_temp, p) = temp();
+        let np = NativePairing::load_with(Some(p), None, false).unwrap();
+        np.add("Watched Device", "ab12").unwrap();
+        assert!(!np.watched(), "a mutation alone leaves nobody listening");
+        let rx = np.subscribe("ab12");
+        assert!(np.watched());
+        tokio::time::timeout(std::time::Duration::from_secs(1), np.subscribed())
+            .await
+            .expect("the subscribe is remembered for the next wait");
+        drop(rx);
+        assert!(!np.watched());
+    }
+
     /// A store that smuggles reserved bits cannot feed them into enforcement:
     /// `effective()` and the watch mask with GRANT_ALL on read.
     #[test]
@@ -1730,6 +1852,23 @@ mod tests {
         f.set_modified(later).unwrap();
     }
 
+    /// A device the box pairs while it is already at the seat is admitted once the copy names
+    /// it; one the box never paired is not.
+    #[tokio::test]
+    async fn a_seat_admits_a_device_once_the_boxes_pairing_reaches_it() {
+        let (_temp, p) = temp();
+        let box_np = NativePairing::load_with(Some(p.clone()), None, false).unwrap();
+        let seat = NativePairing::with_store(store::TrustStore::at(p.clone(), true), None, false);
+        let pair = async {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            box_np.add("Safari on Mac", "ff68").unwrap();
+            later_mtime(&p, 5);
+        };
+        let (admitted, ()) = tokio::join!(seat.admits_within("ff68", Duration::from_secs(3)), pair);
+        assert!(admitted);
+        assert!(!seat.admits_within("ff69", Duration::from_millis(300)).await);
+    }
+
     /// A box file that is missing or garbled says nothing: the seat's sessions stay until the
     /// box's list reads again, and an empty list is an answer.
     #[test]
@@ -1783,6 +1922,33 @@ mod tests {
         stamp(10);
         seat.republish_watched();
         assert!(rx.borrow().revoked);
+    }
+
+    /// A device that reconnects after the box extended its grant while nobody listened gets the
+    /// new deadline, not the one its last session ended on.
+    #[test]
+    fn a_seat_subscriber_reads_the_boxes_edit_made_while_nobody_listened() {
+        let (_temp, p) = temp();
+        let box_np = NativePairing::load_with(Some(p.clone()), None, false).unwrap();
+        box_np.add("Living Room", "ee77").unwrap();
+        let seat = NativePairing::with_store(store::TrustStore::at(p.clone(), true), None, false);
+        let access = |expires_unix| Access {
+            grants: GRANT_ALL,
+            expires_unix: Some(expires_unix),
+            until_disconnect: false,
+        };
+        let (ended, extended) = (wall_now() + 60, wall_now() + 7200);
+        box_np.set_access("ee77", access(ended)).unwrap();
+        later_mtime(&p, 5);
+        drop(seat.subscribe("ee77"));
+
+        box_np.set_access("ee77", access(extended)).unwrap();
+        later_mtime(&p, 10);
+        seat.republish_watched();
+        assert_eq!(
+            seat.subscribe("ee77").borrow().deadline_unix,
+            Some(extended)
+        );
     }
 
     /// Absent Moonlight record = ungoverned full control (the GameStream cert list is

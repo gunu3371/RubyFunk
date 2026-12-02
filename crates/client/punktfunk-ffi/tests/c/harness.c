@@ -1,5 +1,5 @@
 /*
- * punktfunk C ABI harness — M1 acceptance.
+ * punktfunk C ABI harness.
  *
  * Proves the C ABI links from C and round-trips encoded access units through the full
  * packetize -> FEC -> in-process loopback (with deterministic packet loss) -> FEC
@@ -31,12 +31,13 @@ static PunktfunkConfig make_config(uint32_t role, uint32_t drop_period) {
 int main(void) {
     printf("punktfunk C ABI harness (abi_version=%u)\n", punktfunk_abi_version());
 
-    /* PunktfunkConnectOpts: the C compiler agrees with Rust's const-asserted layout, 192 bytes on
-     * 64-bit and 136 on 32-bit with no tail padding, so an appended field never lands in bytes an
+    /* PunktfunkConnectOpts: the C compiler agrees with Rust's const-asserted layout, 224 bytes on
+     * 64-bit and 160 on 32-bit with no tail padding, so an appended field never lands in bytes an
      * older caller's sizeof covered. The size-prefix guard rejects an undersized struct as a
-     * status, not a read. The staticlib this links always carries quic. */
+     * status, not a read. Only the `cargo test --test c_abi` build defines
+     * PUNKTFUNK_FEATURE_QUIC; run.sh builds default features and skips this block. */
 #ifdef PUNKTFUNK_FEATURE_QUIC
-    if (sizeof(PunktfunkConnectOpts) != (sizeof(void *) == 8 ? 192u : 136u)
+    if (sizeof(PunktfunkConnectOpts) != (sizeof(void *) == 8 ? 224u : 160u)
         || offsetof(PunktfunkConnectOpts, video_fit) != (sizeof(void *) == 8 ? 100u : 72u)
         || offsetof(PunktfunkConnectOpts, delivery_flags) != (sizeof(void *) == 8 ? 121u : 85u)
         || offsetof(PunktfunkConnectOpts, profile_id) != (sizeof(void *) == 8 ? 128u : 92u)
@@ -45,17 +46,57 @@ int main(void) {
         || offsetof(PunktfunkConnectOpts, screens) != (sizeof(void *) == 8 ? 160u : 112u)
         || offsetof(PunktfunkConnectOpts, unlock) != (sizeof(void *) == 8 ? 176u : 124u)
         || offsetof(PunktfunkConnectOpts, prompts_unlock) != (sizeof(void *) == 8 ? 184u : 128u)
+        || offsetof(PunktfunkConnectOpts, view_width) != (sizeof(void *) == 8 ? 192u : 136u)
+        || offsetof(PunktfunkConnectOpts, screen_views) != (sizeof(void *) == 8 ? 200u : 144u)
+        || offsetof(PunktfunkConnectOpts, host_screen) != (sizeof(void *) == 8 ? 208u : 148u)
+        || offsetof(PunktfunkConnectOpts, refresh_mhz) != (sizeof(void *) == 8 ? 216u : 152u)
+        || offsetof(PunktfunkConnectOpts, display_width_mm) != (sizeof(void *) == 8 ? 220u : 156u)
         || sizeof(PunktfunkProfileUnlock) != (sizeof(void *) == 8 ? 40u : 24u)
-        || sizeof(PunktfunkScreen) != 24u) {
-        fprintf(stderr, "FAIL: PunktfunkConnectOpts is %zu bytes, video_fit at %zu, delivery_flags at %zu, profile_id at %zu, pyrowave_bpp_x100 at %zu, on_pending at %zu, screens at %zu, unlock at %zu; PunktfunkScreen is %zu, PunktfunkProfileUnlock %zu\n",
+        || sizeof(PunktfunkScreen) != 24u || sizeof(PunktfunkScreenView) != 8u) {
+        fprintf(stderr, "FAIL: PunktfunkConnectOpts is %zu bytes, video_fit at %zu, delivery_flags at %zu, profile_id at %zu, pyrowave_bpp_x100 at %zu, on_pending at %zu, screens at %zu, unlock at %zu, view_width at %zu, screen_views at %zu, host_screen at %zu, refresh_mhz at %zu, display_width_mm at %zu; PunktfunkScreen is %zu, PunktfunkProfileUnlock %zu\n",
                 sizeof(PunktfunkConnectOpts), offsetof(PunktfunkConnectOpts, video_fit),
                 offsetof(PunktfunkConnectOpts, delivery_flags),
                 offsetof(PunktfunkConnectOpts, profile_id),
                 offsetof(PunktfunkConnectOpts, pyrowave_bpp_x100),
                 offsetof(PunktfunkConnectOpts, on_pending),
                 offsetof(PunktfunkConnectOpts, screens), offsetof(PunktfunkConnectOpts, unlock),
+                offsetof(PunktfunkConnectOpts, view_width),
+                offsetof(PunktfunkConnectOpts, screen_views),
+                offsetof(PunktfunkConnectOpts, host_screen),
+                offsetof(PunktfunkConnectOpts, refresh_mhz),
+                offsetof(PunktfunkConnectOpts, display_width_mm),
                 sizeof(PunktfunkScreen), sizeof(PunktfunkProfileUnlock));
         return 1;
+    }
+    /* A null connection is a status for the mode-and-view ask too. */
+    if (punktfunk_connection_request_mode_view(NULL, 2048, 1152, 60, 1366, 768)
+        != PUNKTFUNK_STATUS_NULL_POINTER) {
+        fprintf(stderr, "FAIL: punktfunk_connection_request_mode_view on a null connection\n");
+        return 1;
+    }
+    /* And for the exact-rate ask and its read-back. */
+    uint32_t mhz = 0;
+    if (punktfunk_connection_request_mode_exact(NULL, 2048, 1152, 59940, true, 0, 0)
+            != PUNKTFUNK_STATUS_NULL_POINTER
+        || punktfunk_connection_refresh_mhz(NULL, &mhz) != PUNKTFUNK_STATUS_NULL_POINTER) {
+        fprintf(stderr, "FAIL: an exact-rate call on a null connection\n");
+        return 1;
+    }
+    if (punktfunk_connection_request_screens_view(NULL, NULL, NULL, 0)
+        != PUNKTFUNK_STATUS_NULL_POINTER) {
+        fprintf(stderr, "FAIL: punktfunk_connection_request_screens_view on a null connection\n");
+        return 1;
+    }
+    {
+        /* The role echo reads from C as two plain bytes with named values. */
+        uint8_t role = 0, reason = 0;
+        if (punktfunk_connection_screen_role(NULL, &role) != PUNKTFUNK_STATUS_NULL_POINTER
+            || punktfunk_connection_screen_role_reason(NULL, &reason)
+                   != PUNKTFUNK_STATUS_NULL_POINTER
+            || PUNKTFUNK_SCREEN_ROLE_SECOND != 3 || PUNKTFUNK_SCREEN_ROLE_REASON_NO_MONITORS != 4) {
+            fprintf(stderr, "FAIL: the screen role accessors or their values\n");
+            return 1;
+        }
     }
     {
         /* The unlock message builds from C and refuses an uppercase seat id. */
@@ -101,7 +142,7 @@ int main(void) {
         PunktfunkConnectOpts o;
         int32_t st = 0;
         memset(&o, 0, sizeof(o));
-        o.struct_size = 4; /* an impossible, pre-v26 size */
+        o.struct_size = 4; /* below the frozen minimum size */
         if (punktfunk_connect_opts(&o, NULL, &st) != NULL || st != PUNKTFUNK_STATUS_INVALID_ARG) {
             fprintf(stderr, "FAIL: undersized connect opts accepted (st=%d)\n", (int)st);
             return 1;

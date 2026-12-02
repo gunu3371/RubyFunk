@@ -5,24 +5,36 @@
 //! in the owner's session. The two kind sets are disjoint, so nothing comes back around.
 //!
 //! A seat's `game.*` also reaches the host with the plugins: the owner's on Linux, the box host
-//! itself on Windows, which tails its seats' games alone. A held launch is released on the seat
-//! once those plugins are done. An event that already names a seat is one a host relayed and is
-//! never taken back.
+//! itself on Windows, which tails its seats' games and library changes alone. A held launch is
+//! released on the seat once those plugins are done. An event that already names a seat is one a
+//! host relayed and is never taken back. A seat's own titles go to the library's writer when its
+//! tail starts and on each `library.changed` it sends ([`publish_own_titles`]).
+//!
+//! The door lists the box's copy of the owner's library, which the supervisor writes on a tick.
+//! The owner's `library.changed` goes out once that copy has the change ([`sync_library`]),
+//! so a client that re-reads on the event reads the change. The door adds a seat-less one of its
+//! own whenever the copy moves ([`announce_copy`]): that one reaches paired devices.
 
 use crate::events::{EventKind, HostEvent};
-use std::collections::HashMap;
-use std::io::{BufRead, Read};
+use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 /// Event kinds the door hands to the owner's host: what happens on the door alone.
 const RELAYED: &[&str] = &["pairing.*", "access.*", "host.*", "action.*", "update.*"];
 
-/// Whether `kind` is the door's own, handed to the owner's host.
-fn relayed(kind: &str) -> bool {
-    RELAYED
-        .iter()
-        .any(|pattern| crate::events::kind_matches(pattern, kind))
+/// Whether `kind` is the door's own, handed to the owner's host. A `packaged` install updates
+/// through the owner's host (`mgmt::update`), so there `update.*` is the owner's row's.
+fn relayed(kind: &str, packaged: bool) -> bool {
+    !(packaged && crate::events::kind_matches("update.*", kind))
+        && RELAYED
+            .iter()
+            .any(|pattern| crate::events::kind_matches(pattern, kind))
+}
+
+/// Whether the owner's host applies this box's updates: an install the root helper updates.
+fn packaged() -> bool {
+    crate::update::helper_kind(crate::update::detect::detect().0)
 }
 
 /// How often the door looks for a running seat it has no tail on.
@@ -30,7 +42,7 @@ const TICK: Duration = Duration::from_secs(3);
 
 /// Tails every running seat's events into this host's bus, for the host's lifetime. `kinds` is
 /// the stream's `&kinds=` filter, empty for all of them. Windows asks the service only while
-/// seats are on.
+/// seats are on. On Linux each tick also announces a moved library copy ([`announce_copy`]).
 pub(crate) fn fan_in(kinds: &'static str) {
     std::thread::Builder::new()
         .name("seat-events".into())
@@ -39,6 +51,9 @@ pub(crate) fn fan_in(kinds: &'static str) {
             let mut tails: HashMap<String, std::thread::JoinHandle<()>> = HashMap::new();
             loop {
                 tails.retain(|_, tail| !tail.is_finished());
+                if cfg!(target_os = "linux") {
+                    announce_copy();
+                }
                 if cfg!(windows) && !super::enabled() {
                     std::thread::sleep(TICK);
                     continue;
@@ -85,7 +100,9 @@ fn profile_of(seat: &pf_seats::Seat) -> Option<String> {
 
 /// Reads `seat`'s events from where this host last saw them, into this host's bus as
 /// `profile`'s, until the connection ends. The next tick starts it over. A seat's games also
-/// go to [`hand_on`], in order, on a thread of their own.
+/// go to [`hand_on`], in order, on a thread of their own. Once the seat answers, and on each of
+/// its library changes, its own titles go to the library's writer; when the owner's host comes
+/// up, every running seat's do.
 fn tail(
     seat: &pf_seats::Seat,
     profile: String,
@@ -104,21 +121,40 @@ fn tail(
     let Some(body) = super::tail(seat, &format!("events?since={since}{kinds}")) else {
         return;
     };
-    let games = (!seat.owner).then(|| games_of(seat.clone())).flatten();
-    for (event, data) in frames(std::io::BufReader::new(body)) {
-        if event == "dropped" || event == "live" {
+    if seat.kind.is_owner() {
+        // Off this tail: a seat that never answers must not hold the owner's events.
+        std::thread::spawn(publish_every_seat_s_own_titles);
+    } else {
+        publish_own_titles(seat, &profile);
+    }
+    let games = (!seat.kind.is_owner())
+        .then(|| games_of(seat.clone()))
+        .flatten();
+    for frame in punktfunk_core::sse::frames(std::io::BufReader::new(body)) {
+        if frame.event == "dropped" || frame.event == "live" {
             continue;
         }
-        let Ok(ev) = serde_json::from_str::<HostEvent>(&data) else {
+        let Ok(ev) = serde_json::from_str::<HostEvent>(&frame.data) else {
             continue;
         };
         cursors
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(id.clone(), ev.seq);
-        let what = take(&ev);
+        if publishes(&ev, seat.kind.is_owner()) {
+            publish_own_titles(seat, &profile);
+            // The Windows box's bus carries its seats' games alone.
+            if cfg!(windows) {
+                continue;
+            }
+        }
+        let what = take(&ev, seat.kind.is_owner(), packaged());
         if what == Take::Skip {
             continue;
+        }
+        if cfg!(target_os = "linux") && levels(&ev, seat.kind.is_owner()) {
+            sync_library();
+            announce_copy();
         }
         let ev = crate::events::bus().emit_from(ev.kind, Some(profile.clone()));
         if let (Take::HandOn, Some(games)) = (what, &games)
@@ -139,15 +175,115 @@ enum Take {
 }
 
 /// One that names a seat already was relayed there, and the door's own kinds start here: both
-/// skipped. A game goes on to the plugins.
-fn take(ev: &HostEvent) -> Take {
+/// skipped. An update is taken from the owner's row alone. A game goes on to the plugins.
+fn take(ev: &HostEvent, from_owner: bool, packaged: bool) -> Take {
     let kind = ev.kind.name();
-    if ev.seat.is_some() || relayed(kind) {
+    let update = crate::events::kind_matches("update.*", kind);
+    if ev.seat.is_some() || relayed(kind, packaged) || (update && !from_owner) {
         Take::Skip
     } else if crate::events::kind_matches("game.*", kind) {
         Take::HandOn
     } else {
         Take::Emit
+    }
+}
+
+/// Whether `ev` off a seat's stream changes what that seat lists of its own: its own library
+/// change, never one relayed there, and never the owner's row, which writes the box's.
+fn publishes(ev: &HostEvent, from_owner: bool) -> bool {
+    !from_owner && ev.seat.is_none() && matches!(ev.kind, EventKind::LibraryChanged { .. })
+}
+
+/// Whether `ev` off a seat's stream changes the library the door lists: the owner's row's own
+/// change, which writes the library the box copies.
+fn levels(ev: &HostEvent, from_owner: bool) -> bool {
+    from_owner && ev.seat.is_none() && matches!(ev.kind, EventKind::LibraryChanged { .. })
+}
+
+/// Has the supervisor copy the owner's library to the box now. One that doesn't answer in time
+/// copies it on its next tick, and the change goes out ahead of it.
+fn sync_library() {
+    if let Err(error) = super::call(pf_seats::ipc::Command::SyncLibrary) {
+        tracing::debug!(code = ?error.code, error = %error.message, "box library not synced ahead of its change");
+    }
+}
+
+/// The stamp of the box's library copy the door last looked at.
+static ANNOUNCED: Mutex<Option<crate::library::Stamps>> = Mutex::new(None);
+
+/// A seat-less `library.changed` once the box's copy moved. The supervisor also rewrites it on
+/// a tick of its own, with no event, and a device hears of the door's library from these alone.
+fn announce_copy() {
+    let now = crate::library::copy_stamp(&pf_paths::seat::library_dir());
+    if moved(&ANNOUNCED, now) {
+        crate::events::emit(EventKind::LibraryChanged {
+            source: "box".into(),
+        });
+    }
+}
+
+/// Whether `now` differs from the stamp `last` holds, which then holds `now`. The first stamp
+/// moves nothing: a list fetched before this host started is another bus's.
+fn moved(last: &Mutex<Option<crate::library::Stamps>>, now: crate::library::Stamps) -> bool {
+    let mut last = last.lock().unwrap_or_else(|e| e.into_inner());
+    let moved = last.as_ref().is_some_and(|was| *was != now);
+    *last = Some(now);
+    moved
+}
+
+/// What `seat`'s host lists of its own, to the library's writer as `profile`'s: this host on
+/// Windows, else the owner's host while it runs. A seat or a writer that doesn't answer leaves
+/// the stored titles as they were; the writer logs an answer it refuses.
+fn publish_own_titles(seat: &pf_seats::Seat, profile: &str) {
+    use crate::mgmt::owner::{Answer, Forwarded};
+    let asked = super::forward(seat, Forwarded::get("library/own".into()));
+    let Some(body) = asked.and_then(Answer::ok_body) else {
+        tracing::debug!(seat = %seat.name, "seat's own titles not fetched");
+        return;
+    };
+    if cfg!(windows) {
+        let stored = crate::library::checked_own_titles(profile, &body)
+            .map(|titles| crate::library::store_own_titles(profile, titles));
+        if let Ok(Err(error)) = stored {
+            tracing::warn!(seat = %seat.name, error = %format!("{error:#}"), "seat's own titles not stored");
+        }
+        return;
+    }
+    let ledger = super::ledger();
+    let Ok(Some(owner)) = ledger.owner() else {
+        return;
+    };
+    if owner.runtime.state != pf_seats::RuntimeState::Running {
+        tracing::debug!(seat = %seat.name, "seat's own titles wait for the owner's host");
+        return;
+    }
+    let call = Forwarded {
+        method: "PUT".into(),
+        target: format!("library/own?as={profile}"),
+        content_type: Some("application/json".into()),
+        body,
+        device: None,
+        person: None,
+        local: false,
+        stream: false,
+        start: false,
+    };
+    if !matches!(super::forward(owner, call), Some(Answer::Reply(204, ..))) {
+        tracing::debug!(seat = %seat.name, "seat's own titles not stored by the owner's host");
+    }
+}
+
+/// Every running seat's own titles, as [`publish_own_titles`]: the owner's host just came up.
+fn publish_every_seat_s_own_titles() {
+    let ledger = super::ledger();
+    let running = ledger
+        .seats
+        .iter()
+        .filter(|s| !s.kind.is_owner() && s.runtime.state == pf_seats::RuntimeState::Running);
+    for seat in running {
+        if let Some(profile) = profile_of(seat) {
+            publish_own_titles(seat, &profile);
+        }
     }
 }
 
@@ -193,6 +329,8 @@ fn hand_on(seat: &pf_seats::Seat, ev: &HostEvent) {
         content_type: None,
         body: Vec::new(),
         device: None,
+        person: None,
+        local: false,
         stream: false,
         start: false,
     };
@@ -240,57 +378,54 @@ fn post_relay(owner: &pf_seats::Seat, ev: &HostEvent, timeout: Duration) -> bool
         content_type: Some("application/json".into()),
         body,
         device: None,
+        person: None,
+        local: false,
         stream: false,
         start: false,
     };
     super::forward_within(owner, call, timeout).is_some()
 }
 
-/// The most a seat's stream may send between two blank lines. A seat host runs as a guest, and
-/// the door's memory serves the whole box: past this the tail ends.
-const FRAME_LIMIT: u64 = 1 << 20;
-
-/// The `(event, data)` of each SSE frame in `reader`, in order. Ends with the stream, or at a
-/// frame longer than [`FRAME_LIMIT`].
-fn frames(mut reader: impl std::io::BufRead) -> impl Iterator<Item = (String, String)> {
-    std::iter::from_fn(move || {
-        let (mut event, mut data) = (String::new(), Vec::new());
-        let (mut raw, mut left) = (Vec::new(), FRAME_LIMIT);
-        loop {
-            raw.clear();
-            let n = (&mut reader).take(left).read_until(b'\n', &mut raw).ok()?;
-            if raw.last() != Some(&b'\n') {
-                return None;
-            }
-            left -= n as u64;
-            let line = std::str::from_utf8(&raw).ok()?;
-            let line = line.strip_suffix('\n').unwrap_or(line);
-            let line = line.strip_suffix('\r').unwrap_or(line);
-            if line.is_empty() {
-                if event.is_empty() && data.is_empty() {
-                    left = FRAME_LIMIT;
-                    continue;
-                }
-                return Some((event, data.join("\n")));
-            }
-            if let Some(value) = line.strip_prefix("event:") {
-                event = value.trim().to_string();
-            } else if let Some(value) = line.strip_prefix("data:") {
-                data.push(value.strip_prefix(' ').unwrap_or(value).to_string());
-            }
-        }
-    })
-}
-
-/// The one relayed kind that wakes a stopped owner's session: someone is waiting on an answer.
-const WAKES: &str = "pairing.pending";
-
 /// How long a knock waits for the owner's host to come up before its hooks are skipped.
 const WAKE_WAIT: Duration = Duration::from_secs(120);
 
+/// Knocks relayed at once, each on a blocking thread for up to [`WAKE_WAIT`]. Past them, and
+/// while one for the same fingerprint is relayed, a knock's hooks are skipped.
+const KNOCKS: usize = 8;
+
+/// The fingerprints whose knock is being relayed.
+static KNOCKING: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+
+/// A knock's place among [`KNOCKS`], given back when its relay ends.
+struct Knock {
+    set: &'static Mutex<BTreeSet<String>>,
+    fingerprint: String,
+}
+
+impl Drop for Knock {
+    fn drop(&mut self) {
+        let mut set = self.set.lock().unwrap_or_else(|e| e.into_inner());
+        set.remove(&self.fingerprint);
+    }
+}
+
+/// A place in `set` for `fingerprint`'s knock: none while [`KNOCKS`] hold one, or while one
+/// for that fingerprint does.
+fn knock(set: &'static Mutex<BTreeSet<String>>, fingerprint: &str) -> Option<Knock> {
+    let mut held = set.lock().unwrap_or_else(|e| e.into_inner());
+    if held.len() >= KNOCKS || !held.insert(fingerprint.to_owned()) {
+        return None;
+    }
+    Some(Knock {
+        set,
+        fingerprint: fingerprint.to_owned(),
+    })
+}
+
 /// Hands each of this door's own events to the owner's host, for the owner's hooks. A knock
-/// wakes a stopped owner's session and waits for its host, and for a supervisor that isn't
-/// answering; any other event a stopped or silent host misses.
+/// (`pairing.pending`) wakes a stopped owner's session and waits for its host, and for a
+/// supervisor that isn't answering, when it gets a place ([`knock`]); any other event a stopped
+/// or silent host misses.
 pub(crate) async fn relay_to_owner() {
     let mut rx = crate::events::bus().subscribe_live();
     loop {
@@ -299,11 +434,23 @@ pub(crate) async fn relay_to_owner() {
             Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
             Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
         };
-        if ev.seat.is_some() || !relayed(ev.kind.name()) {
+        if ev.seat.is_some() || !relayed(ev.kind.name(), packaged()) {
             continue;
         }
-        let wakes = ev.kind.name() == WAKES;
+        let place = match &ev.kind {
+            EventKind::PairingPending { device } => match knock(&KNOCKING, &device.fingerprint) {
+                Some(place) => Some(place),
+                None => {
+                    let fingerprint = &device.fingerprint;
+                    tracing::debug!(%fingerprint, "knock not relayed while others wait");
+                    continue;
+                }
+            },
+            _ => None,
+        };
+        let wakes = place.is_some();
         tokio::task::spawn_blocking(move || {
+            let _place = place;
             let deadline = std::time::Instant::now() + WAKE_WAIT;
             let mut asked = false;
             loop {
@@ -349,31 +496,28 @@ pub(crate) async fn relay_to_owner() {
 mod tests {
     use super::*;
 
+    /// A copy the supervisor wrote alone moves the stamp once; the next look at the same copy,
+    /// after a confirmed sync or on the following tick, moves nothing.
     #[test]
-    fn frames_split_on_the_blank_line_and_join_data_lines() {
-        let raw = "event: live\ndata: {\"live\":true}\n\nid: 7\nevent: library.changed\ndata: {\"a\":1,\ndata: \"b\":2}\n\n\n";
-        let got: Vec<_> = frames(std::io::Cursor::new(raw)).collect();
-        assert_eq!(
-            got,
-            vec![
-                ("live".to_string(), "{\"live\":true}".to_string()),
-                (
-                    "library.changed".to_string(),
-                    "{\"a\":1,\n\"b\":2}".to_string()
-                ),
-            ]
-        );
-    }
-
-    #[test]
-    fn a_frame_past_the_limit_ends_the_stream() {
-        let long = "x".repeat(FRAME_LIMIT as usize);
-        let raw = format!("event: a\ndata: 1\n\ndata: {long}\n\nevent: b\ndata: 2\n\n");
-        let got: Vec<_> = frames(std::io::Cursor::new(raw)).collect();
-        assert_eq!(got, vec![("a".to_string(), "1".to_string())]);
-        let keep_alives = ":\n\n".repeat(FRAME_LIMIT as usize);
-        let raw = format!("{keep_alives}event: c\ndata: 3\n\n");
-        assert_eq!(frames(std::io::Cursor::new(raw)).count(), 1);
+    fn a_rewritten_library_copy_is_announced_once() {
+        let dir = crate::test_support::scratch();
+        let write = |name: &str, body: &str| {
+            let path = dir.join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, body).unwrap();
+        };
+        write("library.json", "[]");
+        let last = Mutex::new(None);
+        let look = || moved(&last, crate::library::copy_stamp(&dir));
+        assert!(!look(), "the first look records");
+        assert!(!look(), "nothing written");
+        write("library.json", "[{\"id\":\"custom:a\"}]");
+        assert!(look(), "the supervisor's copy");
+        assert!(!look(), "the same copy, looked at again");
+        write("profiles.json", "{}");
+        assert!(!look(), "not a library file");
+        write("library-metadata/steam.json", "{}");
+        assert!(look(), "the metadata folder is the library's");
     }
 
     /// What the door originates goes to the owner; what a seat originates comes to the door.
@@ -386,7 +530,7 @@ mod tests {
             "host.started",
             "update.applied",
         ] {
-            assert!(relayed(kind), "{kind}");
+            assert!(relayed(kind, false), "{kind}");
         }
         for kind in [
             "session.started",
@@ -397,8 +541,23 @@ mod tests {
             "settings.changed",
             "display.created",
         ] {
-            assert!(!relayed(kind), "{kind}");
+            assert!(!relayed(kind, false), "{kind}");
         }
+    }
+
+    /// A packaged install updates through the owner's host, so the door takes the owner's row's
+    /// `update.*` and keeps its own. A Deck build updates on the door, and the reverse holds.
+    #[test]
+    fn a_packaged_box_takes_its_updates_from_the_owner_s_row() {
+        let applied: HostEvent = serde_json::from_value(serde_json::json!({"seq": 1, "ts_ms": 1,
+            "schema": 1, "kind": "update.applied", "from": "0.46.0", "to": "0.47.0"}))
+        .unwrap();
+        assert_eq!(take(&applied, true, true), Take::Emit);
+        assert_eq!(take(&applied, false, true), Take::Skip, "another seat's");
+        assert!(!relayed("update.applied", true));
+        assert!(relayed("pairing.pending", true));
+        assert_eq!(take(&applied, true, false), Take::Skip, "a Deck build");
+        assert!(relayed("update.applied", false));
     }
 
     /// A seat's games go on to the plugins; anything already tagged with a seat came from a
@@ -420,12 +579,71 @@ mod tests {
         let knock = serde_json::json!({"seq": 1, "ts_ms": 1, "schema": 1,
             "kind": "pairing.pending",
             "device": {"name": "Deck", "fingerprint": "ab", "plane": "native"}});
+        let take = |ev: &HostEvent| super::take(ev, false, false);
         assert_eq!(take(&ev(game("game.launching"), None)), Take::HandOn);
         assert_eq!(take(&ev(game("game.exited"), None)), Take::HandOn);
         assert_eq!(take(&ev(library.clone(), None)), Take::Emit);
         assert_eq!(take(&ev(knock, None)), Take::Skip);
         assert_eq!(take(&ev(game("game.exited"), Some("9a3f"))), Take::Skip);
         assert_eq!(take(&ev(library, Some("9a3f"))), Take::Skip);
+    }
+
+    /// A seat's own library change sends its own titles to the writer; a relayed one, another
+    /// kind and anything off the owner's row, which writes the box's library, send nothing.
+    #[test]
+    fn only_a_seat_s_own_library_change_publishes_its_titles() {
+        let ev = |kind: serde_json::Value, seat: Option<&str>| {
+            let mut ev: HostEvent = serde_json::from_value(kind).unwrap();
+            ev.seat = seat.map(str::to_string);
+            ev
+        };
+        let library = serde_json::json!({"seq": 1, "ts_ms": 1, "schema": 1,
+            "kind": "library.changed", "source": "manual"});
+        let host = serde_json::json!({"seq": 1, "ts_ms": 1, "schema": 1,
+            "kind": "host.started", "version": "0.47.0", "gamestream": false});
+        assert!(publishes(&ev(library.clone(), None), false));
+        assert!(
+            !publishes(&ev(library.clone(), None), true),
+            "the owner's row"
+        );
+        assert!(!publishes(&ev(library, Some("9a3f")), false), "relayed");
+        assert!(!publishes(&ev(host, None), false));
+    }
+
+    /// The owner's own library change waits for the box's copy; a seat's own, a relayed one and
+    /// any other kind change nothing the door lists.
+    #[test]
+    fn only_the_owner_s_library_change_levels_the_box_s_copy() {
+        let ev = |kind: serde_json::Value, seat: Option<&str>| {
+            let mut ev: HostEvent = serde_json::from_value(kind).unwrap();
+            ev.seat = seat.map(str::to_string);
+            ev
+        };
+        let library = serde_json::json!({"seq": 1, "ts_ms": 1, "schema": 1,
+            "kind": "library.changed", "source": "manual"});
+        let host = serde_json::json!({"seq": 1, "ts_ms": 1, "schema": 1,
+            "kind": "host.started", "version": "0.47.0", "gamestream": false});
+        assert!(levels(&ev(library.clone(), None), true));
+        assert!(!levels(&ev(library.clone(), None), false), "a seat's own");
+        assert!(!levels(&ev(library, Some("9a3f")), true), "relayed");
+        assert!(!levels(&ev(host, None), true));
+    }
+
+    /// Eight knocks are relayed at once, one per fingerprint; the rest are dropped until a
+    /// relay ends.
+    #[test]
+    fn knocks_past_the_cap_or_a_fingerprint_s_second_are_dropped() {
+        static SET: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+        let mut held: Vec<Knock> = (0..KNOCKS)
+            .map(|n| knock(&SET, &format!("fp{n}")).expect("a place"))
+            .collect();
+        assert!(knock(&SET, "fp-new").is_none(), "past the cap");
+        drop(held.pop());
+        assert!(knock(&SET, "fp0").is_none(), "its fingerprint's is relayed");
+        let freed = knock(&SET, "fp-new");
+        assert!(freed.is_some(), "a place given back");
+        drop((held, freed));
+        assert!(SET.lock().unwrap().is_empty());
     }
 
     #[test]

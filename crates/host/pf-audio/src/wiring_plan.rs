@@ -74,7 +74,8 @@ pub fn no_formats(_: &Endpoint) -> Option<MixFormat> {
 /// plan matches those. Empty fields fall through to the name ladder.
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct MintedIds {
-    /// Reserved client-only loopback sink. Steam Remote Play never contends it.
+    /// Reserved client-only loopback sink: its own devnode, not Steam's primary Streaming
+    /// Speakers.
     pub speakers_render: Option<String>,
     pub mic_render: Option<String>,
     pub mic_capture: Option<String>,
@@ -185,12 +186,14 @@ pub fn real_capture<'a>(captures: &'a [Endpoint], avoid_id: Option<&str>) -> Opt
         .find(|(n, id)| Some(id.as_str()) != avoid_id && !virtual_capture(&n.to_lowercase()))
 }
 
-/// Known-virtual render. A name without these markers is real hardware.
+/// Known-virtual render. A name without these markers is real hardware. Our own endpoints read
+/// "Punktfunk …" once their devnode name holds.
 fn virtualish(lname: &str) -> bool {
     lname.contains("virtual")
         || lname.contains("cable")
         || lname.contains("steam streaming")
         || lname.contains("voicemeeter")
+        || lname.contains("punktfunk")
 }
 
 /// Whether this render id is a pad-audio endpoint the provisioner minted.
@@ -445,12 +448,13 @@ pub fn describe_no_loopback(renders: &[Endpoint], wiring: &Wiring) -> String {
             } else if ln.contains("voicemeeter") {
                 "VoiceMeeter strip (shares the mixer the mic writes into — a feedback loop)"
             } else if ln.contains("steam streaming speakers") {
-                // Only when Speakers ARE the mic target (override) — last resort takes them otherwise.
+                // Last resort takes any Speakers the mic leaves; only a pad render, which
+                // `plan` filters out, reaches here.
                 "known-silent loopback (validated live)"
             } else if ln.contains("virtual") {
                 "unrecognized virtual endpoint (assumed feedback/silence risk)"
             } else {
-                // `plan` accepts any non-virtual render; this arm means a tier drifted.
+                // Pad renders (`plan` filters them out) and any render no tier took.
                 "rejected by the wiring plan"
             };
             format!("{name:?}: {why}")
@@ -1047,6 +1051,18 @@ mod tests {
         );
     }
 
+    /// Before the provider latches, our renamed endpoints reach the name ladder unrecognised.
+    #[test]
+    fn our_named_endpoints_are_never_real_hardware() {
+        let renders = [
+            ep("Punktfunk Speakers (Punktfunk)"),
+            ep("Punktfunk Microphone (2- Punktfunk)"),
+            ep("Speakers (Realtek HD Audio)"),
+        ];
+        let w = plan(&renders, &[], None, true, &[], &MintedIds::default());
+        assert_eq!(w.loopback_render.unwrap().0, "Speakers (Realtek HD Audio)");
+    }
+
     #[test]
     fn no_virtual_device() {
         let renders = [ep("Speakers (Realtek HD Audio)")];
@@ -1121,8 +1137,8 @@ mod tests {
 
     #[test]
     fn describe_no_loopback_skips_satisfied_remedies() {
-        // Override pins the mic to Streaming Microphone — the only way it may
-        // strand the loopback now that game audio outranks the candidate order.
+        // Override pins the mic to Streaming Microphone — the only way the mic may
+        // strand the loopback: without one, game audio outranks the candidate order.
         let renders = [ep("Altavoces (Steam Streaming Microphone)")];
         let captures = [ep("Microphone (Steam Streaming Microphone)")];
         let w = plan(

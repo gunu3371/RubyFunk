@@ -2,6 +2,7 @@
 //! actions (sleep, restart, shut down).
 
 use super::*;
+use pf_l10n::{client, common, desktop};
 
 impl AppModel {
     pub(super) fn send_logs(
@@ -14,7 +15,7 @@ impl AppModel {
         // a worker thread, with the outcome routed back as a Toast.
         let identity = self.identity.clone();
         let mgmt = mgmt_port.unwrap_or(pf_client_core::library::DEFAULT_MGMT_PORT);
-        self.toast(&format!("Sending logs to {}…", req.host.name));
+        self.toast(&client::hostcard_sending_logs(&req.host.name));
         let out = sender.input_sender().clone();
         std::thread::Builder::new()
             .name("punktfunk-sendlogs".into())
@@ -25,7 +26,7 @@ impl AppModel {
                     &req.host.addr,
                     (mgmt, req.host.port),
                     &identity,
-                    req.host.fp_hex.as_deref().unwrap_or_default(),
+                    req.host.pin_or_empty(),
                 )
                 .unwrap_or_else(|e| e);
                 let _ = out.send(AppMsg::Toast(msg));
@@ -48,14 +49,10 @@ impl AppModel {
         // menu ("Wake host"), so it goes straight through.
         if danger {
             let dialog = adw::AlertDialog::new(
-                Some(&format!("{label}?")),
-                Some(&format!(
-                    "This ends every stream from {} and anything running on it. \
-                     You'll need to wake or start it again.",
-                    req.host.name
-                )),
+                Some(&pf_l10n::host::host_power_confirm_title(&label)),
+                Some(&client::hostcard_action_confirm_body(&req.host.name)),
             );
-            dialog.add_responses(&[("cancel", "Cancel"), ("go", &label)]);
+            dialog.add_responses(&[("cancel", common::common_cancel()), ("go", &label)]);
             dialog.set_response_appearance("go", adw::ResponseAppearance::Destructive);
             dialog.set_default_response(Some("cancel"));
             dialog.set_close_response("cancel");
@@ -77,7 +74,7 @@ impl AppModel {
         }
         // Blocking network on a worker, outcome as a toast — the SendLogs recipe.
         let identity = self.identity.clone();
-        self.toast(&format!("{label} — asking {}…", req.host.name));
+        self.toast(&client::hostcard_action_asking(&label, &req.host.name));
         let out = sender.input_sender().clone();
         std::thread::Builder::new()
             .name("punktfunk-hostaction".into())
@@ -88,7 +85,7 @@ impl AppModel {
                     mgmt,
                     req.host.port,
                     &identity,
-                    req.host.fp_hex.as_deref().unwrap_or_default(),
+                    req.host.pin_or_empty(),
                     &action_id,
                     &label,
                 )
@@ -99,9 +96,10 @@ impl AppModel {
     }
 
     /// The speed-test page. The test needs the link to itself, so it holds the whole shell
-    /// until it ends.
+    /// until it ends, and says why it can't start while anything else runs.
     pub(super) fn speed_test(&mut self, req: ConnectRequest, sender: &ComponentSender<AppModel>) {
-        if !self.flights.hold_alone() {
+        if let Some(why) = speed_test_refused(&mut self.flights) {
+            self.toast(why);
             return;
         }
         let sender = sender.clone();
@@ -113,5 +111,32 @@ impl AppModel {
             &self.toasts,
             move || sender.input(AppMsg::SpeedTestDone),
         );
+    }
+}
+
+/// Takes the shell for a speed test, or says why it can't start.
+fn speed_test_refused(flights: &mut connect::Flights) -> Option<&'static str> {
+    (!flights.hold_alone()).then(desktop::desktop_speedtest_stream_running)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pf_client_core::connect::CardKey;
+
+    /// A speed test that can't start while a stream runs says why; one that starts takes the
+    /// shell.
+    #[test]
+    fn a_speed_test_says_why_it_waits_for_a_stream() {
+        let mut flights = connect::Flights::default();
+        let key = CardKey::parse("10.0.0.2:9777");
+        flights.of(&key).slot = connect::Slot::Session(CancelHandle::default(), None);
+        assert_eq!(
+            speed_test_refused(&mut flights),
+            Some(desktop::desktop_speedtest_stream_running())
+        );
+        flights.hosts.clear();
+        assert_eq!(speed_test_refused(&mut flights), None);
+        assert!(flights.any(), "the test holds the shell");
     }
 }

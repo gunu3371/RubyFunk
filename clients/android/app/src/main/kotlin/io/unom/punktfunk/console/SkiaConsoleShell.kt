@@ -42,6 +42,7 @@ import io.unom.punktfunk.SettingsStore
 import io.unom.punktfunk.kit.DsDevice
 import io.unom.punktfunk.kit.Gamepad
 import io.unom.punktfunk.kit.NativeBridge
+import io.unom.punktfunk.kit.R
 import io.unom.punktfunk.models.ActiveSession
 import io.unom.punktfunk.models.LibraryReturn
 import io.unom.punktfunk.kit.Sc2BleLink
@@ -54,11 +55,13 @@ import kotlin.math.roundToInt
 
 /**
  * The console UI drawn by the Skia shell (`crates/client/pf-console-ui`), hosted on a `SurfaceView` this
- * composable owns and driven through [SkiaConsole]. `App.kt` shows it when [SkiaConsole.wanted].
+ * composable owns and driven through [SkiaConsole]. `App.kt` shows it when [SkiaConsole.wanted],
+ * [SkiaConsole.healthy] and the gamepad-UI gate hold.
  *
  * What lives here is only what needs a composition: the surface lifecycle, the safe-area insets,
- * the pad probes (raw pad → the shared menu synthesizer, over JNI), the system Back, and the two
- * intents the app hands over on the way in (a deep link, "come back to this shelf").
+ * the pad probes (raw pad → the shared menu synthesizer, over JNI), the system Back, the system
+ * keyboard's [SystemEntryDialog], and the two intents the app hands over on the way in (a deep
+ * link, "come back to this shelf").
  */
 @Composable
 fun SkiaConsoleShell(
@@ -72,9 +75,9 @@ fun SkiaConsoleShell(
 ) {
     val context = LocalContext.current
     val activity = context as? MainActivity
-    // A cold start with a link waiting must not open a shelf first: the link is routed after
-    // composition, and would then be the SECOND screen the user sees.
-    val handle = remember { SkiaConsole.ensure(context, settings, pendingLink = deepLink != null) }
+    // A link waiting as the shell comes up is routed here, before the surface exists: its
+    // connect is the first frame drawn.
+    val handle = remember { SkiaConsole.ensure(context, settings, link = deepLink) }
     val haptics = rememberConsoleHaptics()
 
     // The console's surface, once `factory` has built it. A Skia surface has no accessibility
@@ -106,6 +109,9 @@ fun SkiaConsoleShell(
             onSaveLauncherFile = { title, url ->
                 activity?.saveLauncherFile(title, url) { SkiaConsole.notice(it) }
             },
+            onSaveLauncherFiles = { files ->
+                activity?.saveLauncherFiles(files) { SkiaConsole.notice(it) }
+            },
         )
         onDispose { SkiaConsole.detach() }
     }
@@ -119,8 +125,8 @@ fun SkiaConsoleShell(
         SkiaConsole.openLibrary(id, pinId)
         onReopenLibraryHandled()
     }
-    // A `punktfunk://` link on the way in: consumed once; the bridge dials a known-and-pinned
-    // host and refuses (with a notice) anything that would need a trust decision.
+    // A `punktfunk://` link, consumed once: one that arrives while the shell is up, or the
+    // notice for one [SkiaConsole.ensure] refused at a cold start.
     LaunchedEffect(deepLink) {
         val url = deepLink ?: return@LaunchedEffect
         onDeepLinkHandled()
@@ -129,13 +135,14 @@ fun SkiaConsoleShell(
 
     // The console owns the whole panel while it fronts the app, exactly like the stream: the
     // status bar and the gesture bar are hidden (a swipe shows them transiently). This is both the
-    // space win AND the safe-area fix — hidden bars report zero insets, so the scroll clips that
-    // used to end at the visible gesture-bar line now run to the panel edge. Only the display
+    // space win AND the safe-area fix — hidden bars report zero insets, so scroll clips run to
+    // the panel edge instead of ending at the gesture-bar line. Only the display
     // cutout stays a real inset. The hide/show itself lives in App.kt (one owner; a per-screen
     // `onDispose { show }` fired after the stream's hide during the AnimatedContent cross-fade).
 
-    // The safe area, in surface pixels: system bars ∪ display cutout — the NP3's landscape punch
-    // is a SIDE inset, and the console's chrome must stay clear of it (its backdrop need not).
+    // The safe area, in surface pixels: system bars ∪ display cutout — a landscape phone's
+    // punch-hole is a SIDE inset, and the console's chrome must stay clear of it (its backdrop
+    // need not).
     // With the bars hidden above, this is normally just the cutout.
     val density = LocalDensity.current
     val ld = LocalLayoutDirection.current
@@ -144,13 +151,10 @@ fun SkiaConsoleShell(
     val top = insets.getTop(density).toFloat()
     val right = insets.getRight(density, ld).toFloat()
     val bottom = insets.getBottom(density).toFloat()
-    // Design-unit scale: TVs take the couch formula (0 = the shell decides: a 4K panel is 2.7×,
-    // the same 800-unit field as a Deck); a phone or tablet in the hand gets a density FLOOR
-    // under that formula, so type never shrinks below what the touch UI draws at the same
-    // density (design D5 — a bare height/800 on a 460 dpi phone lands ~26 % smaller than a Deck).
-    // The 0.75 is the on-glass tuning knob — raised from 0.6 after a 460 dpi phone (Nothing
-    // Phone) still read a step too small in the hand: the floor is what sets the phone scale
-    // (the couch term only wins on tablets and TVs), so this is a phones-only bump.
+    // Design-unit scale: a TV passes 0 and the shell takes panel height / 800 (a 4K panel is
+    // 2.7×). A phone or tablet in the hand gets a density FLOOR under that formula, so type never
+    // shrinks below what the touch UI draws at the same density (design D5). The 0.75 sets the
+    // phone scale, tuned on glass: at 0.6 a 460 dpi phone reads a step too small.
     val tv = remember { io.unom.punktfunk.isTvDevice(context) }
     // The SurfaceView's own laid-out size, fed back by `onSizeChanged` below — deliberately not
     // `displayMetrics`. The reduced buffer's aspect ratio has to match the RECT it is scaled into
@@ -211,7 +215,7 @@ fun SkiaConsoleShell(
     // claim changes `Gamepad.pads()`, so nothing else here would notice.
     val sc2Captured = activity?.sc2MenuActive == true
     val sc2OnUsb = activity?.sc2UsbAttached == true
-    LaunchedEffect(handle, sc2Captured, sc2OnUsb) {
+    LaunchedEffect(handle, sc2Captured, sc2OnUsb, settings.dsCapture, settings.padHaptics, settings.padSpeaker) {
         if (handle != 0L) SkiaConsole.padsChanged(Gamepad.firstPad(), sc2Extras(activity))
     }
     DisposableEffect(handle, activity) {
@@ -234,9 +238,8 @@ fun SkiaConsoleShell(
                 followTest()
                 if (SkiaConsole.padTestKey(Gamepad.padKeyCode(ev), down)) return@probe true
                 // The CORRECTED keycode: a pad Android has no key layout for delivers its buttons
-                // under other buttons' names, so read raw this console answered ✕ with whatever
-                // sat in BUTTON_A's scancode slot. Same resolution the stream uses — the console
-                // and the game must not disagree about which button a user pressed.
+                // under other buttons' names. Same resolution the stream uses — the console and
+                // the game must not disagree about which button a user pressed.
                 val code = Gamepad.padKeyCode(ev)
                 val bit = when (code) {
                     KeyEvent.KEYCODE_BUTTON_A -> 0
@@ -275,8 +278,8 @@ fun SkiaConsoleShell(
                     return@probe true
                 }
                 // Only a key a pad can produce stops here. A composite keyboard (dongle
-                // receiver, Fire OS) stamps GAMEPAD on every key it sends — dropping those left
-                // its Enter and its typing dead in the menus.
+                // receiver, Fire OS) stamps GAMEPAD on every key it sends; its Enter and its
+                // typing must still reach the menus.
                 if (padShaped(code)) return@probe false
             }
             // A remote / keyboard. D-pad keys and DPAD_CENTER as discrete events with the
@@ -354,7 +357,7 @@ fun SkiaConsoleShell(
         onDispose {
             im.unregisterInputDeviceListener(plug)
             // Remove OUR claim only — a platform screen pushed over us keeps its own, and when it
-            // pops, this one resurfaces (the stack is what fixed the pad dying after Controllers).
+            // pops, this one resurfaces.
             activity.removePadProbes(probes)
             padState.reset()
             if (handle != 0L) padState.push(handle)
@@ -365,6 +368,15 @@ fun SkiaConsoleShell(
     BackHandler {
         if (handle != 0L) NativeBridge.nativeConsoleMenu(handle, 5)
     }
+
+    // The entry dialog's window takes the pad while it is up, so what was held is unknown at
+    // both edges: a press that opened it would otherwise swallow the next one.
+    val entry = SkiaConsole.systemEntry
+    LaunchedEffect(handle, entry != null) {
+        padState.reset()
+        if (handle != 0L) padState.push(handle)
+    }
+    if (entry != null) SystemEntryDialog(entry, SkiaConsole::finishEntry, SkiaConsole::cancelEntry)
 
     Box(Modifier.fillMaxSize()) {
         AndroidView(
@@ -459,14 +471,6 @@ fun SkiaConsoleShell(
 }
 
 /**
- * A `ConsoleCmd::PadAction` from the console's Connected-controllers screen — the handful of
- * things only the platform can do: a rumble pulse on the real [InputDevice], the USB/Bluetooth
- * grant dialogs, the DualSense pad-audio self test. The touch Controllers screen keeps its own
- * buttons for the same actions; both routes end in the same helpers ([testRumble], the grant
- * intents, `nativePadAudioSelfTest`), so the support answer cannot drift between interfaces.
- * Runs on the main thread (the command drain lives there); results ride [SkiaConsole.notice].
- */
-/**
  * Is [code] a key only a controller sends? The pad route claims those and nothing else, so a
  * keyboard whose device also advertises `SOURCE_GAMEPAD` keeps its typing. BACK counts: a pad
  * with no Select scancode delivers Select as `KEYCODE_BACK`, and the console's Back is the
@@ -475,6 +479,14 @@ fun SkiaConsoleShell(
 internal fun padShaped(code: Int): Boolean =
     KeyEvent.isGamepadButton(code) || code == KeyEvent.KEYCODE_BACK
 
+/**
+ * A `ConsoleCmd::PadAction` from the console's Connected-controllers screen — the handful of
+ * things only the platform can do: a rumble pulse on the real [InputDevice], the USB/Bluetooth
+ * grant dialogs, the DualSense pad-audio self test. The touch Controllers screen keeps its own
+ * buttons for the same actions; both routes end in the same helpers ([testRumble], the grant
+ * intents, `nativePadAudioSelfTest`), so the support answer cannot drift between interfaces.
+ * Runs on the main thread, where every console command runs; results ride [SkiaConsole.notice].
+ */
 private fun padAction(activity: MainActivity?, action: String, padKey: String) {
     if (activity == null) return
     val settings = SettingsStore(activity).load()
@@ -490,11 +502,11 @@ private fun padAction(activity: MainActivity?, action: String, padKey: String) {
                     .firstOrNull { "${it.vendorId}:${it.productId}:${it.name}" == padKey }
                     ?.let { testRumble(it, deviceBodyVibrator(activity)) } == true
             }
-            if (!pulsed) SkiaConsole.notice("No motor answered.")
+            if (!pulsed) SkiaConsole.notice(activity.getString(R.string.android_pad_no_motor))
         }
         "sc2_bluetooth" -> when {
             Sc2BleLink.permissionGranted(activity) ->
-                SkiaConsole.notice("Bluetooth access is already granted.")
+                SkiaConsole.notice(activity.getString(R.string.android_pad_bt_already))
             // The system dialog pauses the activity; onResume re-probes and engages the capture,
             // the same way the menu-time auto-ask completes.
             else -> Sc2BleLink.CONNECT_PERMISSION?.let {
@@ -509,11 +521,9 @@ private fun padAction(activity: MainActivity?, action: String, padKey: String) {
             }
             when {
                 !settings.dsCapture ->
-                    SkiaConsole.notice(
-                        "Enable \"DualSense / DualShock passthrough (USB)\" in Settings first.",
-                    )
-                dev == null -> SkiaConsole.notice("No wired DualSense or DualShock 4 detected.")
-                usb.hasPermission(dev) -> SkiaConsole.notice("USB access is already granted.")
+                    SkiaConsole.notice(activity.getString(R.string.android_pad_ds_enable_passthrough))
+                dev == null -> SkiaConsole.notice(activity.getString(R.string.android_pad_ds_none))
+                usb.hasPermission(dev) -> SkiaConsole.notice(activity.getString(R.string.android_pad_usb_already))
                 else -> usb.requestPermission(
                     dev,
                     PendingIntent.getBroadcast(
@@ -530,10 +540,10 @@ private fun padAction(activity: MainActivity?, action: String, padKey: String) {
                 it.vendorId == DsDevice.VID_SONY && it.productId in DsDevice.USB_PIDS
             }
             when {
-                dev == null -> SkiaConsole.notice("No wired DualSense detected.")
+                dev == null -> SkiaConsole.notice(activity.getString(R.string.android_pad_dualsense_none))
                 DsDevice.modelFor(dev.productId) == DsDevice.Model.DUALSHOCK4 ->
-                    SkiaConsole.notice("The DualShock 4 has no haptics audio device.")
-                !usb.hasPermission(dev) -> SkiaConsole.notice("Grant USB access first.")
+                    SkiaConsole.notice(activity.getString(R.string.android_pad_ds4_no_haptics))
+                !usb.hasPermission(dev) -> SkiaConsole.notice(activity.getString(R.string.android_pad_grant_usb_first))
                 else -> Thread({
                     // Its OWN connection: the renderer's descriptor must never be shared with
                     // another transfer engine, and that applies to this test as much as to the
@@ -544,10 +554,10 @@ private fun padAction(activity: MainActivity?, action: String, padKey: String) {
                     conn?.close()
                     SkiaConsole.notice(
                         when {
-                            r > 0 -> "Haptics test passed — $r frames to the pad."
-                            r == -1 -> "Couldn't open the pad's haptics — the pad still works normally"
-                            r == -2 -> "The audio stream stopped part-way."
-                            else -> "The stream opened but no audio reached the pad."
+                            r > 0 -> activity.resources.getQuantityString(R.plurals.android_pad_haptics_passed, r, r)
+                            r == -1 -> activity.getString(R.string.android_pad_haptics_open_failed)
+                            r == -2 -> activity.getString(R.string.android_pad_haptics_stopped)
+                            else -> activity.getString(R.string.android_pad_haptics_silent)
                         },
                     )
                 }, "pf-pad-selftest-console").start()
@@ -561,9 +571,9 @@ private const val SC2_PAD_KEY = "sc2:"
 
 /**
  * The Steam Controller 2 as a pad row, when it has no [android.view.InputDevice] of its own:
- * capture detaches the kernel node, and a USB one awaiting its grant never had one. Without the
- * row the console's chip reads "TV remote" while the pad is driving it. Probed through
- * [Sc2Capture] — USB first, then a bonded BLE controller — so the console and the touch
+ * a USB capture detaches the kernel driver, and a USB one awaiting its grant never had one.
+ * Without the row the console's chip reads "TV remote" while the pad is driving it. Probed
+ * through [Sc2Capture] — USB first, then a bonded BLE controller — so the console and the touch
  * Controllers screen cannot disagree about which pads exist.
  */
 private fun sc2Extras(activity: MainActivity?): List<ConsoleJson.ExtraPad> {
@@ -591,7 +601,7 @@ private fun sc2Extras(activity: MainActivity?): List<ConsoleJson.ExtraPad> {
                 else -> Gamepad.PREF_STEAMCONTROLLER2
             },
             detail = dev?.let { "%04X:%04X · usb".format(it.vendorId, it.productId) }
-                ?: if (onBle) "bluetooth" else "captured",
+                ?: if (onBle) "bluetooth" else activity.getString(R.string.android_pad_detail_captured),
             forwarded = captured,
             // Only a live capture owns the HID output the buzz rides; an ungranted pad has no link.
             rumble = captured,

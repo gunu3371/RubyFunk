@@ -10,7 +10,7 @@
 //! the path. `PUNKTFUNK_LIBRARY_ART_ROOTS` replaces the default roots; the store is a root on
 //! top of whatever they are, and its files are named `sha256(url)`, so no plugin string chooses
 //! a path inside it. A URL the fetch refuses keeps a marker and stays in the catalog verbatim
-//! for the client to fetch itself, as before the store existed.
+//! for the client to fetch itself.
 
 use super::*;
 
@@ -25,7 +25,7 @@ use self::posix as plat;
 
 /// 16 MiB. A cover never approaches it; the ceiling is what bounds host memory on a disk read
 /// and on a fetch.
-const MAX_ART_BYTES: u64 = 16 * 1024 * 1024;
+pub(crate) const MAX_ART_BYTES: u64 = 16 * 1024 * 1024;
 
 /// A stored cover is revalidated no more often than this, whatever the CDN's `max-age` says:
 /// revalidation is a network round trip on a client's request path.
@@ -46,8 +46,9 @@ enum Fetch {
     Refused,
 }
 
-/// Fetch one cover. `data:` decodes inline; `http(s)` streams at most [`MAX_ART_BYTES`] and
-/// accepts a declared image on 200 only. Sniffing decides the stored type; `etag` makes it
+/// Fetch one cover. `data:` decodes inline; `http(s)` is parsed as a browser parses an `<img>`
+/// source (a raw space becomes `%20`), reads at most [`MAX_ART_BYTES`] decoded and accepts a
+/// declared image on 200 only. Sniffing decides the stored type; `etag` makes it
 /// conditional. Redirects are refused so an artwork URL cannot aim the host at an internal
 /// endpoint. Logs carry only the origin: userinfo, paths and queries can hold CDN credentials.
 /// Blocking (`ureq`) — call off the async runtime.
@@ -78,6 +79,10 @@ fn fetch_art(url: &str, etag: Option<&str>) -> Fetch {
     if !(url.starts_with("http://") || url.starts_with("https://")) {
         return Fetch::Refused;
     }
+    // A URL with no request form is a bad URL, not an unreachable CDN: refuse it, never retry it.
+    let Ok(request_url) = url::Url::parse(url) else {
+        return Fetch::Refused;
+    };
     let log_url = crate::hooks::webhook_origin(url);
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .timeout_global(Some(std::time::Duration::from_secs(10)))
@@ -86,7 +91,7 @@ fn fetch_art(url: &str, etag: Option<&str>) -> Fetch {
         .http_status_as_error(false)
         .build()
         .into();
-    let mut req = agent.get(url);
+    let mut req = agent.get(request_url.as_str());
     if let Some(tag) = etag {
         req = req.header("If-None-Match", tag);
     }
@@ -134,12 +139,7 @@ fn fetch_art(url: &str, etag: Option<&str>) -> Fetch {
         tracing::debug!(url = %log_url, ctype = %declared, "art store: refusing a cover that is not an image");
         return Fetch::Refused;
     }
-    match resp
-        .body_mut()
-        .with_config()
-        .limit(MAX_ART_BYTES)
-        .read_to_vec()
-    {
+    match pf_update_check::feed::read_capped(&mut resp, MAX_ART_BYTES) {
         Ok(bytes) => match sniff_image_type(&bytes) {
             Some(ctype) => Fetch::Fresh {
                 bytes,
@@ -241,12 +241,12 @@ fn percent_decode(s: &str) -> String {
 ///
 /// The proxy runs in the host process (LocalSystem on Windows) and the plugin lane supplies the
 /// path, so a missing root would make "serve this cover" equal "read any file as SYSTEM". Default
-/// is the users base — `%PUBLIC%`'s parent, because SYSTEM's `%USERPROFILE%` is
-/// `…\config\systemprofile` and is not where launchers live — plus [`steam_art_roots`] and
-/// [`super::launch::playnite_art_roots`] (a portable Playnite keeps covers beside the exe).
-/// `PUNKTFUNK_LIBRARY_ART_ROOTS` (`;`-separated) replaces the whole default. [`art_store_dir`]
-/// is a root on top of either: its files are named `sha256(url)`, so nothing a plugin publishes
-/// picks a path inside it.
+/// is the [`users_base`] — SYSTEM's `%USERPROFILE%` is `…\config\systemprofile` and is not where
+/// launchers live — plus the platform's `extra_roots`: on Windows Steam's install and a portable
+/// Playnite (covers beside the exe), elsewhere `$HOME` and the system icon dirs.
+/// `PUNKTFUNK_LIBRARY_ART_ROOTS` (a `PATH`-style list) replaces the whole default.
+/// [`art_store_dir`] is a root on top of either: its files are named `sha256(url)`, so nothing a
+/// plugin publishes picks a path inside it.
 fn art_roots() -> Vec<PathBuf> {
     if let Some(configured) = std::env::var_os("PUNKTFUNK_LIBRARY_ART_ROOTS") {
         let mut roots: Vec<PathBuf> = std::env::split_paths(&configured)
@@ -255,33 +255,34 @@ fn art_roots() -> Vec<PathBuf> {
         roots.push(art_store_dir());
         return roots;
     }
-    let mut roots = Vec::new();
-    // `%PUBLIC%` is `C:\Users\Public` on every supported Windows; its parent is the users base.
-    if let Some(public) = std::env::var_os("PUBLIC") {
-        if let Some(base) = PathBuf::from(public).parent() {
-            roots.push(base.to_path_buf());
-        }
-    }
-    if roots.is_empty() {
-        if let Some(drive) = std::env::var_os("SystemDrive") {
-            roots.push(PathBuf::from(drive).join("Users"));
-        }
-    }
+    let mut roots: Vec<PathBuf> = users_base().into_iter().collect();
     roots.extend(plat::extra_roots());
     roots.push(art_store_dir());
     roots
 }
 
+/// The Windows users base: `%PUBLIC%`'s parent (`C:\Users\Public` on every supported Windows),
+/// else `%SystemDrive%\Users`, which a seat host's environment falls back to. `None` off Windows.
+pub(crate) fn users_base() -> Option<PathBuf> {
+    if let Some(base) =
+        std::env::var_os("PUBLIC").and_then(|p| Path::new(&p).parent().map(Path::to_path_buf))
+    {
+        return Some(base);
+    }
+    // Not `PathBuf::from("C:").join("Users")`: that is the drive-relative `C:Users`.
+    std::env::var_os("SystemDrive")
+        .map(|drive| PathBuf::from(format!(r"{}\Users", drive.to_string_lossy())))
+}
+
 /// Canonicalize first so a junction out of the root is resolved before the containment test.
 /// The config-dir exclusion is unconditional even if `PUNKTFUNK_LIBRARY_ART_ROOTS` names it.
 fn art_path_is_confined(path: &Path) -> bool {
-    // Refuse UNC before touching the filesystem: `canonicalize` would itself coerce the host's
-    // machine account into outbound SMB. Any two leading separators — `\\`, `//`, mixed — count;
-    // a bare `starts_with(r"\\")` missed the forms Windows accepts equally.
+    // Refuse a share or a device spelling (`\??\UNC\…`) before touching the filesystem:
+    // `canonicalize` would itself coerce the host's machine account into outbound SMB.
     let lossy = path.to_string_lossy();
-    let bytes = lossy.as_bytes();
-    let is_sep = |c: u8| c == b'\\' || c == b'/';
-    if bytes.len() >= 2 && is_sep(bytes[0]) && is_sep(bytes[1]) {
+    if crate::plugins::netpath::device_path(&lossy)
+        || !crate::plugins::manifest::on_local_disk(path)
+    {
         return false;
     }
     let Ok(real) = path.canonicalize() else {
@@ -291,7 +292,8 @@ fn art_path_is_confined(path: &Path) -> bool {
 }
 
 /// Containment half of [`art_path_is_confined`] on an already-resolved path (`canonicalize` or
-/// [`final_path_of`]). The read path must judge the object it opened, not the path it was asked.
+/// [`crate::hostsys::files::final_path_of`]). The read path must judge the object it opened,
+/// not the path it was asked.
 /// Both config dirs are refused: this host's, and on a seat the box's, which holds its secrets.
 fn resolved_art_path_is_confined(real: &Path) -> bool {
     for config in [pf_paths::config_dir(), pf_paths::seat::library_dir()] {
@@ -381,7 +383,7 @@ pub fn validate_art_paths(art: &Artwork) -> Result<(), String> {
         ("header", &art.header),
     ] {
         let Some(v) = value.as_deref() else { continue };
-        if is_local_art_path(v) && !art_path_is_servable(v) {
+        if is_local_art_path(v) && !seat_may_serve(v) {
             return Err(format!(
                 "art.{field}: local art must be an image file (jpg/png/webp/gif/bmp/ico/tga) inside \
                  an allowed art root — set PUNKTFUNK_LIBRARY_ART_ROOTS if the library lives \
@@ -408,7 +410,7 @@ pub fn sanitize_art_paths(art: &mut Artwork) -> Vec<(&'static str, String)> {
     ] {
         let unservable = value
             .as_deref()
-            .is_some_and(|v| is_local_art_path(v) && !art_path_is_servable(v));
+            .is_some_and(|v| is_local_art_path(v) && !seat_may_serve(v));
         if unservable {
             if let Some(v) = value.take() {
                 dropped.push((field, v));
@@ -443,7 +445,7 @@ pub fn local_art_bytes(path: &str) -> Option<(Vec<u8>, String)> {
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::custom_flags(&mut open, libc::O_NONBLOCK);
     let mut f = open.open(p).ok()?;
-    let real = plat::final_path_of(&f)?;
+    let real = crate::hostsys::files::final_path_of(&f)?;
     // The extension was the requested path's; a symlink named `.tga` can point anywhere.
     if !has_image_extension(&real) || !resolved_art_path_is_confined(&real) {
         tracing::debug!(
@@ -462,6 +464,13 @@ pub fn local_art_bytes(path: &str) -> Option<(Vec<u8>, String)> {
         .take(MAX_ART_BYTES + 1)
         .read_to_end(&mut bytes)
         .ok()?;
+    checked_art(bytes)
+}
+
+/// `bytes` as a cover this host may serve, typed by what they are: what another account's host
+/// answered is held to the same check as a file here. `None` for no image or past
+/// [`MAX_ART_BYTES`].
+pub(crate) fn checked_art(bytes: Vec<u8>) -> Option<(Vec<u8>, String)> {
     if bytes.is_empty() || bytes.len() as u64 > MAX_ART_BYTES {
         return None;
     }
@@ -547,10 +556,39 @@ fn art_refused_path(dir: &Path, key: &str) -> PathBuf {
     dir.join(format!("{key}.refused"))
 }
 
-/// True once a fetch refused this URL. [`proxy_art`] then leaves it in the catalog verbatim, so
-/// the client fetches it itself exactly as it did before the store existed.
-fn remote_art_refused(url: &str) -> bool {
-    art_refused_path(&art_store_dir(), &art_key(url)).exists()
+/// The [`art_key`]s of the store's `.refused` markers, for [`proxy_art`], which runs per listed
+/// row. One `read_dir` per [`REFUSED_REREAD`]; a marker this process writes or evicts drops the
+/// set at once. A marker another process deletes leaves the set at the next read.
+fn refused_keys() -> std::sync::Arc<HashSet<String>> {
+    let dir = art_store_dir();
+    let mut kept = REFUSED.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((.., keys)) = kept
+        .as_ref()
+        .filter(|(at_dir, at, _)| *at_dir == dir && at.elapsed() < REFUSED_REREAD)
+    {
+        return keys.clone();
+    }
+    let keys: HashSet<String> = std::fs::read_dir(&dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| Some(e.file_name().to_str()?.strip_suffix(".refused")?.to_owned()))
+        .collect();
+    let keys = std::sync::Arc::new(keys);
+    *kept = Some((dir, std::time::Instant::now(), keys.clone()));
+    keys
+}
+
+/// The kept [`refused_keys`]: the store it was read from, when, and the keys.
+type RefusedKeys = Option<(PathBuf, std::time::Instant, std::sync::Arc<HashSet<String>>)>;
+static REFUSED: std::sync::Mutex<RefusedKeys> = std::sync::Mutex::new(None);
+
+/// 60 s: how long a `library art --clear` from another process can leave a URL verbatim.
+const REFUSED_REREAD: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Drop the kept [`refused_keys`] after this process adds or deletes a marker.
+fn forget_refused_keys() {
+    *REFUSED.lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
 
 /// Fresh until the CDN's `max-age`, and never for less than [`ART_REVALIDATE_S`]. A `data:`
@@ -578,9 +616,12 @@ fn write_art_meta(dir: &Path, key: &str, meta: &ArtMeta) {
     }
 }
 
-/// Store one fetched cover: the blob, the meta beside it, then the size cap. The blob lands
+/// Store one fetched cover: the blob, the meta beside it, then the size cap (checked as the
+/// stored bytes pile up, so the store can pass the cap by an eighth of it). The blob lands
 /// through a rename, so a half-written cover is never served.
 fn write_art(dir: &Path, key: &str, bytes: &[u8], meta: &ArtMeta) {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static UNSWEPT: AtomicU64 = AtomicU64::new(u64::MAX);
     let Some(ext) = art_ext(&meta.ctype) else {
         return;
     };
@@ -595,7 +636,16 @@ fn write_art(dir: &Path, key: &str, bytes: &[u8], meta: &ArtMeta) {
         return;
     }
     write_art_meta(dir, key, meta);
-    evict_art_store(dir);
+    // The pass stats every file, so one per cover would make filling the store quadratic. It
+    // runs once an eighth of the cap has been stored since the last pass, and on the first store.
+    let added = bytes.len() as u64;
+    let before = UNSWEPT
+        .fetch_update(Relaxed, Relaxed, |n| Some(n.saturating_add(added)))
+        .unwrap_or_else(|n| n);
+    if before.saturating_add(added) >= art_store_cap() / 8 {
+        UNSWEPT.store(0, Relaxed);
+        evict_art_store(dir);
+    }
 }
 
 /// Hold the store under [`art_store_cap`], oldest file first. Dropping a blob and leaving its
@@ -628,6 +678,7 @@ fn evict_art_store(dir: &Path) {
             total = total.saturating_sub(len);
         }
     }
+    forget_refused_keys();
 }
 
 /// Delete every stored cover and every refusal marker; the next request for one fetches it
@@ -648,6 +699,7 @@ pub fn clear_art_store() -> Result<(usize, u64)> {
         files += 1;
         bytes += meta.len();
     }
+    forget_refused_keys();
     Ok((files, bytes))
 }
 
@@ -706,6 +758,7 @@ fn stored_remote_art(url: &str) -> Option<(Vec<u8>, String)> {
                 if matches!(other, Fetch::Refused) {
                     let _ = std::fs::create_dir_all(&dir);
                     let _ = std::fs::File::create(art_refused_path(&dir, &key));
+                    forget_refused_keys();
                 }
                 None
             }
@@ -715,10 +768,22 @@ fn stored_remote_art(url: &str) -> Option<(Vec<u8>, String)> {
 
 /// Bytes for one art value: a confined local file, or a remote URL the host stores on first
 /// use. The two shapes [`proxy_art`] advertises and no other, so what the catalog points at is
-/// what this resolves. Blocking — call off the async runtime.
+/// what this resolves. A local file is read with the seat account's rights alone on a Windows
+/// seat host ([`crate::plugins::as_seat_account`]); the store is this host's own. Blocking —
+/// call off the async runtime.
 pub(crate) fn resolve_art_bytes(v: &str) -> Option<(Vec<u8>, String)> {
+    resolve_art_as(v, |read| {
+        crate::plugins::as_seat_account(read).ok().flatten()
+    })
+}
+
+/// [`resolve_art_bytes`] with `as_seat` running a local read.
+fn resolve_art_as(
+    v: &str,
+    as_seat: impl FnOnce(&dyn Fn() -> Option<(Vec<u8>, String)>) -> Option<(Vec<u8>, String)>,
+) -> Option<(Vec<u8>, String)> {
     if is_local_art_path(v) {
-        local_art_bytes(v)
+        as_seat(&|| local_art_bytes(v))
     } else if is_remote_art_url(v) {
         stored_remote_art(v)
     } else {
@@ -726,22 +791,38 @@ pub(crate) fn resolve_art_bytes(v: &str) -> Option<(Vec<u8>, String)> {
     }
 }
 
+/// [`art_path_is_servable`] as [`resolve_art_bytes`] reads: a catalog keeps no path the seat's
+/// account couldn't serve.
+fn seat_may_serve(v: &str) -> bool {
+    crate::plugins::as_seat_account(|| art_path_is_servable(v)).unwrap_or(false)
+}
+
 /// Advertise the host's art proxy for every cover it can serve on `GET /library`: a local path
 /// (a client cannot reach `C:\…`) and a remote URL (the host stores it once, for all of them).
 /// A URL a fetch already refused stays verbatim so the client can still try it, and an
 /// already-proxied path is left alone.
 ///
-/// Each path carries `?v=`, the head of the source value's own hash. Without it the path stayed
-/// the same when the operator pointed an entry at a different cover, and nothing in front of the
-/// host — a browser holding `max-age`, a client's disk cache keyed by URL — ever asked again. It
-/// costs no I/O and moves exactly when the source does; the same source serving new bytes is
-/// still the ETag's job.
+/// Each path carries `?v=`, the head of the source value's own hash, so pointing an entry at a
+/// different cover moves the path and every cache in front of the host — a browser holding
+/// `max-age`, a client's disk cache keyed by URL — asks again. It costs no I/O and moves exactly
+/// when the source does; the same source serving new bytes is still the ETag's job. A remote
+/// URL is hashed once, for both its refusal marker and its `?v=`, and only a row with one reads
+/// the kept refusal set.
 pub fn proxy_art(id: &str, art: &mut Artwork) {
+    let refused = std::cell::OnceCell::new();
+    let version = |v: &str| {
+        if is_local_art_path(v) {
+            return Some(art_version(v));
+        }
+        let key = is_remote_art_url(v).then(|| art_key(v))?;
+        let refused = refused.get_or_init(refused_keys);
+        (!refused.contains(&key)).then(|| key[..16].to_owned())
+    };
     let rw = |field: &mut Option<String>, kind: &str| {
         let proxied = field
             .as_deref()
-            .filter(|v| is_local_art_path(v) || (is_remote_art_url(v) && !remote_art_refused(v)))
-            .map(|v| format!("/api/v1/library/art/{id}/{kind}?v={}", &art_key(v)[..16]));
+            .and_then(version)
+            .map(|v| format!("/api/v1/library/art/{id}/{kind}?v={v}"));
         if let Some(path) = proxied {
             *field = Some(path);
         }
@@ -752,11 +833,16 @@ pub fn proxy_art(id: &str, art: &mut Artwork) {
     rw(&mut art.header, "header");
 }
 
+/// The `?v=` [`proxy_art`] gives the art value `v`: the head of its hash.
+pub(crate) fn art_version(v: &str) -> String {
+    art_key(v)[..16].to_owned()
+}
+
 /// Best box-art for a library id, for GameStream `/appasset` (Moonlight fetches covers from the
 /// host, not the CDN). Blocking — call off the async runtime.
 #[cfg_attr(not(feature = "gamestream"), allow(dead_code, reason = "compat plane"))]
 pub fn fetch_box_art(id: &str) -> Option<(Vec<u8>, String)> {
-    let art = merged_art(id)?;
+    let art = merged_art(&View::here(), id)?;
     [
         ArtKind::Portrait,
         ArtKind::Header,
@@ -806,6 +892,32 @@ mod tests {
             fetch_art("data:image/png;base64,", None),
             Fetch::Refused
         ));
+        assert!(matches!(fetch_art("https://", None), Fetch::Refused));
+    }
+
+    /// RomM stamps its covers `?ts=2026-11-06 14:47:04`. A browser sends the space as `%20`;
+    /// the store does too, or every such cover 404s.
+    #[test]
+    fn a_cover_url_with_a_raw_space_is_fetched_as_a_browser_would() {
+        let store = tempfile::tempdir().expect("temp store");
+        let _env = store_in(store.path());
+        let (base, seen, server) = stub_cdn(vec![png_response()]);
+        let url = format!("{base}?ts=2026-11-06 14:47:04");
+
+        assert_eq!(
+            stored_remote_art(&url).expect("the space is encoded").0,
+            PNG
+        );
+        server.join().expect("the stub answered one request");
+        let head = seen.lock().unwrap_or_else(|e| e.into_inner())[0].clone();
+        assert!(
+            head.starts_with("GET /cover.png?ts=2026-11-06%2014:47:04 "),
+            "{head}"
+        );
+        assert!(store
+            .path()
+            .join(format!("{}.png", art_key(&url)))
+            .is_file());
     }
 
     /// Exclusions are the load-bearing half: two `/`-leading shapes are emitted by the host
@@ -881,6 +993,27 @@ mod tests {
             art.header.as_deref(),
             Some("/api/v1/library/art/custom:x/header")
         );
+    }
+
+    /// The console computes the same `?v=` to mark which offered image a slot shows.
+    #[test]
+    fn shared_art_version_vectors_hold() {
+        let store = tempfile::tempdir().expect("temp store");
+        let _env = store_in(store.path());
+        let raw = include_str!("../../../../../clients/shared/library-id-vectors.json");
+        let v: serde_json::Value = serde_json::from_str(raw).expect("vectors parse");
+        for c in v["art_versions"].as_array().expect("case list") {
+            let mut art = Artwork {
+                portrait: c["url"].as_str().map(str::to_owned),
+                ..Artwork::default()
+            };
+            proxy_art("steam:570", &mut art);
+            let want = format!(
+                "/api/v1/library/art/steam:570/portrait?v={}",
+                c["v"].as_str().expect("version")
+            );
+            assert_eq!(art.portrait.as_deref(), Some(want.as_str()));
+        }
     }
 
     /// The whole point of the version tag: point the entry at a different cover and every cache
@@ -980,6 +1113,8 @@ mod tests {
                 // them while they change.
                 unsafe { write_env(key, value.map(|p| p.as_os_str())) };
             }
+            #[cfg(windows)]
+            plat::forget_extra_roots();
             Self { _lock, saved }
         }
     }
@@ -990,6 +1125,8 @@ mod tests {
                 // SAFETY: still under `_lock`, which outlives this loop — same argument as `set`.
                 unsafe { write_env(key, value.as_deref()) };
             }
+            #[cfg(windows)]
+            plat::forget_extra_roots();
         }
     }
 
@@ -1009,6 +1146,33 @@ mod tests {
 
     fn confine_art_to(dir: &Path) -> ArtRootsEnv {
         ArtRootsEnv::set(&[("PUNKTFUNK_LIBRARY_ART_ROOTS", Some(dir))])
+    }
+
+    /// A seat host's environment has `SystemDrive` and no `PUBLIC`: its base is still rooted.
+    #[test]
+    fn the_users_base_without_public_is_rooted() {
+        let _env = ArtRootsEnv::set(&[("PUBLIC", None), ("SystemDrive", Some(Path::new("C:")))]);
+        assert_eq!(users_base(), Some(PathBuf::from(r"C:\Users")));
+    }
+
+    /// A local cover is read through the seat's hand alone, so a Windows seat host serves what the
+    /// seat's account reads: its refusal is no cover, whatever this host could read.
+    #[test]
+    fn a_local_cover_is_read_through_the_seat_s_hand() {
+        let dir = std::env::temp_dir().join(format!("pf-art-seat-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let _env = confine_art_to(&dir);
+        let cover = dir.join("cover.png");
+        std::fs::write(&cover, PNG).unwrap();
+        let mut asked = 0;
+        let served = resolve_art_as(cover.to_str().unwrap(), |read| {
+            asked += 1;
+            read()
+        });
+        assert_eq!(served.expect("the seat reads its cover").0, PNG);
+        assert_eq!(asked, 1);
+        assert!(resolve_art_as(&file_url(&cover), |_| None).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Confinement, extension, and content sniff are all load-bearing: the proxy reads in the
@@ -1083,8 +1247,10 @@ mod tests {
             "percent-encoded traversal must be refused"
         );
 
-        // UNC is refused before any filesystem hit (outbound SMB auth coercion).
-        assert!(!art_path_is_servable(r"\\attacker\share\a.png"));
+        // A share is refused before any filesystem hit (outbound SMB auth coercion).
+        for share in [r"\\attacker\share\a.png", r"\??\UNC\attacker\share\a.png"] {
+            assert!(!art_path_is_servable(share), "{share}");
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&outside);
@@ -1402,6 +1568,32 @@ mod tests {
             Some(url.as_str()),
             "a refused cover stays the client's own fetch"
         );
+    }
+
+    /// A list read after a refusal keeps the URL verbatim, and one after a cleared store proxies
+    /// it again: the kept refusal set follows the markers this process writes and deletes.
+    #[test]
+    fn a_refusal_shows_in_the_next_list_until_the_store_is_cleared() {
+        let store = tempfile::tempdir().expect("temp store");
+        let _env = store_in(store.path());
+        let (url, _seen, _server) = stub_cdn(vec![http_response(
+            "200 OK",
+            "Content-Type: text/html\r\n",
+            b"<html>not a cover</html>",
+        )]);
+        let listed = || {
+            let mut art = Artwork {
+                portrait: Some(url.clone()),
+                ..Default::default()
+            };
+            proxy_art("custom:abc", &mut art);
+            art.portrait.expect("a portrait")
+        };
+        assert_ne!(listed(), url, "a URL nothing refused is proxied");
+        assert!(stored_remote_art(&url).is_none());
+        assert_eq!(listed(), url, "a refused URL stays verbatim");
+        clear_art_store().expect("clear the store");
+        assert_ne!(listed(), url, "a cleared refusal is proxied again");
     }
 
     #[test]

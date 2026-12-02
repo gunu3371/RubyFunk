@@ -1,10 +1,14 @@
-//! The fused convert on the bridge's device: the compositor's dmabuf sampled as an image
-//! (any modifier), the cursor blended, the NVENC input slot written — one dispatch per
-//! frame, no staging. The slot is the host's OPAQUE_FD memory NVENC registered
-//! (`vkslot.rs`), imported here once per slot; the dmabuf image is cached per fd.
+//! The fused convert on the bridge's device: the compositor's dmabuf read once, the cursor
+//! blended, the NVENC input slot written — one dispatch per frame, no staging. The slot is
+//! the host's OPAQUE_FD memory NVENC registered (`vkslot.rs`), imported here once per slot;
+//! the dmabuf image is cached per fd.
+//!
+//! A tiled dmabuf is sampled as an image. A LINEAR one is read as words at its own offset and
+//! stride ([`linear_words`]): NVIDIA reads a LINEAR image at a row pitch of its own, so a
+//! 1690-wide frame at 6760 bytes shears as an image.
 //!
 //! ```text
-//!   dmabuf fd ──DRM-modifier image──▶ texelFetch ─┐
+//!   dmabuf fd ──DRM-modifier image──▶ texelFetch ─┐   (LINEAR: imported buffer ──▶ words)
 //!   cursor RGBA8 (host-visible SSBO) ─────────────┼─▶ convert_img.comp ─▶ slot SSBO ─▶ NVENC
 //!   host slot OPAQUE_FD ──imported VkBuffer ──────┘
 //! ```
@@ -24,13 +28,30 @@ use std::collections::HashMap;
 use std::os::fd::{AsRawFd, BorrowedFd, IntoRawFd, OwnedFd};
 
 const CONVERT_SPV: &[u8] = include_bytes!("../convert_img.spv");
-/// Push constants of `convert_img.comp`: nine 32-bit words.
-const PUSH_BYTES: u32 = 36;
+/// Push constants of `convert_img.comp`: twelve 32-bit words.
+const PUSH_BYTES: u32 = 48;
 /// Cursor bitmaps larger than this (in bytes) are refused; 256² RGBA8 is the capture cap.
 const CURSOR_MAX_BYTES: u64 = 256 * 256 * 4;
-/// Passes in flight before a command buffer's reuse waits. The host holds at most two
-/// frames ahead of the encoder.
+/// Passes in flight before a command buffer's reuse waits. Each pass lands before the encoder
+/// submits the next, so that wait returns at once.
 const FRAMES: usize = 4;
+
+/// How `convert_img.comp` reads a LINEAR packed-RGB dmabuf as words: its `lin_fmt`, the first
+/// pixel's word, and the row stride in words. `None` samples the image: a tiled buffer, a
+/// fourcc the shader does not unpack, a layout that is not word-aligned, or a stride short of
+/// a row.
+fn linear_words(s: &ConvertSrc) -> Option<(u32, u32, u32)> {
+    let fmt = match s.fourcc {
+        drm::XR24 | drm::AR24 => 1,
+        drm::XB24 | drm::AB24 => 2,
+        drm::XR30 | drm::AR30 => 3,
+        drm::XB30 | drm::AB30 => 4,
+        _ => return None,
+    };
+    let aligned = s.offset % 4 == 0 && s.stride % 4 == 0;
+    let fits = u64::from(s.stride) >= u64::from(s.width) * 4;
+    (s.modifier == 0 && aligned && fits).then_some((fmt, s.offset / 4, s.stride / 4))
+}
 
 struct SrcImage {
     alloc: VkImageAlloc,
@@ -85,9 +106,9 @@ pub(super) struct ConvertState {
 impl ConvertState {
     /// Every handle, CUDA-free; the caller has idled the device.
     pub(super) unsafe fn destroy(&mut self, d: &ash::Device, pool: vk::CommandPool) {
-        // SAFETY: raw Vulkan on this bridge's own device: every info struct is a local that
-        // outlives the call, each fallible step destroys what it created, and the fence wait
-        // retires the work before any handle it used is freed.
+        // SAFETY: raw Vulkan on this bridge's own device. The caller idled it (or, after a failed
+        // build, submitted nothing), so no pass uses these handles; each is destroyed once and
+        // `self` is not used again.
         unsafe {
             for (_, s) in self.srcs.drain() {
                 s.alloc.destroy(d);
@@ -115,13 +136,13 @@ impl ConvertState {
 }
 
 impl VkBridge {
-    /// Build the convert pipeline once. Needs the modifier-import extensions the device
-    /// advertised at bring-up; without them the convert lane is unavailable and the caller
-    /// falls back to the import path.
+    /// Build the convert pipeline once. Needs the modifier import and timeline export the
+    /// device advertised at bring-up; without them the convert lane is unavailable and the
+    /// caller falls back to the import path.
     unsafe fn ensure_convert(&mut self) -> Result<()> {
         // SAFETY: raw Vulkan on this bridge's own device: every info struct is a local that
-        // outlives the call, each fallible step destroys what it created, and the fence wait
-        // retires the work before any handle it used is freed.
+        // outlives the call. A failed build is destroyed whole by `ConvertState::destroy`; no
+        // pass has been submitted yet.
         unsafe {
             if self.conv.is_some() {
                 return Ok(());
@@ -173,8 +194,8 @@ impl VkBridge {
     /// per-frame sets, command buffers, timeline and sampler.
     unsafe fn build_convert(&self, st: &mut ConvertState) -> Result<()> {
         // SAFETY: raw Vulkan on this bridge's own device: every info struct is a local that
-        // outlives the call, each fallible step destroys what it created, and the fence wait
-        // retires the work before any handle it used is freed.
+        // outlives the call. Each handle lands in `st` as it is made, so the caller destroys a
+        // partial build.
         unsafe {
             let d = &self.device;
             let bindings = [
@@ -190,6 +211,11 @@ impl VkBridge {
                     .stage_flags(vk::ShaderStageFlags::COMPUTE),
                 vk::DescriptorSetLayoutBinding::default()
                     .binding(2)
+                    .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                    .descriptor_count(1)
+                    .stage_flags(vk::ShaderStageFlags::COMPUTE),
+                vk::DescriptorSetLayoutBinding::default()
+                    .binding(3)
                     .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
                     .descriptor_count(1)
                     .stage_flags(vk::ShaderStageFlags::COMPUTE),
@@ -239,7 +265,7 @@ impl VkBridge {
                     .descriptor_count(n),
                 vk::DescriptorPoolSize::default()
                     .ty(vk::DescriptorType::STORAGE_BUFFER)
-                    .descriptor_count(2 * n),
+                    .descriptor_count(3 * n),
             ];
             st.dpool = d
                 .create_descriptor_pool(
@@ -306,8 +332,8 @@ impl VkBridge {
     /// buffer. Replaces an earlier import under the same id. Takes the fd.
     pub fn register_slot(&mut self, id: u32, fd: OwnedFd, size: u64) -> Result<()> {
         // SAFETY: raw Vulkan on this bridge's own device: every info struct is a local that
-        // outlives the call, each fallible step destroys what it created, and the fence wait
-        // retires the work before any handle it used is freed.
+        // outlives the call, each fallible step destroys what it created, and `device_wait_idle`
+        // retires the work before a replaced import is freed.
         unsafe {
             self.ensure_convert()?;
             let d = &self.device;
@@ -375,9 +401,8 @@ impl VkBridge {
     /// Drop every slot import: the host rebuilt its ring.
     pub fn forget_slots(&mut self) {
         if let Some(st) = self.conv.as_mut() {
-            // SAFETY: raw Vulkan on this bridge's own device: every info struct is a local that
-            // outlives the call, each fallible step destroys what it created, and the fence wait
-            // retires the work before any handle it used is freed.
+            // SAFETY: raw Vulkan on this bridge's own device; `device_wait_idle` retires every
+            // submitted pass before an import is freed.
             unsafe {
                 let _ = self.device.device_wait_idle();
                 for (_, s) in st.slots.drain() {
@@ -389,9 +414,9 @@ impl VkBridge {
 
     /// Upload a straight-alpha RGBA8 cursor bitmap (tight rows). Kept until the next serial.
     pub fn set_cursor(&mut self, serial: u64, width: u32, height: u32, rgba: &[u8]) -> Result<()> {
-        // SAFETY: raw Vulkan on this bridge's own device: every info struct is a local that
-        // outlives the call, each fallible step destroys what it created, and the fence wait
-        // retires the work before any handle it used is freed.
+        // SAFETY: raw Vulkan on this bridge's own device. The copy reads `need` bytes of `rgba`
+        // (length checked first) into a buffer of at least `need`, after `quiesce_convert` retired
+        // every submitted pass.
         unsafe {
             self.ensure_convert()?;
             let need = u64::from(width) * u64::from(height) * 4;
@@ -458,8 +483,8 @@ impl VkBridge {
     /// was ever uploaded: the binding must point at a real buffer).
     unsafe fn ensure_cursor_capacity(&mut self, need: u64) -> Result<()> {
         // SAFETY: raw Vulkan on this bridge's own device: every info struct is a local that
-        // outlives the call, each fallible step destroys what it created, and the fence wait
-        // retires the work before any handle it used is freed.
+        // outlives the call, each fallible step destroys what it created, and `device_wait_idle`
+        // retires the work before the old buffer is freed.
         unsafe {
             let st = self.conv.as_mut().expect("convert state");
             if st.cursor.as_ref().is_some_and(|c| c.cap >= need) {
@@ -522,8 +547,8 @@ impl VkBridge {
     /// the pass samples one plane, and those take the plane copy.
     unsafe fn src_image(&mut self, s: &ConvertSrc) -> Result<(vk::Image, vk::ImageView, bool)> {
         // SAFETY: raw Vulkan on this bridge's own device: every info struct is a local that
-        // outlives the call, each fallible step destroys what it created, and the fence wait
-        // retires the work before any handle it used is freed.
+        // outlives the call, each fallible step destroys what it created, and `device_wait_idle`
+        // retires the work before a stale image is freed.
         unsafe {
             let shape = (s.fourcc, s.modifier, s.offset, s.stride, s.width, s.height);
             let st = self.conv.as_mut().expect("convert state");
@@ -588,9 +613,8 @@ impl VkBridge {
     pub fn forget_src_image(&mut self, fd: i32) {
         if let Some(st) = self.conv.as_mut() {
             if let Some(old) = st.srcs.remove(&fd) {
-                // SAFETY: raw Vulkan on this bridge's own device: every info struct is a local that
-                // outlives the call, each fallible step destroys what it created, and the fence wait
-                // retires the work before any handle it used is freed.
+                // SAFETY: raw Vulkan on this bridge's own device; `device_wait_idle` retires every
+                // submitted pass before the image is freed.
                 unsafe {
                     let _ = self.device.device_wait_idle();
                     old.alloc.destroy(&self.device);
@@ -610,8 +634,8 @@ impl VkBridge {
         cursor: Option<CursorRect>,
     ) -> Result<u64> {
         // SAFETY: raw Vulkan on this bridge's own device: every info struct is a local that
-        // outlives the call, each fallible step destroys what it created, and the fence wait
-        // retires the work before any handle it used is freed.
+        // outlives the call. `next_pass` waited this command buffer's last value, so it is
+        // re-recordable; the slot's size and the cursor rect's size are checked before the pass.
         unsafe {
             self.ensure_convert()?;
             if out.width == 0 || out.height == 0 || out.width > src.width || out.height > src.height
@@ -647,6 +671,25 @@ impl VkBridge {
             if self.conv.as_ref().expect("state").cursor.is_none() {
                 self.ensure_cursor_capacity(16)?;
             }
+            // A LINEAR source is read through its buffer import, checked against this frame's
+            // span: the cached import is not proof of it.
+            let lin = linear_words(src);
+            let lin_buffer = match lin {
+                Some(_) => {
+                    if !self.src_cache.contains_key(&src.fd) {
+                        let size = libc::lseek(src.fd, 0, libc::SEEK_END);
+                        ensure!(size > 0, "lseek(dmabuf)");
+                        self.import_src(src.fd, size as u64)?;
+                    }
+                    let s = &self.src_cache[&src.fd];
+                    let span = u64::from(src.offset)
+                        + u64::from(src.stride) * u64::from(src.height - 1)
+                        + u64::from(src.width) * 4;
+                    ensure!(s.size >= span, "dmabuf smaller than its {span}-byte frame");
+                    Some(s.buf.buffer)
+                }
+                None => None,
+            };
             let qf = self.qf;
             let (idx, cmd, dset, value) = self.next_pass()?;
             let d = &self.device;
@@ -672,6 +715,10 @@ impl VkBridge {
             let cur_info = [vk::DescriptorBufferInfo::default()
                 .buffer(cur.buf.buffer)
                 .range(vk::WHOLE_SIZE)];
+            // A sampled source leaves `lin` unread: any live buffer satisfies the binding.
+            let lin_info = [vk::DescriptorBufferInfo::default()
+                .buffer(lin_buffer.unwrap_or(cur.buf.buffer))
+                .range(vk::WHOLE_SIZE)];
             d.update_descriptor_sets(
                 &[
                     vk::WriteDescriptorSet::default()
@@ -689,6 +736,11 @@ impl VkBridge {
                         .dst_binding(2)
                         .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
                         .buffer_info(&cur_info),
+                    vk::WriteDescriptorSet::default()
+                        .dst_set(dset)
+                        .dst_binding(3)
+                        .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                        .buffer_info(&lin_info),
                 ],
                 &[],
             );
@@ -740,7 +792,8 @@ impl VkBridge {
                 Some(c) => (c.w, c.h, c.x, c.y),
                 None => (0, 0, 0, 0),
             };
-            let push: [u32; 9] = [
+            let (lin_fmt, lin_off_w, lin_pitch_w) = lin.unwrap_or((0, 0, 0));
+            let push: [u32; 12] = [
                 out.mode,
                 out.width,
                 out.height,
@@ -750,6 +803,9 @@ impl VkBridge {
                 ch,
                 cx as u32,
                 cy as u32,
+                lin_fmt,
+                lin_off_w,
+                lin_pitch_w,
             ];
             let bytes: Vec<u8> = push.iter().flat_map(|w| w.to_ne_bytes()).collect();
             d.cmd_push_constants(cmd, st.playout, vk::ShaderStageFlags::COMPUTE, 0, &bytes);
@@ -909,9 +965,9 @@ impl VkBridge {
 
 /// The copies that place a producer NV12 or P010 in a slot laid out as `out`: luma rows at the
 /// slot pitch, chroma rows from `pitch * plane_rows`. A plane whose stride already equals the slot
-/// pitch is one region; any other is a region per row. The last row copies only `width` bytes,
-/// so a tightly sized buffer is never read past its end. A frame and slot of different sizes
-/// (a resize in flight) copy their common top-left corner.
+/// pitch is one region; any other is a region per row. The last row copies only the row's own
+/// bytes, so a tightly sized buffer is never read past its end. A frame and slot of different
+/// sizes (a resize in flight) copy their common top-left corner.
 fn planar_regions(src: &ConvertSrc, out: &ConvertOut) -> Result<Vec<vk::BufferCopy>> {
     let (off1, stride1) = src
         .plane1
@@ -1026,6 +1082,32 @@ mod tests {
         assert_eq!(slot_bytes(&out(2)), 64 * 4 * 150);
         assert_eq!(slot_bytes(&out(3)), 64 * 4 * 50);
         assert_eq!(slot_bytes(&out(5)), 64 * 4 * 75);
+    }
+
+    /// A LINEAR packed frame is read as words at its own stride; a tiled one, a layout off a
+    /// word, or a stride short of a row is sampled.
+    #[test]
+    fn a_linear_source_is_read_as_words() {
+        let src = |modifier, offset, stride| ConvertSrc {
+            fd: -1,
+            fourcc: drm::XR24,
+            modifier,
+            offset,
+            stride,
+            width: 1690,
+            height: 1056,
+            plane1: None,
+        };
+        assert_eq!(linear_words(&src(0, 0, 6760)), Some((1, 0, 1690)));
+        assert_eq!(linear_words(&src(0, 64, 6912)), Some((1, 16, 1728)));
+        assert_eq!(linear_words(&src(0x0300_0000_0060_6010, 0, 6784)), None);
+        assert_eq!(linear_words(&src(0, 2, 6760)), None);
+        assert_eq!(linear_words(&src(0, 0, 6756)), None);
+        let ten_bit = ConvertSrc {
+            fourcc: drm::XB30,
+            ..src(0, 0, 6760)
+        };
+        assert_eq!(linear_words(&ten_bit), Some((4, 0, 1690)));
     }
 
     /// A producer NV12 lands at the slot's layout: one region per plane when the strides match

@@ -16,6 +16,13 @@ public extension PunktfunkInputEvent {
     static func mouseMove(dx: Int32, dy: Int32) -> PunktfunkInputEvent {
         make(PUNKTFUNK_INPUT_KIND_MOUSE_MOVE.rawValue, code: 0, x: dx, y: dy)
     }
+    /// A mouse's own counts: a host with a mouse of its own reports them there, under its
+    /// pointer speed and acceleration. The core stamps the capture time as it sends.
+    static func mouseCounts(dx: Int32, dy: Int32) -> PunktfunkInputEvent {
+        make(
+            PUNKTFUNK_INPUT_KIND_MOUSE_MOVE.rawValue, code: 0, x: dx, y: dy,
+            flags: UInt32(PUNKTFUNK_MOUSE_MOVE_COUNTS))
+    }
     /// Absolute cursor position in client-surface pixels of screen `screen`'s picture — the host
     /// places its cursor there (same letterbox mapping and `flags` surface-dims packing as the
     /// touch events). The desktop mouse model and the iPad pointer fallback send it; the surface
@@ -37,19 +44,10 @@ public extension PunktfunkInputEvent {
     static func key(_ vk: UInt32, down: Bool) -> PunktfunkInputEvent {
         make((down ? PUNKTFUNK_INPUT_KIND_KEY_DOWN : PUNKTFUNK_INPUT_KIND_KEY_UP).rawValue, code: vk, x: 0, y: 0)
     }
-    /// WHEEL_DELTA(120)-scaled; positive = up (vertical) / right (horizontal) — the
-    /// convention Moonlight/SDL use; the host maps onto the ei/wl axes. `precise` marks a
-    /// delta MEASURED off a trackpad or Magic Mouse rather than counted off a notched wheel,
-    /// so the host scrolls by that distance instead of expanding each detent into a full
-    /// scroll step (`SCROLL_FLAG_PRECISE`).
-    static func scroll(
-        _ delta: Int32, horizontal: Bool = false, precise: Bool = false
-    ) -> PunktfunkInputEvent {
-        make(
-            PUNKTFUNK_INPUT_KIND_MOUSE_SCROLL.rawValue, code: horizontal ? 1 : 0, x: delta, y: 0,
-            flags: precise ? UInt32(SCROLL_FLAG_PRECISE) : 0)
+    /// One Unicode scalar of committed text. Only toward a host with `HOST_CAP_TEXT_INPUT`.
+    static func text(_ scalar: Unicode.Scalar) -> PunktfunkInputEvent {
+        make(PUNKTFUNK_INPUT_KIND_TEXT_INPUT.rawValue, code: scalar.value, x: 0, y: 0)
     }
-
     /// Normalized scroll (`InputKind::Scroll`): `delta` is signed Q24.8 in `source`'s unit —
     /// v120 for `WHEEL`/`UNKNOWN`, DIP for the rest — `axis` 0=vertical/1=horizontal.
     /// A host without `HOST_CAP2_SCROLL` gets one `MouseScroll` conversion at the core's
@@ -67,12 +65,12 @@ public extension PunktfunkInputEvent {
     }
 
     // Gamepad (wire contract in punktfunk_core::input::gamepad): one transition per event,
-    // `pad` = controller index, accumulated host-side into a virtual Xbox 360 or DualSense
-    // pad (the session's negotiated `GamepadType`).
+    // `pad` = controller index, accumulated host-side into a virtual pad of the kind
+    // `gamepadArrival` declared, else the session's negotiated `GamepadType`.
 
     /// `button` is a GameStream buttonFlags bit (A=0x1000 B=0x2000 X=0x4000 Y=0x8000,
     /// dpad=0x1/2/4/8, start=0x10 back=0x20 LS=0x40 RS=0x80 LB=0x100 RB=0x200 guide=0x400,
-    /// touchpad click=0x100000 — DualSense sessions only, the xpad has no such button).
+    /// touchpad click=0x100000 — `gamepad::BTN_TOUCHPAD` lists the backends that map it).
     static func gamepadButton(_ button: UInt32, down: Bool, pad: UInt32 = 0) -> PunktfunkInputEvent {
         make(
             PUNKTFUNK_INPUT_KIND_GAMEPAD_BUTTON.rawValue,
@@ -100,7 +98,7 @@ public extension PunktfunkInputEvent {
     /// bare index; the core stamps the per-pad removal seq (`encode_gamepad_remove`) in the shared
     /// snapshot seq space and arms a loss-resistant re-send burst, so the host tears the pad's
     /// virtual device down and no reordered snapshot can resurrect it. A host that predates the tag
-    /// ignores it (the pad then lingers until session end — the pre-existing behaviour).
+    /// ignores it (the pad then lingers until session end).
     static func gamepadRemove(pad: UInt32) -> PunktfunkInputEvent {
         make(PUNKTFUNK_INPUT_KIND_GAMEPAD_REMOVE.rawValue, code: 0, x: 0, y: 0, flags: pad)
     }

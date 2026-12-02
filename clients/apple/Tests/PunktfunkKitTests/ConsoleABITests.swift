@@ -92,6 +92,16 @@ final class ConsoleABITests: XCTestCase {
             "Skia wraps a \(consoleDrawable.rawValue) drawable")
     }
 
+    /// A console that is not idle wants every frame, and an empty command bus hands over nothing.
+    func testABusyConsoleWantsFramesAndAnEmptyBusDrainsNothing() throws {
+        let texture = try offscreen(width: 320, height: 180)
+        XCTAssertTrue(punktfunk_console_wants_frame(console, 320, 180), "nothing drawn yet")
+        draw(texture, frames: 1)
+        XCTAssertTrue(punktfunk_console_wants_frame(console, 320, 180), "idle only after a minute without input")
+        XCTAssertTrue(punktfunk_console_wants_frame(console, 640, 360), "a new size draws")
+        XCTAssertNil(punktfunk_console_drain_cmds(console))
+    }
+
     private func offscreen(
         width: Int, height: Int, format: MTLPixelFormat = .bgra8Unorm
     ) throws -> MTLTexture {
@@ -112,8 +122,9 @@ final class ConsoleABITests: XCTestCase {
         }
     }
 
-    /// A pad's Back on a card climbs to its tab, where the press is the system's: an Apple app
-    /// cannot close itself, so the console raises no Quit and `at_root` hands Menu to tvOS.
+    /// A pad's Back on a card climbs to its tab, and Back there raises no Quit: where the app
+    /// can quit the console asks first, and where it cannot the press is the system's
+    /// (`at_root` hands Menu to tvOS).
     func testBackClimbsToTheTabAndRaisesNoQuit() {
         XCTAssertTrue(punktfunk_console_menu(console, 5, 1), "Back on a card is the console's")
         XCTAssertTrue(punktfunk_console_at_root(console), "and lands on the tab")
@@ -125,6 +136,19 @@ final class ConsoleABITests: XCTestCase {
         }
         XCTAssertFalse(events.contains(#"{"action":"Quit"}"#), "events: \(events)")
     }
+
+    #if os(macOS)
+    /// The Mac view owns a mouse-moved tracking area: AppKit delivers hover nowhere else.
+    @MainActor
+    func testTheMacViewTracksMouseMoves() throws {
+        let bridge = try XCTUnwrap(ConsoleBridge(
+            options: #"{"device_name": "Test", "gpu_cache_bytes": 0, "settings": {}}"#,
+            device: device, queue: queue))
+        let view = ConsoleMetalView(bridge: bridge, device: device, queue: queue, delegate: nil)
+        view.updateTrackingAreas()
+        XCTAssertTrue(view.trackingAreas.contains { $0.options.contains(.mouseMoved) })
+    }
+    #endif
 
     /// With nothing typed into its prompt, the console hands over nothing and writes nothing;
     /// a NULL buffer is refused, not written through.
@@ -139,6 +163,25 @@ final class ConsoleABITests: XCTestCase {
             options: #"{"device_name": "Test", "gpu_cache_bytes": 0, "settings": {}}"#,
             device: device, queue: queue))
         XCTAssertNil(bridge.takeUnlock())
+    }
+
+    /// The last reference can drop off the main thread: a detached task keeps the model alive
+    /// across a hop. The handle is still freed on main, and nothing traps.
+    @MainActor
+    func testTheLastReleaseOffTheMainThreadFreesOnMain() async throws {
+        let device = try XCTUnwrap(device)
+        let queue = try XCTUnwrap(queue)
+        let built = await Task.detached { () -> Bool in
+            let bridge = await MainActor.run {
+                ConsoleBridge(
+                    options: #"{"device_name": "Test", "gpu_cache_bytes": 0, "settings": {}}"#,
+                    device: device, queue: queue)
+            }
+            return bridge != nil
+        }.value
+        XCTAssertTrue(built)
+        // The deinit's hop to main runs once this test yields it.
+        await Task.yield()
     }
 }
 #endif

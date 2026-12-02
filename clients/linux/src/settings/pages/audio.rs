@@ -1,44 +1,64 @@
 //! Audio: channels, this device's speaker and microphone, the uplink.
 
 use super::Build;
+use crate::settings::choice::set_row_subtitle;
 use crate::settings::field::Field;
 use crate::settings::spec::{self, Page, Spec};
 use crate::settings::tables::*;
 use crate::trust::Settings;
 use adw::prelude::*;
 use pf_client_core::audio::AudioDevice;
+use pf_l10n::client;
+use std::cell::Cell;
 use std::rc::Rc;
+
+/// The channel count behind a row of the Audio channels picker; a row past the list is stereo.
+fn channel_count(i: u32) -> u8 {
+    AUDIO_CHANNELS.get(i as usize).map_or(2, |&(n, _)| n)
+}
 
 pub fn audio(b: &mut Build) {
     let mut p = b.page(Page::Audio, "audio-volume-high-symbolic");
-    let g = p.group("", "Applies from the next session.");
-    let channels = b.choice(
-        &spec::AUDIO_CHANNELS,
-        &["Stereo", "5.1 Surround", "7.1 Surround"],
-    );
-    // Lossless is stereo-only: a lossless surround frame does not fit one QUIC datagram at the
-    // default MTU (design/hi-res-audio.md §4.2). Greyed, so the reason stays beside its cause.
-    let labels: Vec<&str> = AUDIO_FORMATS.iter().map(|(_, l)| *l).collect();
+    let g = p.group("", client::prefs_applies_next_session());
+    let names: Vec<&str> = AUDIO_CHANNELS.iter().map(|(_, l)| l()).collect();
+    let channels = b.choice(&spec::AUDIO_CHANNELS, &names);
+    let labels: Vec<&str> = AUDIO_FORMATS.iter().map(|(_, l)| l()).collect();
     let format = b.choice(&spec::AUDIO_FORMAT, &labels);
     {
+        // 7.1 above 96 kHz comes back as Opus: the caption says so beside its cause.
+        // The handlers share the two indices, not the rows, so no row owns its own closure.
+        let picked = Rc::new(Cell::new((0u32, 0u32)));
         let w = format.widget().clone();
-        channels.connect_changed(move |i| w.set_sensitive(i == 0));
+        let show = Rc::new(move |(channels, format): (u32, u32)| {
+            set_row_subtitle(&w, &audio_format_caption(channel_count(channels), format));
+        });
+        channels.connect_changed({
+            let (picked, show) = (picked.clone(), show.clone());
+            move |i| {
+                picked.set((i, picked.get().1));
+                show(picked.get());
+            }
+        });
+        format.connect_changed(move |i| {
+            picked.set((picked.get().0, i));
+            show(picked.get());
+        });
     }
     b.put(
         &mut p,
         Some(&g),
         Field::choice(&spec::AUDIO_CHANNELS, &channels, index::surround, |s, i| {
-            s.audio_channels = match i {
-                1 => 6,
-                2 => 8,
-                _ => 2,
-            }
+            s.audio_channels = channel_count(i)
         }),
     );
     let speaker = device(
         b,
         &spec::SPEAKER,
         &b.probes.speakers,
+        (
+            client::player_speaker_device_system(),
+            client::player_speaker_device_missing,
+        ),
         |s| &s.speaker_device,
         |s, v| s.speaker_device = v,
     );
@@ -59,6 +79,10 @@ pub fn audio(b: &mut Build) {
         b,
         &spec::MIC_DEVICE,
         &b.probes.mics,
+        (
+            client::player_mic_device_system(),
+            client::player_mic_device_missing,
+        ),
         |s| &s.mic_device,
         |s, v| s.mic_device = v,
     );
@@ -93,23 +117,25 @@ pub fn audio(b: &mut Build) {
 }
 
 /// An endpoint picker: labels are descriptions, the stored value the node name. `None` when
-/// the probe found nothing; a saved device that is gone keeps an entry to move off.
+/// the probe found nothing; a saved device that is gone keeps an entry to move off, worded by
+/// the picker's own `(system default, missing)` messages.
 fn device(
     b: &Build,
     spec: &'static Spec,
     devs: &[AudioDevice],
+    (system, missing): (&'static str, fn(String) -> String),
     get: fn(&Settings) -> &String,
     set: fn(&mut Settings, String),
 ) -> Option<Field> {
     let saved = get(b.seed);
-    let mut names = vec!["System default".to_string()];
+    let mut names = vec![system.to_string()];
     let mut keys = vec![String::new()];
     for d in devs {
         names.push(d.description.clone());
         keys.push(d.name.clone());
     }
     if !saved.is_empty() && !keys.contains(saved) {
-        names.push(format!("{saved} (not detected)"));
+        names.push(missing(saved.clone()));
         keys.push(saved.clone());
     }
     if keys.len() < 2 {

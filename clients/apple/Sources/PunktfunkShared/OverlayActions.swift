@@ -4,8 +4,9 @@
 // `clients/shared/overlay-actions-vectors.json`.
 //
 // Parsing never fails: fewer than six slots pad with empty, more are truncated, an unknown id or
-// a dangling `shortcut:` reference is an empty slot, an absent field takes its default, and an
-// unparseable blob is the platform default — presets sync between client versions.
+// a dangling `shortcut:` reference is an empty slot and leaves the keyboard row, an absent field
+// takes its default, and an unparseable blob is the platform default — presets sync between
+// client versions.
 
 import Foundation
 
@@ -23,6 +24,14 @@ public enum SlotId: Equatable, Sendable {
     case padType
     /// Another client's picks this one does not offer: kept so a rewrite keeps them, drawn disabled.
     case streamMute, swapScreens
+    /// Release the captured mouse and keyboard, or capture them again.
+    case releaseInput
+    /// Switch the mouse between capture (relative) and desktop (absolute) mode.
+    case mouseMode
+    /// The window into or out of fullscreen, or down to the Dock; the stream keeps running.
+    case fullscreen, minimize
+    /// Start or stop sharing the clipboard with the host, mid-stream.
+    case clipboard
     case host(String)
     case shortcut(String)
 
@@ -44,6 +53,11 @@ public enum SlotId: Equatable, Sendable {
         case .padType: return "pad_type"
         case .streamMute: return "stream_mute"
         case .swapScreens: return "swap_screens"
+        case .releaseInput: return "release_input"
+        case .mouseMode: return "mouse_mode"
+        case .fullscreen: return "fullscreen"
+        case .minimize: return "minimize"
+        case .clipboard: return "clipboard"
         case .host(let id): return "host:\(id)"
         case .shortcut(let id): return "shortcut:\(id)"
         }
@@ -67,12 +81,47 @@ public enum SlotId: Equatable, Sendable {
         case "pad_type": return .padType
         case "stream_mute": return .streamMute
         case "swap_screens": return .swapScreens
+        case "release_input": return .releaseInput
+        case "mouse_mode": return .mouseMode
+        case "fullscreen": return .fullscreen
+        case "minimize": return .minimize
+        case "clipboard": return .clipboard
         default:
             if s.hasPrefix("host:"), s.count > 5 { return .host(String(s.dropFirst(5))) }
             if s.hasPrefix("shortcut:"), s.count > 9 { return .shortcut(String(s.dropFirst(9))) }
             return nil
         }
     }
+}
+
+/// One button of the keyboard row, the strip above the on-screen keyboard: a single key by its
+/// `keyVk` name, kept as written, or a quick action. A key's id is `key:<name>`, which only the
+/// row reads.
+public enum RowSlot: Equatable, Sendable {
+    case key(String)
+    case action(SlotId)
+
+    /// The stored id, the inverse of `parse`.
+    public var id: String {
+        switch self {
+        case .key(let name): return "key:\(name)"
+        case .action(let slot): return slot.id
+        }
+    }
+
+    /// An id from the blob; `nil` for an id or a key name this build does not know.
+    public static func parse(_ s: String) -> RowSlot? {
+        guard s.hasPrefix("key:") else { return SlotId.parse(s).map(RowSlot.action) }
+        let name = String(s.dropFirst(4))
+        return keyVk(name) == nil ? nil : .key(name)
+    }
+
+    /// The row a player has not edited: the keys a phone's keyboard lacks. The shared vectors'
+    /// `default_row`.
+    public static let defaultRow: [RowSlot] = (
+        ["escape", "tab", "ctrl", "alt", "shift", "win", "left", "down", "up", "right",
+         "delete", "home", "end", "pageup", "pagedown"] + (1...12).map { "f\($0)" }
+    ).map(RowSlot.key)
 }
 
 /// A custom key chord. `keys` are names from the shared keymap tables, never raw key codes.
@@ -180,6 +229,10 @@ public struct PadTweak: Equatable, Sendable {
 /// the same for a narrow (upright) layer — the two classes the preset already lays out
 /// differently.
 public struct PadConfig: Equatable, Sendable {
+    /// The two sliders' ranges; `OverlayConfig.parse` clamps a stored value into them.
+    public static let opacityRange: ClosedRange<Float> = 0.15...1
+    public static let scaleRange: ClosedRange<Float> = 0.6...1.6
+
     public var layout = "full"
     public var opacity: Float = 0.45
     public var scale: Float = 1
@@ -210,15 +263,33 @@ public struct OverlayConfig: Equatable, Sendable {
     public var ring: [SlotId?]
     public var shortcuts: [OverlayShortcut]
     public var pad: PadConfig
+    /// The keyboard row in order. `nil` is a row the player never edited, which follows
+    /// `RowSlot.defaultRow`; an empty list is no row.
+    public var row: [RowSlot]?
 
-    public init(ring: [SlotId?], shortcuts: [OverlayShortcut] = [], pad: PadConfig = PadConfig()) {
+    public init(ring: [SlotId?], shortcuts: [OverlayShortcut] = [], pad: PadConfig = PadConfig(),
+                row: [RowSlot]? = nil) {
         self.ring = ring
         self.shortcuts = shortcuts
         self.pad = pad
+        self.row = row
     }
+
+    /// The row the stream shows.
+    public var rowButtons: [RowSlot] { row ?? RowSlot.defaultRow }
 
     public func shortcut(_ id: String) -> OverlayShortcut? {
         shortcuts.first { $0.id == id }
+    }
+
+    /// Put the action `id` names in slot `k`; an empty or unknown id empties it.
+    public mutating func assign(_ k: Int, id: String) {
+        ring[k] = SlotId.parse(id)
+    }
+
+    /// Trade two slots' actions: a disc dragged onto another.
+    public mutating func swap(_ a: Int, _ b: Int) {
+        ring.swapAt(a, b)
     }
 
     /// Add or replace a shortcut. A new one takes the first empty slot, as the editors promise.
@@ -231,18 +302,27 @@ public struct OverlayConfig: Equatable, Sendable {
         }
     }
 
-    /// Remove a shortcut, emptying every slot that sent it: `parse` would, on the next read.
-    public mutating func removeShortcut(_ id: String) {
+    /// Remove a shortcut, emptying every slot that sent it and taking it out of the row (`parse`
+    /// would, on the next read), and dropping each of `bindings` that sent it. The caller writes
+    /// `bindings` back only to the layer that holds this ring.
+    public mutating func removeShortcut(_ id: String, bindings: inout Shortcuts) {
+        bindings.bindings.removeAll { $0.action == .slot(.shortcut(id)) }
         shortcuts.removeAll { $0.id == id }
+        row?.removeAll { $0 == .action(.shortcut(id)) }
         ring = ring.map { slot in
             if case .shortcut(let sid) = slot, sid == id { return nil }
             return slot
         }
     }
 
-    /// The id a new shortcut takes: one past the highest `s<n>` in use.
-    public var nextShortcutID: String {
-        "s\((shortcuts.compactMap { Int($0.id.dropFirst()) }.max() ?? 0) + 1)"
+    /// The id a new shortcut takes: one past the highest `s<n>` here or sent by one of
+    /// `bindings`, so a binding a removed shortcut left behind never fires the new one.
+    public func nextShortcutID(bindings: Shortcuts) -> String {
+        let sent = bindings.bindings.compactMap { b -> String? in
+            if case .slot(.shortcut(let id)) = b.action { return id }
+            return nil
+        }
+        return "s\(((shortcuts.map(\.id) + sent).compactMap { Int($0.dropFirst()) }.max() ?? 0) + 1)"
     }
 
     public static func platformDefault(_ platform: RingPlatform = .touch) -> OverlayConfig {
@@ -256,7 +336,8 @@ public struct OverlayConfig: Equatable, Sendable {
         }
     }
 
-    /// Parse the setting; an empty or unparseable blob is the platform default.
+    /// Parse the setting; an empty or unparseable blob is the platform default, and a pad
+    /// slider's value outside its range is clamped into it.
     public static func parse(_ json: String?, platform: RingPlatform = .touch) -> OverlayConfig {
         guard let json, !json.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               let data = json.data(using: .utf8),
@@ -267,19 +348,30 @@ public struct OverlayConfig: Equatable, Sendable {
             return OverlayShortcut(
                 id: id, label: s["label"] as? String ?? "", keys: s["keys"] as? [String] ?? [])
         }
+        func known(_ slot: SlotId) -> Bool {
+            if case .shortcut(let id) = slot { return shortcuts.contains { $0.id == id } }
+            return true
+        }
         let ringIn = obj["ring"] as? [Any] ?? []
         let ring: [SlotId?] = (0..<ringSlots).map { i in
-            guard i < ringIn.count, let s = ringIn[i] as? String, let slot = SlotId.parse(s) else {
-                return nil
-            }
-            if case .shortcut(let id) = slot, !shortcuts.contains(where: { $0.id == id }) { return nil }
+            guard i < ringIn.count, let s = ringIn[i] as? String, let slot = SlotId.parse(s),
+                  known(slot) else { return nil }
             return slot
+        }
+        let row: [RowSlot]? = (obj["row"] as? [Any])?.compactMap { entry in
+            guard let s = entry as? String, let button = RowSlot.parse(s) else { return nil }
+            if case .action(let slot) = button, !known(slot) { return nil }
+            return button
         }
         let padIn = obj["pad"] as? [String: Any] ?? [:]
         var pad = PadConfig()
         if let l = padIn["layout"] as? String, !l.isEmpty { pad.layout = l }
-        if let o = padIn["opacity"] as? Double { pad.opacity = Float(o) }
-        if let s = padIn["scale"] as? Double { pad.scale = Float(s) }
+        // Into the sliders' ranges: a slider's percentage traps on an infinity.
+        func clamped(_ v: Double, _ r: ClosedRange<Float>) -> Float {
+            Float.minimum(Float.maximum(Float(v), r.lowerBound), r.upperBound)
+        }
+        if let o = padIn["opacity"] as? Double { pad.opacity = clamped(o, PadConfig.opacityRange) }
+        if let s = padIn["scale"] as? Double { pad.scale = clamped(s, PadConfig.scaleRange) }
         func tweaks(_ key: String) -> [String: PadTweak] {
             guard let m = padIn[key] as? [String: Any] else { return [:] }
             var out: [String: PadTweak] = [:]
@@ -294,7 +386,7 @@ public struct OverlayConfig: Equatable, Sendable {
         }
         pad.controls = tweaks("controls")
         pad.controlsNarrow = tweaks("controls_narrow")
-        return OverlayConfig(ring: ring, shortcuts: shortcuts, pad: pad)
+        return OverlayConfig(ring: ring, shortcuts: shortcuts, pad: pad, row: row)
     }
 
     /// The blob to store — always the current schema version.
@@ -313,12 +405,13 @@ public struct OverlayConfig: Equatable, Sendable {
         }
         if !pad.controls.isEmpty { padOut["controls"] = tweaks(pad.controls) }
         if !pad.controlsNarrow.isEmpty { padOut["controls_narrow"] = tweaks(pad.controlsNarrow) }
-        let obj: [String: Any] = [
+        var obj: [String: Any] = [
             "v": Self.schemaVersion,
             "ring": ring.map { $0.map { $0.id as Any } ?? NSNull() },
             "shortcuts": shortcuts.map { ["id": $0.id, "label": $0.label, "keys": $0.keys] },
             "pad": padOut,
         ]
+        if let row { obj["row"] = row.map(\.id) }
         guard let data = try? JSONSerialization.data(withJSONObject: obj, options: [.sortedKeys]),
               let text = String(data: data, encoding: .utf8)
         else { return "" } // plain data always serialises

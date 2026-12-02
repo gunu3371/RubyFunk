@@ -83,6 +83,8 @@ fn capture_path(frame: &crate::capture::CapturedFrame) -> (&'static str, Option<
         pf_frame::FramePayload::Dmabuf(d) => ("dmabuf", Some(d.modifier)),
         #[cfg(target_os = "windows")]
         pf_frame::FramePayload::D3d11(_) => ("d3d11", None),
+        #[cfg(target_os = "macos")]
+        pf_frame::FramePayload::PixelBuffer(_) => ("pixelbuffer", None),
     }
 }
 
@@ -277,11 +279,10 @@ impl StreamState {
     /// A fresh frame from the capturer: provenance bookkeeping, the stamp correction on a
     /// display faster than the stream, the source-cadence estimate, and the park re-arm.
     fn on_frame(&mut self, f: crate::capture::CapturedFrame, t_cap: std::time::Instant) {
-        // Only a real SOURCE frame is evidence of source progress: a cursor-only
-        // regeneration re-encodes the previous desktop image at a new pointer
-        // position — encoded and sent like any frame, but never fed to the cadence
-        // estimate, new-frame diagnostics, or capture-rebuild reset (a regenerated
-        // cursor over one stashed texture is how a dead path used to look healthy).
+        // Only a real SOURCE frame is evidence of source progress: a cursor-only regeneration
+        // re-encodes the previous desktop image at a new pointer position. It is sent like any
+        // frame but never feeds the cadence estimate, new-frame diagnostics, or capture-rebuild
+        // reset: regens over one stashed texture would make a dead path look healthy.
         let source = f.provenance.origin == pf_frame::FrameOrigin::Source;
         self.live.frame = f;
         #[cfg(target_os = "linux")]
@@ -299,7 +300,7 @@ impl StreamState {
         if source {
             if let Some(prev) = self.last_real_cap {
                 let d = t_cap.duration_since(prev).as_nanos() as u64;
-                if d <= self.live.interval.as_nanos() as u64 * 8 {
+                if d <= self.live.geometry.interval().as_nanos() as u64 * 8 {
                     self.src_period_ns = Some(match self.src_period_ns {
                         Some(e) => (e as i64 + (d as i64 - e as i64) / 8) as u64,
                         None => d,
@@ -390,7 +391,7 @@ impl StreamState {
             .capturer
             .colour()
             .hdr_meta
-            .map(|m| self.facts.client_hdr.unwrap_or(m));
+            .map(|m| self.facts.terms.client_hdr().unwrap_or(m));
         self.live.enc.set_hdr_meta(hdr_meta);
         if hdr_meta != self.last_hdr_meta {
             self.last_hdr_meta = hdr_meta;
@@ -422,27 +423,38 @@ impl StreamState {
         let au_wait = if repeat {
             t_submit
         } else {
-            t_submit + self.live.interval
+            t_submit + self.live.geometry.interval()
         };
         let owed = crate::send_pacing::owed_aus(&self.live.frame, &mut *self.live.enc, au_wait);
-        // Every backend gets the floor, the pixel-less driver encoder too: without it the
-        // driver's AMF/QSV/NVENC keep referencing frames the client never confirmed.
+        // Every backend gets the floor and the confirmations, the pixel-less driver encoder
+        // too: without the floor the driver's AMF/QSV/NVENC keep referencing frames the client
+        // never confirmed, and without the confirmations a late loss report finds no anchor.
+        let acked = self.shared.acked.load(Ordering::Relaxed);
         let floor = self.loss_mode.floor(
             self.shared.lossy_window.swap(false, Ordering::Relaxed),
-            self.shared.acked.load(Ordering::Relaxed),
+            acked,
             wire_index,
             t_submit,
         );
+        self.live
+            .enc
+            .note_confirmed(super::recovery::confirmed(acked));
         self.live.enc.set_reference_floor(floor);
+        self.live
+            .enc
+            .set_wave_heals(!self.shared.no_wave.load(Ordering::Relaxed));
         let submitted = match owed {
             Some(_) => Ok(()),
             None => self.live.enc.submit_indexed(&self.live.frame, wire_index),
         };
         if let Err(e) = submitted {
             let mut was_reset = false;
-            let backoff = on_submit_error(&mut self.clock.watchdog, e, self.live.interval, || {
-                reset_stalled_encoder(&mut *self.live.enc, || was_reset = true)
-            })?;
+            let backoff = on_submit_error(
+                &mut self.clock.watchdog,
+                e,
+                self.live.geometry.interval(),
+                || reset_stalled_encoder(&mut *self.live.enc, || was_reset = true),
+            )?;
             if was_reset {
                 self.clock.after_reset();
             }
@@ -461,9 +473,9 @@ impl StreamState {
             push_stage(&mut self.diag.st_submit, us, self.facts.perf);
         }
         self.next = if frame_driven_enabled() && self.live.capturer.feed().is_some() {
-            std::time::Instant::now() + self.live.interval
+            std::time::Instant::now() + self.live.geometry.interval()
         } else {
-            self.next + self.live.interval
+            self.next + self.live.geometry.interval()
         };
         for _ in 0..owed.unwrap_or(1) {
             self.clock.inflight.push_back((capture_ns, submit_ns));
@@ -477,11 +489,18 @@ impl StreamState {
             measure,
             owed: owed.is_some(),
         };
+        self.tick_stamps = Some(stamps);
+        self.drain_ready(&stamps)
+    }
+
+    /// Poll every ready AU into the send thread, then watch for a stall. `Break` = the send
+    /// thread is gone.
+    fn drain_ready(&mut self, stamps: &Stamps) -> Result<Flow> {
         let mut send_gone = false;
         let mut poll_err: Option<anyhow::Error> = None;
         while !self.clock.inflight.is_empty() {
             if self.facts.streamed_wire && self.live.enc.supports_chunked_poll() {
-                match self.poll_chunked(&stamps) {
+                match self.poll_chunked(stamps) {
                     Polled::Au => continue,
                     Polled::Nothing => break,
                     Polled::SendGone => {
@@ -494,7 +513,7 @@ impl StreamState {
                     }
                 }
             }
-            match self.poll_whole(&stamps) {
+            match self.poll_whole(stamps) {
                 Polled::Au => {}
                 Polled::Nothing => break,
                 Polled::SendGone => {
@@ -726,19 +745,23 @@ impl StreamState {
     /// A poll failure, or owed frames with no AU for the stall window: rebuild the encoder in
     /// place, up to [`MAX_ENCODER_RESETS`] times, and wait out each reset's backoff.
     fn check_encode_stall(&mut self, poll_err: Option<anyhow::Error>) -> Result<()> {
-        let stalled = self
-            .clock
-            .watchdog
-            .stalled(self.clock.inflight.len(), 1, self.live.interval);
+        let stalled = self.clock.watchdog.stalled(
+            self.clock.inflight.len(),
+            1,
+            self.live.geometry.interval(),
+        );
         let why = match (&poll_err, stalled) {
             (Some(e), _) => format!("poll failed: {e:#}"),
             (None, Some(why)) => why,
             (None, None) => return Ok(()),
         };
         let mut was_reset = false;
-        let recovered = self.clock.watchdog.recover(self.live.interval, || {
-            reset_stalled_encoder(&mut *self.live.enc, || was_reset = true)
-        });
+        let recovered = self
+            .clock
+            .watchdog
+            .recover(self.live.geometry.interval(), || {
+                reset_stalled_encoder(&mut *self.live.enc, || was_reset = true)
+            });
         if was_reset {
             self.clock.after_reset();
         }
@@ -772,9 +795,9 @@ impl StreamState {
         self.diag
             .chain
             .push((self.encode_chain_ns / 1_000).min(u64::from(u32::MAX)) as u32);
-        let budget = cadence_budget(self.live.interval, self.src_period_ns);
+        let budget = cadence_budget(self.live.geometry.interval(), self.src_period_ns);
         let schedule_behind =
-            std::time::Instant::now() >= self.next + (budget - self.live.interval);
+            std::time::Instant::now() >= self.next + (budget - self.live.geometry.interval());
         let encode_pressure =
             encode_chain_pressure(budget, self.encode_chain_ns, p.pipelined_active);
         let behind = schedule_behind || encode_pressure;
@@ -877,7 +900,7 @@ impl StreamState {
                     chain_us_p50 = chain.percentile(0.50),
                     chain_us_p90 = chain.percentile(0.90),
                     budget_us = budget.as_micros() as u64,
-                    interval_us = self.live.interval.as_micros() as u64,
+                    interval_us = self.live.geometry.interval().as_micros() as u64,
                     src_period_us = self.src_period_ns.map(|p| p / 1_000),
                     src_fps = source_fps(self.src_period_ns),
                     capture,
@@ -904,19 +927,56 @@ impl StreamState {
         }
     }
 
-    /// Wait for the next tick ([`crate::send_pacing::wait_next_tick`]) on this session's
-    /// measured source cadence.
-    pub(super) fn sleep_to_next(&mut self, t_cap: std::time::Instant, repeat: bool) {
-        crate::send_pacing::wait_next_tick(
+    /// Wait for the next tick ([`crate::send_pacing::wait_tick_or_au`]) on this session's
+    /// measured source cadence. An access unit the encoder finishes first goes to the send
+    /// thread at once, under this tick's stamps and with no submit, and a pointer move goes to
+    /// the client; either way the wait goes on. While the encoder owes an AU that will ring,
+    /// the keep-alive repeat holds off. `Break` = the send thread is gone.
+    pub(super) fn sleep_to_next(
+        &mut self,
+        t_cap: std::time::Instant,
+        repeat: bool,
+    ) -> Result<Flow> {
+        use crate::send_pacing::Waited;
+        let owed = self.au_owed();
+        let mut waited = crate::send_pacing::wait_tick_or_au(
             &mut *self.live.capturer,
             &mut *self.live.enc,
             &self.live.frame,
             &mut self.pace,
             &mut self.next,
             (!repeat).then_some(t_cap),
-            self.live.interval,
+            self.live.geometry.interval(),
             self.src_period_ns,
+            owed,
         );
+        loop {
+            let gate = match waited {
+                Waited::Tick => break,
+                Waited::Pointer(gate) => {
+                    self.forward_pointer();
+                    gate
+                }
+                Waited::AuReady(gate) => {
+                    self.au_rings = true;
+                    if let Some(stamps) = self.tick_stamps {
+                        if let Flow::Break = self.drain_ready(&stamps)? {
+                            return Ok(Flow::Break);
+                        }
+                    }
+                    gate
+                }
+            };
+            let owed = self.au_owed();
+            waited = gate.resume(&mut *self.live.capturer, &self.pace, &mut self.next, owed);
+        }
+        Ok(Flow::Next)
+    }
+
+    /// The encoder holds an access unit and rings the loop when it is done
+    /// ([`crate::send_pacing::wait_tick_or_au`]'s `owed`).
+    fn au_owed(&self) -> bool {
+        self.au_rings && !self.clock.inflight.is_empty()
     }
 
     /// After the loop: poll what the encoder still owes into the send thread.
@@ -1002,7 +1062,8 @@ fn driver_stages(enc: &dyn crate::encode::Encoder) -> AuStages {
 }
 
 /// This tick's stage timings, stamped onto every AU it produces.
-struct Stamps {
+#[derive(Clone, Copy)]
+pub(super) struct Stamps {
     queue_us: u32,
     cap_us: u32,
     submit_us: u32,
@@ -1249,3 +1310,7 @@ mod tests {
         assert!(mark_recovery_boundary(&mut pos, false, period));
     }
 }
+
+#[cfg(test)]
+#[path = "au_wake_tests.rs"]
+mod au_wake_tests;

@@ -1,7 +1,9 @@
 //! Client render-scale: ask the host for `chosen resolution × scale` as a
-//! [`Mode`](crate::Mode). The host scales nothing on a virtual display; the
-//! presenter downscales (`> 1`) or upscales (`< 1`) after decode. A mirrored
-//! head larger than the client is the exception: [`fit_inside`] sizes the encoder.
+//! [`Mode`](crate::Mode). Above 1x the client also names its [`view`], the chosen
+//! resolution, and the host scales the picture down to it before encoding; a host
+//! that does not read the view sends the mode, and the presenter downscales. Below
+//! 1x the presenter upscales. A mirrored head larger than the client is fitted by
+//! the host too: [`fit_inside`] sizes the encoder.
 //!
 //! Multiply, keep the aspect ratio, even-floor (host `validate_dimensions`
 //! rejects odd sizes), clamp to the codec per-axis ceiling so a connect cannot
@@ -18,7 +20,7 @@ pub const PRESETS: [f64; 9] = [0.5, 0.67, 0.75, 1.0, 1.25, 1.5, 2.0, 3.0, 4.0];
 
 /// Per-axis encoder ceiling for a client `codec` string. H.264 is 4096;
 /// everything else (including `"auto"`, which negotiates HEVC/AV1) is 8192 —
-/// same walls as `pf-encode`'s `codec.rs::max_dimension`.
+/// same walls as `pf-encode-core`'s `Codec::max_dimension`.
 pub fn max_dimension(codec: &str) -> u32 {
     if codec == "h264" {
         4096
@@ -54,7 +56,7 @@ pub fn preset_index(scale: f64) -> Option<usize> {
 }
 
 /// Scale a base size: keep aspect, even-floor, uniform-clamp so neither axis
-/// exceeds `max_dim`. Each axis floors at 320×200 (host rejects smaller).
+/// exceeds `max_dim`. Each axis floors at 320×200, the clients' own minimum mode.
 pub fn apply(base_w: u32, base_h: u32, scale: f64, max_dim: u32) -> (u32, u32) {
     let scale = sanitize(scale);
     let mut w = base_w.max(1) as f64 * scale;
@@ -66,6 +68,14 @@ pub fn apply(base_w: u32, base_h: u32, scale: f64, max_dim: u32) -> (u32, u32) {
         h /= over;
     }
     (even_floor(w, 320), even_floor(h, 200))
+}
+
+/// The size the picture is shown at, for the host to encode instead of the mode [`apply`]
+/// asks for: the base at 1x. `None` at or below 1x, or when the codec clamp leaves the mode
+/// no larger than the view.
+pub fn view(base_w: u32, base_h: u32, scale: f64, max_dim: u32) -> Option<(u32, u32)> {
+    let view = apply(base_w, base_h, 1.0, max_dim);
+    (sanitize(scale) > 1.0 && view != apply(base_w, base_h, scale, max_dim)).then_some(view)
 }
 
 /// Shrink `w`×`h` to fit inside `max_w`×`max_h`: keep aspect, even-floor, never
@@ -145,6 +155,20 @@ mod tests {
             let cap = max_dimension(case["codec"].as_str().unwrap());
             let got = apply(w, h, num(&case["scale"]), cap);
             assert_eq!(got, pair("want"), "{}", case["name"]);
+        }
+        for row in file["view"].as_array().expect("view") {
+            let base = row["base"].as_array().unwrap();
+            let max = row["max"].as_u64().unwrap() as u32;
+            let got = view(
+                base[0].as_u64().unwrap() as u32,
+                base[1].as_u64().unwrap() as u32,
+                num(&row["scale"]),
+                max,
+            );
+            let want = row["want"]
+                .as_array()
+                .map(|a| (a[0].as_u64().unwrap() as u32, a[1].as_u64().unwrap() as u32));
+            assert_eq!(got, want, "{row}");
         }
     }
 

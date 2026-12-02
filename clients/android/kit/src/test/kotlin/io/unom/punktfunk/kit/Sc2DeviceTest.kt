@@ -107,6 +107,22 @@ class Sc2DeviceTest {
         assertFalse(Sc2Device.parseState(short, 17, out))
     }
 
+    /** Trackpads follow the sticks: left x/y @18/@20, right @24/@26 — two bytes later on `0x47`,
+     *  whose trackpad timestamp comes first (SDL `TritonMTUNoQuat32TS_t`). */
+    @Test
+    fun `both trackpads parse, two bytes later on the timestamped report`() {
+        for ((id, at) in listOf(Sc2Device.ID_STATE_BLE to 18, Sc2Device.ID_STATE to 18, Sc2Device.ID_STATE_TIMESTAMP to 20)) {
+            val r = stateReport(id = id)
+            for ((o, v) in listOf(at to -300, at + 2 to 400, at + 6 to 500, at + 8 to -600)) {
+                r[o] = v.toByte()
+                r[o + 1] = (v shr 8).toByte()
+            }
+            val out = Sc2Device.State()
+            assertTrue(Sc2Device.parseState(r, r.size, out))
+            assertEquals("id $id", listOf(-300, 400, 500, -600), listOf(out.lpadX, out.lpadY, out.rpadX, out.rpadY))
+        }
+    }
+
     /**
      * Every feature report the capture writes, byte for byte: the two it opens with and the
      * lizard restore it closes with. The Apple client sends the identical 64-byte zero-padded
@@ -172,8 +188,8 @@ class Sc2DeviceTest {
         val write = Sc2Device.outputWrite(rumble)!!
         assertEquals("100f6cb5-1735-4313-b402-38567131e5f3", write.charUuid)
         assertArrayEquals(rumble.copyOfRange(1, rumble.size), write.payload)
-        // 0x82, Steam's ping/test buzz, rides B7. This is the mis-route that made every actuator
-        // but one silent: the link used to send every id to the first writable characteristic.
+        // 0x82, Steam's ping/test buzz, rides B7: each id has its own characteristic, not the
+        // first writable one.
         val buzz = byteArrayOf(0x82.toByte(), 0x03, 0x01, 0xFF.toByte())
         val buzzWrite = Sc2Device.outputWrite(buzz)!!
         assertEquals("100f6cb7-1735-4313-b402-38567131e5f3", buzzWrite.charUuid)
@@ -226,13 +242,12 @@ class Sc2DeviceTest {
     }
 
     @Test
-    fun `an unknown output id keeps its whole payload`() {
-        // Strip the id, keep the rest, never guess-trim. The characteristic still follows the
-        // firmware's id-plus-0x35 scheme, whatever the id.
-        val unknown = byteArrayOf(0x90.toByte(), 1, 2, 3, 4, 5)
-        val write = Sc2Device.outputWrite(unknown)!!
-        assertEquals("100f6cc5-1735-4313-b402-38567131e5f3", write.charUuid)
-        assertArrayEquals(byteArrayOf(1, 2, 3, 4, 5), write.payload)
+    fun `an output id outside the block is never written`() {
+        // 0xFF + 0x35 wraps to 0x34, the feature characteristic: a host must not reach it this way.
+        assertEquals(Sc2Device.BLE_FEATURE_CHAR, Sc2Device.bleOutputChar(0xFF))
+        assertNull(Sc2Device.outputWrite(byteArrayOf(0xFF.toByte(), 0x8E.toByte(), 0)))
+        assertNull(Sc2Device.outputWrite(byteArrayOf(0x90.toByte(), 1, 2, 3, 4, 5)))
+        assertNull(Sc2Device.outputWrite(byteArrayOf(0x7F, 1)))
     }
 
     @Test
@@ -250,8 +265,7 @@ class Sc2DeviceTest {
     fun `the lizard-off keepalive leads with the settings command`() {
         // The characteristic value carries no 0x01 channel byte, so the firmware reads byte 0 as
         // the command id: unstripped, the frame parses as command 0x01 and lizard mode never
-        // goes off. That was the Bluetooth defect — the pad kept emulating a keyboard and mouse
-        // on the phone, and Steam's forwarded gyro-enable was swallowed the same way.
+        // goes off.
         val payload = Sc2Device.featurePayload(Sc2Device.DISABLE_LIZARD)!!
         assertEquals(0x87.toByte(), payload[0]) // ID_SET_SETTINGS_VALUES, never the channel id
         assertArrayEquals(Sc2Device.DISABLE_LIZARD.copyOfRange(1, 64), payload)
@@ -259,8 +273,8 @@ class Sc2DeviceTest {
 
     @Test
     fun `the feature characteristic is outside the per-report block`() {
-        // The regression that made every feature write land on a rumble actuator: resolving
-        // writes by scanning the output block alone can never reach the feature characteristic.
+        // Resolving writes by scanning the output block alone can never reach the feature
+        // characteristic, so a feature write would land on a rumble actuator.
         val outputs = (0x80..0x89).map { Sc2Device.bleOutputChar(it) }
         assertFalse(Sc2Device.BLE_FEATURE_CHAR in outputs)
         assertEquals("100f6c34-1735-4313-b402-38567131e5f3", Sc2Device.BLE_FEATURE_CHAR)
@@ -273,7 +287,7 @@ class Sc2DeviceTest {
         for (i in 0 until rows.length()) {
             val row = rows.getJSONObject(i)
             val id = row.getInt("id")
-            // Undeclared ids stay whole on both sides: the host does not trim, we do not guess.
+            // An undeclared id has no length here: the host sends it whole, the BLE link drops it.
             val want = if (row.isNull("len")) null else row.getInt("len") - 1
             assertEquals("id 0x%02x".format(id), want, Sc2Device.strippedOutputLen(id))
         }

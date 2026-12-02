@@ -1,7 +1,7 @@
 // The streaming overlay HUD: the core formats every stats line (`SessionModel.hudLines`, one
 // vocabulary for every client) and this view paints them by role on one glass card, beside the
 // Apple-only chrome (the tvOS access line, the capture hints, the buttons). `.off` never
-// reaches this view (StreamScene gates the overlay on the tier).
+// reaches this view (StreamScene and the curve's HUD attachment mount it only above `.off`).
 
 import PunktfunkKit
 import SwiftUI
@@ -20,8 +20,8 @@ struct StreamHUDView: View {
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     var body: some View {
-        // .off is gated upstream (StreamScene only mounts the HUD when the tier is on) —
-        // render nothing if it ever slips through.
+        // .off is gated upstream (StreamScene and the curve's attachment mount the HUD only
+        // when the tier is on) — render nothing if it ever slips through.
         if verbosity != .off {
             // ONE shared glass card wraps the tier-dependent content, so a verbosity change MORPHS
             // this card — its frame (and, on iOS, its clamped corner) animate to the new size — rather
@@ -75,16 +75,11 @@ struct StreamHUDView: View {
                 }
             }
             #if os(tvOS)
-            // The session's access level (per-client access §7). tvOS carries it HERE, as a
-            // stats-overlay line, instead of the floating chip the pointer platforms wear — a
-            // couch surface where every extra overlay competes with the picture keeps the
-            // fact with the other session facts. Absent for full-and-permanent sessions
-            // (every old host): today's overlay must not change there.
+            // The session's access level (per-client access §7). tvOS shows it HERE, as a stats
+            // line, not as the floating chip the pointer platforms wear: an extra overlay
+            // competes with the picture on a couch. Absent for full-and-permanent sessions.
             if model.notices.accessLimited {
-                Text(model.notices.accessRemainingSecs == 0
-                    ? "access \(model.notices.accessLevel.label.lowercased())"
-                    : "access \(model.notices.accessLevel.label.lowercased()) · ends in "
-                        + SessionModel.accessCountdown(model.notices.accessRemainingSecs))
+                Text(accessLine)
                     .font(hudFont(.caption2))
                     .foregroundStyle(.secondary)
             }
@@ -94,33 +89,27 @@ struct StreamHUDView: View {
                     .font(hudFont(.caption2))
                     .foregroundStyle(style(line.role))
             }
-            // Capture hint, shown only until input is captured — how to grab it. The RELEASE
-            // shortcut is intentionally not surfaced in the overlay (it lives on the Stream menu
-            // and, on macOS, the start-of-stream banner), keeping the HUD uncluttered while playing.
-            // Both hints are additionally gated on the session's grants ALLOWING a capture
-            // (per-client access §7): inviting a Controller-only or View-only session to
-            // "capture input" the host would only drop is the lie the grants advert exists
-            // to prevent. Read live off the connection — a re-render lands with the model's
-            // access churn.
+            // Capture hint, shown only until input is captured. The RELEASE shortcut is not
+            // surfaced here (it lives on the Stream menu), keeping the HUD uncluttered. Both
+            // hints need the session's grants to ALLOW a capture (per-client access §7), read
+            // live off the connection: a View-only or Controller-only session is not invited.
             #if os(macOS)
             if !model.mouseCaptured, connection.canSendPointer || connection.canSendKeyboard {
-                Text("Click the stream to capture input")
+                Text(L10n.noticeCaptureClick)
                     .font(.geist(11, relativeTo: .caption2))
                     .foregroundStyle(.secondary)
             }
             #elseif os(iOS) || os(visionOS)
             // Touch always plays directly; ⌘⎋ (hardware keyboard) captures kb/mouse.
             if !model.mouseCaptured, connection.canSendPointer || connection.canSendKeyboard {
-                Text("⌘⎋ captures keyboard & mouse")
+                Text(L10n.appleCaptureKeys(keys: "⌘⎋"))
                     .font(.geist(11, relativeTo: .caption2))
                     .foregroundStyle(.secondary)
             }
             #endif
-            // Mic mute — the in-stream toggle, on the same card as the other in-overlay action.
-            // Absent (not greyed) when the session sends no microphone: the HUD is a status card,
-            // and a dead control on it would read as "there is a mic, and it is on". The muted
-            // STATE is not this button's job — the badge over the stream says that at every tier
-            // and with the overlay off entirely. tvOS gets no control: no microphone, and a
+            // Mic mute: absent (not greyed) when the session sends no microphone, since a dead
+            // control on a status card reads as "there is a mic, and it is on". The badge over the
+            // stream shows the muted state. tvOS gets no control: its app opens no mic, and a
             // focusable one would steal the controller's A press from the host.
             #if !os(tvOS)
             if model.micAvailable {
@@ -129,20 +118,36 @@ struct StreamHUDView: View {
             }
             #endif
             // ⌃⌥⇧D lives on the app's Stream menu (so it still works when the HUD is hidden)
-            // and in InputCapture's monitor while captured; this button is the in-overlay,
-            // click-to-disconnect affordance. tvOS deliberately gets NEITHER a button (a
-            // focusable control would steal the controller's A press from the host) NOR a hint
-            // line: the exits are the hold gestures the start-of-stream banner teaches (hold
-            // the remote's Back; hold L1+R1+Start+Select on a pad).
+            // and in InputCapture's monitor while captured; this button is the in-overlay
+            // disconnect. tvOS gets NEITHER a button (a focusable control would steal the
+            // controller's A press) NOR a hint line: `exitHintText` teaches its hold gestures.
             #if os(macOS)
-            Button("Disconnect (⌃⌥⇧D)") { model.disconnect() }
+            Button(L10n.appleHudDisconnectKeys(keys: "⌃⌥⇧D")) { model.disconnect() }
                 .font(.geist(12, relativeTo: .caption))
             #elseif os(iOS) || os(visionOS)
-            Button("Disconnect") { model.disconnect() }
+            Button(L10n.commonDisconnect) { model.disconnect() }
                 .font(.geist(12, relativeTo: .caption))
             #endif
         }
     }
+
+    #if os(tvOS)
+    /// "access full control", then " · ends in 1 h 58 min" while the access is timed.
+    private var accessLine: String {
+        let level: LocalizedStringResource
+        switch model.notices.accessLevel {
+        case .fullControl: level = L10n.appleOverlayAccessFull
+        case .controllerOnly: level = L10n.appleOverlayAccessController
+        case .viewOnly: level = L10n.appleOverlayAccessView
+        case .custom: level = L10n.appleOverlayAccessCustom
+        }
+        let remaining = model.notices.accessRemainingSecs
+        guard remaining != 0 else { return String(localized: level) }
+        return [String(localized: level),
+                SessionModel.accessChipEnd(remaining)]
+            .joined(separator: " \u{b7} ")
+    }
+    #endif
 
     /// A monospaced HUD text style at the player's Statistics size. At 1 it is the stock style;
     /// otherwise the style's current point size, so Dynamic Type still applies underneath.
@@ -172,9 +177,10 @@ struct StreamHUDView: View {
     /// hardware keyboard could fire one — the Stream menu is that keyboard's surface).
     private var micButtonTitle: String {
         #if os(macOS)
-        return model.micMuted ? "Unmute Mic (⌃⌥⇧A)" : "Mute Mic (⌃⌥⇧A)"
+        return model.micMuted
+            ? L10n.appleHudUnmuteMicKeys(keys: "⌃⌥⇧A") : L10n.appleHudMuteMicKeys(keys: "⌃⌥⇧A")
         #else
-        return model.micMuted ? "Unmute Microphone" : "Mute Microphone"
+        return String(localized: model.micMuted ? L10n.appleUnmuteMicrophone : L10n.appleMuteMicrophone)
         #endif
     }
     #endif
@@ -281,8 +287,7 @@ struct StreamBadgeStack: View {
             // macOS refused the SC2's open; without this the double input has no explanation.
             if captureEnabled, model.notices.sc2Refused.isShown {
                 AccessWarningBadge(
-                    text: "Couldn't stream the Steam Controller as itself — macOS refused access. "
-                        + "Turn Punktfunk on, or off and on, in Privacy & Security → Input Monitoring.",
+                    text: String(localized: L10n.appleSc2Refused),
                     icon: "exclamationmark.triangle"
                 ).transition(Self.pop)
             }
@@ -299,6 +304,11 @@ struct StreamBadgeStack: View {
             // The host's word on a launch that did not give the player their game.
             if captureEnabled, let notice = model.notices.launch.value {
                 AccessWarningBadge(text: notice, icon: "exclamationmark.triangle")
+                    .transition(Self.pop)
+            }
+            // A shortcut armed a danger action: the dial's question, until the second press.
+            if captureEnabled, let arm = model.notices.shortcutArm.value {
+                AccessWarningBadge(text: arm.text, icon: "exclamationmark.triangle")
                     .transition(Self.pop)
             }
             #if !os(tvOS)
@@ -321,11 +331,13 @@ struct StreamBadgeStack: View {
         .animation(.easeOut(duration: 0.2), value: model.notices.micMute.value)
         .animation(.easeOut(duration: 0.2), value: model.notices.accessWarning.value)
         .animation(.easeOut(duration: 0.2), value: model.notices.launch.value)
+        .animation(.easeOut(duration: 0.2), value: model.notices.shortcutArm.isShown)
         .animation(.easeOut(duration: 0.2), value: model.notices.accessLimited)
         .animation(.easeOut(duration: 0.2), value: statsVerbosity)
         .animation(.easeOut(duration: 0.2), value: model.notices.motionUnreachable.value)
         .animation(.easeOut(duration: 0.2), value: model.notices.sc2Captured.isShown)
         .animation(.easeOut(duration: 0.2), value: model.notices.sc2Refused.isShown)
+        .animation(.easeOut(duration: 0.2), value: model.notices.touchFallback.isShown)
         .animation(.easeOut(duration: 0.6), value: model.notices.exitHint.isShown)
         .animation(.easeOut(duration: 0.2), value: model.notices.vrrWarning)
     }
@@ -343,14 +355,12 @@ struct VrrWarningBadge: View {
             Image(systemName: "exclamationmark.triangle")
                 .font(.system(size: 13, weight: .semibold))
                 .foregroundStyle(.yellow)
-            Text(
-                "macOS 26 stutters with variable refresh rate (ProMotion) on. Turn it off in "
-                    + "System Settings → Displays, or update macOS.")
+            Text(L10n.appleVrrWarning)
                 .font(.geist(12, .medium, relativeTo: .caption))
                 .foregroundStyle(.white.opacity(0.9))
-            Button("Dismiss", action: dismiss)
+            Button(L10n.commonDismiss, action: dismiss)
                 .font(.geist(12, relativeTo: .caption))
-            Button("Don't warn again", action: mute)
+            Button(L10n.appleVrrDontWarn, action: mute)
                 .font(.geist(12, relativeTo: .caption))
         }
         .padding(.horizontal, 14)
@@ -383,8 +393,7 @@ struct ExitHintBadge: View {
 /// Not a control: the fix is the Controller type setting, which is not
 /// reachable mid-stream on every platform, and changing it applies from the next session anyway.
 /// So this states the fact and names the setting, in the HUD's glass language, and gets out of the
-/// way — the alternative is what shipped before, which was a gyro that silently did nothing with
-/// no way to tell that from a broken sensor.
+/// way. Without it the gyro silently does nothing, which reads as a broken sensor.
 ///
 /// Every platform: a DualSense on an Apple TV is an ordinary way to play, and it is exactly the
 /// pad this can happen to.
@@ -394,7 +403,7 @@ struct MotionUnreachableBadge: View {
             Image(systemName: "gyroscope")
                 .font(.system(size: 13, weight: .semibold))
                 .foregroundStyle(.yellow)
-            Text("Motion won't reach this session — set Controller type to DualSense")
+            Text(L10n.noticeMotionUnreachable)
                 .font(.geist(12, .medium, relativeTo: .caption))
                 .foregroundStyle(.white.opacity(0.9))
         }
@@ -403,9 +412,7 @@ struct MotionUnreachableBadge: View {
         .glassBackground(Capsule())
         .environment(\.colorScheme, .dark) // reads over any frame, like the resize overlay
         .accessibilityElement(children: .combine)
-        .accessibilityLabel(
-            "This controller's motion will not reach the game. "
-                + "Set Controller type to DualSense to enable it.")
+        .accessibilityLabel(L10n.appleMotionUnreachableA11y)
     }
 }
 
@@ -420,7 +427,7 @@ struct Sc2CapturedBadge: View {
             Image(systemName: "gamecontroller.fill")
                 .font(.system(size: 13, weight: .semibold))
                 .foregroundStyle(.green)
-            Text("Steam Controller passing through")
+            Text(L10n.appleSc2PassingThrough)
                 .font(.geist(12, .medium, relativeTo: .caption))
                 .foregroundStyle(.white.opacity(0.9))
         }
@@ -429,17 +436,16 @@ struct Sc2CapturedBadge: View {
         .glassBackground(Capsule())
         .environment(\.colorScheme, .dark) // reads over any frame, like the resize overlay
         .accessibilityElement(children: .combine)
-        .accessibilityLabel(
-            "Steam Controller connected — passing through to the host as itself.")
+        .accessibilityLabel(L10n.appleSc2PassingThroughA11y)
     }
 }
 
 #if !os(tvOS)
-/// The session's access chip (per-client access §7) — "Controller only · ends in 1 h 58 m".
-/// Rides over the stream for the life of a LIMITED session, at every stats tier and with the
-/// overlay off entirely, in the badges' glass language: what this session may do (and for how
+/// The session's access chip (per-client access §7) — "Controller only · ends in 1 h 58 min".
+/// Rides over the stream for the life of a LIMITED session, at every stats tier but Off (see
+/// `StreamBadgeStack`), in the badges' glass language: what this session may do (and for how
 /// long) is not a statistic, and a guest whose keyboard does nothing deserves the why on
-/// screen. Never mounted for full-and-permanent sessions — today's look does not change.
+/// screen. Never mounted for full-and-permanent sessions.
 /// (tvOS states the same fact as a stats-overlay line instead — a chip would fight the couch
 /// UI's single-focus rule.)
 struct AccessChipBadge: View {
@@ -452,9 +458,7 @@ struct AccessChipBadge: View {
             Image(systemName: "lock.fill")
                 .font(.system(size: 13, weight: .semibold))
                 .foregroundStyle(.white.opacity(0.75))
-            Text(remainingSecs == 0
-                ? label
-                : "\(label) · ends in \(SessionModel.accessCountdown(remainingSecs))")
+            Text(levelAndEnd(separator: " \u{b7} "))
                 .font(.geist(12, .medium, relativeTo: .caption))
                 .foregroundStyle(.white.opacity(0.9))
         }
@@ -463,10 +467,15 @@ struct AccessChipBadge: View {
         .glassBackground(Capsule())
         .environment(\.colorScheme, .dark) // reads over any frame, like the resize overlay
         .accessibilityElement(children: .combine)
-        .accessibilityLabel(
-            remainingSecs == 0
-                ? "Access level: \(label)"
-                : "Access level: \(label), ends in \(SessionModel.accessCountdown(remainingSecs))")
+        .accessibilityLabel(L10n.appleAccessLevelA11y)
+        .accessibilityValue(levelAndEnd(separator: ", "))
+    }
+
+    /// The level, then how long it lasts; the level alone while the access is permanent.
+    private func levelAndEnd(separator: String) -> String {
+        guard remainingSecs != 0 else { return label }
+        return [label, SessionModel.accessChipEnd(remainingSecs)]
+            .joined(separator: separator)
     }
 }
 #endif
@@ -501,14 +510,14 @@ struct AccessWarningBadge: View {
 /// The microphone notice: "Microphone muted" or "Microphone live", for a moment after the
 /// switch, whichever surface made it. It rides over the stream INDEPENDENT of the stats overlay
 /// (which the user may have cycled off), in the HUD's glass language, sized like the
-/// start-of-stream banner it shares the bottom edge with.
+/// `ExitHintBadge` it shares the bottom edge with.
 ///
 /// Not a standing badge and not a control. The state stays readable where it is flipped: the
 /// touch disc and the dial's slot both show it.
 struct MicNoticeBadge: View {
     let muted: Bool
 
-    private var text: String { muted ? "Microphone muted" : "Microphone live" }
+    private var text: LocalizedStringResource { muted ? L10n.noticeMicMuted : L10n.noticeMicLive }
 
     var body: some View {
         HStack(spacing: 7) {
@@ -532,20 +541,21 @@ struct MicNoticeBadge: View {
 #if os(iOS) || os(visionOS)
 /// Device display geometry the overlay needs but UIKit doesn't expose publicly.
 enum DeviceMetrics {
-    /// The physical display's corner radius. There's no public API for it, so read the private
-    /// `_displayCornerRadius` via KVC on the active window scene's screen, guarded by a fallback that
-    /// approximates a modern rounded device — a future OS that hides the key just yields a slightly
-    /// less-perfect inset, never a crash. The key is assembled from parts so it isn't a plain literal
-    /// in the binary; note the App Store private-API consideration regardless.
+    /// The physical display's corner radius, read from the screen's private
+    /// `_displayCornerRadius` by KVC: there is no public API. KVC raises on a key the object
+    /// lacks, so the read is behind `responds(to:)`, and a screen without it gets 44, close to
+    /// a modern rounded device. The key is assembled from parts so it is no plain literal in
+    /// the binary; it is private API all the same.
     static var displayCornerRadius: CGFloat {
         #if os(visionOS)
-        return 46 // every visionOS window's corner radius
+        return 46 // an assumed visionOS window corner radius
         #else
         let key = ["_display", "Corner", "Radius"].joined()
         guard
             let screen = UIApplication.shared.connectedScenes
                 .compactMap({ $0 as? UIWindowScene })
                 .first?.screen,
+            screen.responds(to: NSSelectorFromString(key)),
             let radius = screen.value(forKey: key) as? NSNumber,
             radius.doubleValue > 0
         else { return 44 }
@@ -565,7 +575,7 @@ struct TouchFallbackBadge: View {
             Image(systemName: "hand.tap")
                 .font(.system(size: 13, weight: .semibold))
                 .foregroundStyle(.yellow)
-            Text("This host doesn't accept touch — using the trackpad model")
+            Text(L10n.noticeTouchUnsupported)
                 .font(.geist(12, .medium, relativeTo: .caption))
                 .foregroundStyle(.white.opacity(0.9))
         }
@@ -574,7 +584,6 @@ struct TouchFallbackBadge: View {
         .glassBackground(Capsule())
         .environment(\.colorScheme, .dark)
         .accessibilityElement(children: .combine)
-        .accessibilityLabel(
-            "This host does not accept touch input. Fingers drive the cursor as a trackpad instead.")
+        .accessibilityLabel(L10n.appleTouchUnsupportedA11y)
     }
 }

@@ -21,10 +21,9 @@ final class PresentPacingTests: XCTestCase {
         XCTAssertEqual(gate.drainForced(), 0, "no stale present was force-cleared")
     }
 
-    /// Depth 2 (the PUNKTFUNK_GATE_DEPTH ladder rung — no longer a default; see
-    /// `SessionPresenter.gateDepth`'s standing-queue post-mortem): a second present may queue
-    /// behind the flip scanning out — the bound only bites at the THIRD. One release (a glass
-    /// callback) reopens exactly one slot.
+    /// Depth 2 (the PUNKTFUNK_GATE_DEPTH ladder rung off macOS, see `SessionPresenter.gateDepth`):
+    /// a second present may queue behind the flip scanning out — the bound only bites at the
+    /// THIRD. One release (a glass callback) reopens exactly one slot.
     func testGateDepthTwoAdmitsTwoInFlightPresents() {
         let gate = PresentGate(capacity: 2)
         XCTAssertTrue(gate.tryAcquire(now: 0))
@@ -49,9 +48,9 @@ final class PresentPacingTests: XCTestCase {
         XCTAssertFalse(gate.tryAcquire(now: 10 + PresentGate.staleAfter + 0.02))
     }
 
-    /// The lost-handler insurance: a present whose handler never fires (the macOS "presents
-    /// aren't damage" hazard class) must not freeze the stream — past `staleAfter` the gate
-    /// force-opens and counts the event for the PUNKTFUNK_PRESENT_DEBUG `forced` stat.
+    /// The lost-handler insurance: a present whose handler never fires must not freeze the
+    /// stream — past `staleAfter` the gate force-opens and counts the event for the
+    /// PUNKTFUNK_PRESENT_DEBUG `forced` stat.
     func testGateForceOpensAfterStaleTimeout() {
         let gate = PresentGate()
         XCTAssertTrue(gate.tryAcquire(now: 10))
@@ -107,7 +106,7 @@ final class PresentPacingTests: XCTestCase {
     // MARK: - FrameStore (the decoded-frame hand-off, both intents)
 
     /// Newest-wins (latency): submit replaces the undisplayed frame, take clears, putBack
-    /// restores only into an empty slot — the exact pre-rebuild ReadyRing semantics.
+    /// restores only into an empty slot.
     func testFrameStoreNewestWins() {
         let store = FrameStore<Int>(policy: .newestWins)
         XCTAssertNil(store.take())
@@ -119,7 +118,7 @@ final class PresentPacingTests: XCTestCase {
         store.submit(8) // a fresh decode beats the putBack
         store.putBack(7)
         XCTAssertEqual(store.take(), 8)
-        XCTAssertEqual(store.drainSubmitted(), 3)
+        XCTAssertEqual(store.submittedTotal(), 3)
         let smoothing = store.drainSmoothing()
         XCTAssertEqual(smoothing.overflowDrops, 0)
         XCTAssertEqual(smoothing.underflows, 0)
@@ -173,8 +172,8 @@ final class PresentPacingTests: XCTestCase {
 
     // MARK: - LinkStallPolicy (stage-4's stale-link ladder)
 
-    /// First stall relinks; a stall inside the window after that relink rebuilds (the field
-    /// shape: one vend, then silence); a link that ran clean past the window relinks afresh.
+    /// First stall relinks; a stall inside the window after that relink rebuilds (a wedged
+    /// layer vends once, then falls silent); a link that ran clean past the window relinks afresh.
     func testLinkStallPolicyRelinksOnceThenRebuilds() {
         var policy = LinkStallPolicy(rebuildWindow: 2)
         XCTAssertEqual(policy.onStall(now: 10), .relink, "the first stall gets a relink")
@@ -216,8 +215,8 @@ final class PresentPacingTests: XCTestCase {
         XCTAssertEqual(dog.lastVend, 100.625)
     }
 
-    /// The field shape of a wedged layer: a relink, one vend, silence again within 2 s. The
-    /// report fires once, then the watchdog holds until the system shows a frame.
+    /// A wedged layer: a relink, one vend, silence again within 2 s. The report fires once,
+    /// then the watchdog holds until the system shows a frame.
     func testWatchdogReportsAWedgeOnceThenHoldsUntilGlass() {
         var dog = LinkWatchdog(now: 100)
         XCTAssertEqual(
@@ -285,22 +284,6 @@ final class PresentPacingTests: XCTestCase {
         XCTAssertNil(box.take(), "take empties the slot")
     }
 
-    /// `putBack` fills only an EMPTY slot: the render thread returning a drawable it took but
-    /// didn't present must never clobber a fresher one the link vended in between.
-    func testLatestBoxPutBackNeverClobbersAFresherPut() {
-        let box = LatestBox<Int>()
-        box.put(1)
-        let stale = box.take()
-        XCTAssertEqual(stale, 1)
-        box.putBack(stale!)
-        XCTAssertEqual(box.take(), 1, "putBack into a still-empty slot restores the value")
-        box.put(2)
-        let taken = box.take()
-        box.put(3) // the link vends a fresher drawable while the render thread holds `taken`
-        box.putBack(taken!)
-        XCTAssertEqual(box.take(), 3, "the fresher vend wins over the stale return")
-    }
-
     /// The render thread drops a drawable past its pick: only that one, never a fresher vend.
     func testLatestBoxTakeWhereChecksTheValueItTakes() {
         let box = LatestBox<Int>()
@@ -314,57 +297,34 @@ final class PresentPacingTests: XCTestCase {
 
     // MARK: - PresenterChoice
 
-    /// iOS and tvOS default to the deadline link, macOS to arrival-paced Metal. No selection or an
-    /// unknown value falls back to the platform choice.
+    /// No selection, an empty env var or an unknown value falls back to
+    /// `PresenterChoice.platformDefault`, which decides each platform's presenter.
     func testPresenterChoiceFallsBackToPlatformDefault() {
         #if os(iOS) || os(visionOS) || os(tvOS)
         XCTAssertEqual(PresenterChoice.platformDefault, .stage4)
         #else
         XCTAssertEqual(PresenterChoice.platformDefault, .stage2)
         #endif
-        XCTAssertEqual(
-            PresenterChoice.resolve(setting: nil, env: nil, allowStage1: true),
-            PresenterChoice.platformDefault)
-        XCTAssertEqual(
-            PresenterChoice.resolve(setting: "garbage", env: nil, allowStage1: true),
-            PresenterChoice.platformDefault)
-        XCTAssertEqual(
-            PresenterChoice.resolve(setting: "stage2", env: nil, allowStage1: true), .stage2)
+        for env in [nil, "", "garbage"] {
+            XCTAssertNil(PresenterChoice.explicit(env: env), "\(String(describing: env))")
+            XCTAssertEqual(PresenterChoice.resolve(env: env), PresenterChoice.platformDefault)
+        }
     }
 
-    func testPresenterChoiceResolvesStage3FromSettingAndEnv() {
-        XCTAssertEqual(
-            PresenterChoice.resolve(setting: "stage3", env: nil, allowStage1: true), .stage3)
-        // The env override wins over the persisted setting (A/B without touching settings)…
-        XCTAssertEqual(
-            PresenterChoice.resolve(setting: "stage2", env: "stage3", allowStage1: true), .stage3)
-        XCTAssertEqual(
-            PresenterChoice.resolve(setting: "stage3", env: "stage2", allowStage1: true), .stage2)
-        // …but an EMPTY env var is "unset", not an override.
-        XCTAssertEqual(
-            PresenterChoice.resolve(setting: "stage3", env: "", allowStage1: true), .stage3)
+    func testPresenterChoiceResolvesTheStagesFromEnv() {
+        XCTAssertEqual(PresenterChoice.resolve(env: "stage1"), .stage1)
+        XCTAssertEqual(PresenterChoice.resolve(env: "stage2"), .stage2)
+        XCTAssertEqual(PresenterChoice.resolve(env: "stage3"), .stage3)
     }
 
-    /// "stage4" (deadline pacing) resolves only on iOS/tvOS. On macOS — whose present path is
-    /// entangled with the sync-off/DCP-panic saga — a synced-over "stage4" value maps back to
-    /// the platform default instead of engaging an unvalidated pacing.
+    /// "stage4" (deadline pacing) resolves only off macOS, whose present path has separate
+    /// synchronization constraints; there it maps back to the platform default.
     func testPresenterChoiceGatesStage4ToVsyncLatchPlatforms() {
         #if os(macOS)
-        XCTAssertNil(PresenterChoice.explicit(setting: "stage4", env: nil, allowStage1: true))
-        XCTAssertEqual(
-            PresenterChoice.resolve(setting: "stage4", env: nil, allowStage1: true), .stage2)
-        XCTAssertEqual(
-            PresenterChoice.resolve(setting: nil, env: "stage4", allowStage1: true), .stage2)
+        XCTAssertNil(PresenterChoice.explicit(env: "stage4"))
+        XCTAssertEqual(PresenterChoice.resolve(env: "stage4"), .stage2)
         #else
-        XCTAssertEqual(
-            PresenterChoice.explicit(setting: "stage4", env: nil, allowStage1: true), .stage4)
-        XCTAssertEqual(
-            PresenterChoice.resolve(setting: nil, env: "stage4", allowStage1: true), .stage4)
-        // The env override wins over the persisted setting, both directions.
-        XCTAssertEqual(
-            PresenterChoice.resolve(setting: "stage4", env: "stage3", allowStage1: true), .stage3)
-        XCTAssertEqual(
-            PresenterChoice.resolve(setting: "stage2", env: "stage4", allowStage1: true), .stage4)
+        XCTAssertEqual(PresenterChoice.resolve(env: "stage4"), .stage4)
         #endif
     }
 
@@ -373,47 +333,20 @@ final class PresentPacingTests: XCTestCase {
     func testDecodedPresenterIsIOSAndTvOSOnly() {
         #if os(tvOS) || os(iOS)
         if #available(iOS 17.4, tvOS 17.4, *) {
-            XCTAssertEqual(
-                PresenterChoice.explicit(setting: nil, env: "decoded", allowStage1: true), .decoded)
+            XCTAssertEqual(PresenterChoice.explicit(env: "decoded"), .decoded)
         } else {
-            XCTAssertNil(
-                PresenterChoice.explicit(setting: nil, env: "decoded", allowStage1: true))
+            XCTAssertNil(PresenterChoice.explicit(env: "decoded"))
         }
         #else
-        XCTAssertNil(
-            PresenterChoice.explicit(setting: nil, env: "decoded", allowStage1: true))
+        XCTAssertNil(PresenterChoice.explicit(env: "decoded"))
         #endif
-    }
-
-    /// Stage-1 (the freeze-prone system-layer diagnostic) resolves only where allowed (DEBUG
-    /// builds); a leftover "stage1" value in a release build maps back to the platform default.
-    func testPresenterChoiceGatesStage1() {
-        XCTAssertEqual(
-            PresenterChoice.resolve(setting: "stage1", env: nil, allowStage1: true), .stage1)
-        XCTAssertEqual(
-            PresenterChoice.resolve(setting: "stage1", env: nil, allowStage1: false),
-            PresenterChoice.platformDefault)
-        XCTAssertEqual(
-            PresenterChoice.resolve(setting: nil, env: "stage1", allowStage1: false),
-            PresenterChoice.platformDefault)
-    }
-
-    /// `explicit` is nil exactly when `resolve` would fall back to the platform default — the
-    /// distinction the codec-conditional pacing default rides on.
-    func testPresenterChoiceExplicitIsNilWithoutASelection() {
-        XCTAssertNil(PresenterChoice.explicit(setting: nil, env: nil, allowStage1: true))
-        XCTAssertNil(PresenterChoice.explicit(setting: "garbage", env: nil, allowStage1: true))
-        XCTAssertNil(PresenterChoice.explicit(setting: "stage1", env: nil, allowStage1: false))
-        XCTAssertEqual(
-            PresenterChoice.explicit(setting: "stage2", env: nil, allowStage1: true), .stage2)
-        XCTAssertEqual(
-            PresenterChoice.explicit(setting: nil, env: "stage3", allowStage1: true), .stage3)
     }
 
     // MARK: - Session pacing
 
-    /// Stage-2 is arrival pacing for every codec, PyroWave included: the glass gate cost about a
-    /// refresh per frame and never prevented the DCP panic. Explicit stages keep their pacing.
+    /// Stage-2 is arrival pacing for every codec, PyroWave included: the glass gate costs a
+    /// refresh whenever its callback's latency pushes the next present past a vsync. Explicit
+    /// stages keep their pacing.
     func testPacingMapsStagesTheSameForEveryCodec() {
         XCTAssertEqual(SessionPresenter.pacing(for: .stage2, codec: .pyrowave), .arrival)
         XCTAssertEqual(SessionPresenter.pacing(for: .stage2, codec: .hevc), .arrival)
@@ -708,6 +641,137 @@ final class PresentPacingTests: XCTestCase {
             adaptiveSync: true, priority: .latency, pacing: .glass))
     }
 
+    func testDisplaySyncOnlyFullscreenOnAnAdaptiveSyncMonitorFromMacOS27() {
+        func sync(
+            env: String? = nil, os: Int = 27, fullscreen: Bool = true, anyInterval: Bool = true
+        ) -> Bool {
+            Stage2Pipeline.displaySync(
+                env: env, osMajor: os, fullscreen: fullscreen, anyInterval: anyInterval)
+        }
+        XCTAssertTrue(sync())
+        XCTAssertTrue(sync(os: 28))
+        XCTAssertFalse(sync(os: 26))
+        XCTAssertFalse(sync(fullscreen: false), "a window, or one nobody sees")
+        XCTAssertFalse(sync(anyInterval: false), "a ProMotion or fixed panel")
+        XCTAssertFalse(sync(env: "0"))
+        XCTAssertTrue(sync(env: "1", os: 26, fullscreen: false, anyInterval: false))
+    }
+
+    func testOnlyAnAdaptiveSyncMonitorRefreshesAtAnyInterval() {
+        XCTAssertTrue(PanelInfo(minHz: 48, maxHz: 240).refreshesAtAnyInterval)
+        XCTAssertFalse(
+            PanelInfo(minHz: 24, maxHz: 120, granularity: 1.0 / 240).refreshesAtAnyInterval,
+            "ProMotion steps")
+        XCTAssertFalse(PanelInfo(minHz: 60, maxHz: 60).refreshesAtAnyInterval, "a fixed panel")
+        XCTAssertFalse(PanelInfo(minHz: 0, maxHz: 0).refreshesAtAnyInterval, "an unknown panel")
+    }
+
+    func testFullscreenNeedsAReportFromTheViewAndAWindowThatShows() {
+        let pacer = ScanoutPacer()
+        XCTAssertFalse(pacer.isFullscreen, "the probing default is not a report")
+        pacer.setDirectPossible(true, now: 0)
+        XCTAssertTrue(pacer.isFullscreen)
+        pacer.setVisible(false)
+        XCTAssertFalse(pacer.isFullscreen, "on another Space")
+        pacer.setVisible(true)
+        XCTAssertTrue(pacer.isFullscreen)
+        pacer.setDirectPossible(false, now: 1)
+        XCTAssertFalse(pacer.isFullscreen)
+    }
+
+    func testOnlyAPlainRepeatFromAVideoDecoderRepeatsThePicture() {
+        let repeatBit = PunktfunkConnection.userFlagRepeat
+        XCTAssertTrue(Stage2Pipeline.repeatsPicture(flags: repeatBit, wavelet: false))
+        XCTAssertFalse(Stage2Pipeline.repeatsPicture(flags: 0, wavelet: false))
+        XCTAssertFalse(
+            Stage2Pipeline.repeatsPicture(flags: repeatBit, wavelet: true),
+            "any PyroWave frame may heal the one before it")
+        for endsLoss in [
+            PunktfunkConnection.flagSOF, PunktfunkConnection.userFlagRecoveryPoint,
+            PunktfunkConnection.userFlagRecoveryAnchor,
+        ] {
+            XCTAssertFalse(
+                Stage2Pipeline.repeatsPicture(flags: repeatBit | endsLoss, wavelet: false))
+        }
+    }
+
+    func testRepeatSkipShowsARepeatOnlyForAStillPicture() {
+        var skip = RepeatSkip()
+        let hold = 1.0 / 48
+        func repeatSkipped(
+            at now: CFTimeInterval, dropped: Int = 0, synced: Bool = true,
+            hold: CFTimeInterval = hold
+        ) -> Bool {
+            skip.skips(
+                repeatsPicture: true, dropped: dropped, synced: synced, now: now,
+                longestHold: hold)
+        }
+        func newPicture(at now: CFTimeInterval) {
+            XCTAssertFalse(
+                skip.skips(
+                    repeatsPicture: false, dropped: 0, synced: true, now: now,
+                    longestHold: hold))
+            skip.presented(at: now)
+        }
+
+        XCTAssertFalse(repeatSkipped(at: 10), "the session's first frame, even a repeat")
+        skip.presented(at: 10)
+        // A 20 fps game on a host that repeats every 6 ms.
+        newPicture(at: 10.200)
+        XCTAssertTrue(repeatSkipped(at: 10.206))
+        XCTAssertTrue(repeatSkipped(at: 10.244))
+        newPicture(at: 10.250)
+        // The picture goes still.
+        XCTAssertTrue(repeatSkipped(at: 10.340), "90 ms after the last new picture")
+        XCTAssertFalse(repeatSkipped(at: 10.351), "still for 100 ms")
+        skip.presented(at: 10.351)
+        XCTAssertTrue(repeatSkipped(at: 10.357), "6 ms after the last present")
+        XCTAssertFalse(repeatSkipped(at: 10.363), "half the longest hold after it")
+        skip.presented(at: 10.363)
+        XCTAssertFalse(repeatSkipped(at: 10.365, synced: false), "an unsynced present")
+        XCTAssertFalse(repeatSkipped(at: 10.365, hold: 0), "an unknown panel, still picture")
+    }
+
+    func testRepeatSkipNeverHidesAPictureThePanelHasNotShown() {
+        var skip = RepeatSkip()
+        let hold = 1.0 / 48
+        func take(_ repeatsPicture: Bool, at now: CFTimeInterval, dropped: Int = 0) -> Bool {
+            skip.skips(
+                repeatsPicture: repeatsPicture, dropped: dropped, synced: true, now: now,
+                longestHold: hold)
+        }
+        XCTAssertFalse(take(false, at: 10))
+        skip.presented(at: 10)
+        XCTAssertFalse(
+            take(true, at: 10.006, dropped: 1), "the store dropped a frame before this repeat")
+        skip.presented(at: 10.006)
+        // A new picture is taken and its render fails: nothing reaches the panel.
+        XCTAssertFalse(take(false, at: 10.020))
+        XCTAssertFalse(take(true, at: 10.026), "the picture before this repeat never showed")
+        skip.presented(at: 10.026)
+        XCTAssertTrue(take(true, at: 10.032), "now it has")
+    }
+
+    func testStoreCountsTheFramesDroppedBeforeATake() {
+        let store = FrameStore<Int>(policy: .newestWins)
+        store.submit(1)
+        XCTAssertEqual(store.take(), 1)
+        XCTAssertEqual(store.droppedBeforeLastTake, 0)
+        store.submit(2)
+        store.submit(3)
+        XCTAssertEqual(store.take(), 3)
+        XCTAssertEqual(store.droppedBeforeLastTake, 1)
+        store.submit(4)
+        store.submit(5)
+        XCTAssertEqual(store.droppedBeforeLastTake, 1, "fixed by the take, not by later submits")
+        XCTAssertEqual(store.take(), 5)
+        XCTAssertEqual(store.droppedBeforeLastTake, 1)
+        XCTAssertNil(store.take())
+        store.submit(6)
+        XCTAssertEqual(store.take(), 6)
+        XCTAssertEqual(store.droppedBeforeLastTake, 0)
+    }
+
     func testAdaptiveSlotRegimeUsesSparseImmediateAndDenseSlots() {
         var sparse = AdaptiveSlotRegime()
         XCTAssertTrue(sparse.update(ptsNs: 1_000_000_000))
@@ -811,10 +875,8 @@ final class PresentPacingTests: XCTestCase {
 
     // MARK: - Glass-gate depth
 
-    /// The in-flight present budget is 1 EVERYWHERE: any deeper gate keeps a standing queue —
-    /// the 2026-07 iPad depth-2 experiment regressed display latency 14→22–28 ms (see
-    /// `SessionPresenter.gateDepth`'s post-mortem). macOS additionally pins the env lever (glass
-    /// there is the swapID-panic mitigation — strict serialization is its point);
+    /// The in-flight present budget is 1 EVERYWHERE: any deeper gate keeps a standing queue (see
+    /// `SessionPresenter.gateDepth`). macOS additionally pins the env lever;
     /// PUNKTFUNK_GATE_DEPTH still reproduces the standing-queue ladder on iOS/tvOS.
     /// Out-of-range/garbage values are ignored.
     func testGateDepthPlatformDefaultsAndEnvOverride() {

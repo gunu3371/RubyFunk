@@ -71,6 +71,7 @@ fn parse_compositor(s: &str) -> Option<crate::vdisplay::Compositor> {
         "hyprland" => Some(Hyprland),
         "niri" | "biri" => Some(Niri),
         "umbriel" => Some(Umbriel),
+        "mango" | "mangowm" | "mangowc" => Some(Mango),
         "wlroots" | "sway" | "river" => Some(Wlroots),
         _ => None,
     }
@@ -162,13 +163,13 @@ fn base_catalog() -> Vec<AppEntry> {
 /// collide with the small Desktop / apps.json ids.
 const LIBRARY_ID_BASE: u32 = 0x4000_0000;
 
-/// Layer [`crate::library::all_games`] onto `apps`. Moonlight caches appids, so
-/// each title's `<ID>` is a stable hash of its library id, then linear-probed
-/// off any id already in `apps`.
+/// Layer [`crate::library::all_games`] onto `apps`, each title that [`streams_as_app`].
+/// Moonlight caches appids, so each title's `<ID>` is a stable hash of its library id, then
+/// linear-probed off any id already in `apps`.
 fn append_library(apps: &mut Vec<AppEntry>) {
     let mut used: std::collections::HashSet<u32> = apps.iter().map(|a| a.id).collect();
     for g in crate::library::all_games() {
-        if g.launch.is_none() {
+        if !streams_as_app(&g) {
             continue;
         }
         let mut id = stable_app_id(&g.id);
@@ -189,6 +190,12 @@ fn append_library(apps: &mut Vec<AppEntry>) {
     }
 }
 
+/// A library title is a Moonlight app when it launches, except the host's Game Mode tile:
+/// app 2, "Steam", is that already.
+fn streams_as_app(g: &crate::library::GameEntry) -> bool {
+    g.launch.is_some() && g.id != crate::library::GAME_MODE_ID
+}
+
 /// FNV-1a-32 of `library_id`, folded into [`LIBRARY_ID_BASE`]. Moonlight caches
 /// the result, so the hash must stay byte-stable.
 fn stable_app_id(library_id: &str) -> u32 {
@@ -200,14 +207,34 @@ fn stable_app_id(library_id: &str) -> u32 {
     LIBRARY_ID_BASE | (h & 0x3FFF_FFFF)
 }
 
+/// The entry `id` names in the catalog as it is now: `/launch` and RTSP must not open a title
+/// hidden or removed since the last `/applist`.
 pub fn by_id(id: u32) -> Option<AppEntry> {
     catalog().into_iter().find(|a| a.id == id)
 }
 
+/// [`catalog`], built at most once per [`CATALOG_TTL`], for `/applist` and `/appasset`.
+/// Moonlight asks `/appasset` once per title, and each build reads `apps.json` and walks the
+/// whole library.
+fn recent_catalog() -> std::sync::Arc<Vec<AppEntry>> {
+    type Built = std::sync::Mutex<Option<(std::time::Instant, std::sync::Arc<Vec<AppEntry>>)>>;
+    static LAST: Built = std::sync::Mutex::new(None);
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, apps)) = last.as_ref().filter(|(at, _)| at.elapsed() < CATALOG_TTL) {
+        return apps.clone();
+    }
+    let apps = std::sync::Arc::new(catalog());
+    *last = Some((std::time::Instant::now(), apps.clone()));
+    apps
+}
+
+/// 5 s: one build per run of cover requests. A library edit reaches `/applist` within that.
+const CATALOG_TTL: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// Cover for `appid`, else the baked tile for its mark. Blocking (disk + network) — call
 /// off the async runtime.
 pub fn appasset_bytes(appid: u32) -> Option<(Vec<u8>, String)> {
-    let app = by_id(appid)?;
+    let app = recent_catalog().iter().find(|a| a.id == appid).cloned()?;
     app.library_id
         .as_deref()
         .and_then(crate::library::fetch_box_art)
@@ -227,6 +254,7 @@ fn tile_png(icon: &str) -> Option<&'static [u8]> {
         "gog" => include_bytes!("../../assets/gamestream/gog.png").as_slice(),
         "xbox" => include_bytes!("../../assets/gamestream/xbox.png").as_slice(),
         "hydra" => include_bytes!("../../assets/gamestream/hydra.png").as_slice(),
+        "ubisoft" => include_bytes!("../../assets/gamestream/ubisoft.png").as_slice(),
         _ => return None,
     })
 }
@@ -236,7 +264,7 @@ fn tile_png(icon: &str) -> Option<&'static [u8]> {
 /// text node before the first `<App>`; a pretty-print newline then throws
 /// `NoSuchElementException`. `IsHdrSupported` is each entry's own route ([`hdr_by_entry`]).
 pub fn applist_xml() -> String {
-    let apps = catalog();
+    let apps = recent_catalog();
     let encoder = crate::encode::resolve();
     let mut xml =
         String::from("<?xml version=\"1.0\" encoding=\"utf-8\"?><root status_code=\"200\">");
@@ -314,11 +342,24 @@ mod tests {
         assert_eq!(ids.len(), uniq.len(), "duplicate GameStream ids in catalog");
     }
 
+    /// The host's Game Mode tile stays off `/applist`; a title that launches does not.
+    #[test]
+    fn the_game_mode_tile_is_no_moonlight_app() {
+        let tile = crate::library::game_mode_entry(true, false).expect("offered");
+        assert!(!streams_as_app(&tile));
+        let game = crate::library::GameEntry {
+            id: "steam:570".into(),
+            ..tile
+        };
+        assert!(streams_as_app(&game));
+    }
+
     /// 600x800: Moonlight titles 628x888 and 200x266 art as its own placeholder.
     #[test]
     fn every_mark_tile_is_a_600x800_png() {
         for icon in [
             "monitor", "steam", "lutris", "heroic", "playnite", "epic", "gog", "xbox", "hydra",
+            "ubisoft",
         ] {
             let png = tile_png(icon).unwrap_or_else(|| panic!("no tile for {icon}"));
             assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"), "{icon} is not a PNG");

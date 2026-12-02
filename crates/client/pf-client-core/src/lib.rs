@@ -3,8 +3,7 @@
 //! needs; `clients/apple` is the client there.
 //!
 //! Nothing here may depend on a UI toolkit. Frames reach the screen through `session`'s
-//! `SessionHandle` channels and `video`'s `DecodedImage` (RGBA, dmabuf fds, or a decoded
-//! VkImage).
+//! `SessionHandle` channels and `video`'s `DecodedImage`.
 //!
 //! Audio is the one per-OS swap: `audio.rs` (PipeWire) vs `audio_wasapi.rs` (WASAPI),
 //! selected by `#[path]` so the session pump only names `crate::audio`. `keymap` stays
@@ -21,10 +20,12 @@ pub mod audio;
 // Playback counters both audio backends publish. Atomics only: the PipeWire callback is the graph's realtime loop.
 #[cfg(desktop)]
 pub mod audio_vitals;
-// Priority for threads that feed the device callbacks (decode, pad-audio, WASAPI). rtkit / Realtime portal on Linux, MMCSS on Windows.
+// Priority for the client's hot threads: the audio feeders (decode, pad-audio, WASAPI) and the
+// video path. rtkit / Realtime portal on Linux, MMCSS on Windows.
 #[cfg(desktop)]
 pub mod audio_rt;
 // mDNS browse of `_punktfunk._udp`. Android folds the same events behind its JNI poll.
+// Re-exports `host_list`.
 #[cfg(all(
     feature = "discovery",
     any(
@@ -38,6 +39,9 @@ pub mod audio_rt;
 pub mod discovery;
 #[cfg(desktop)]
 pub mod gamepad;
+// The advert fold and the saved-host match, without mDNS, so every target folds the same way.
+#[cfg(portable)]
+pub mod host_list;
 // The pad decisions without SDL (routing, feedback, DualSense packets), so their tests run on the Mac too.
 #[cfg(all(test, target_vendor = "apple"))]
 #[path = "gamepad"]
@@ -45,7 +49,6 @@ mod gamepad {
     mod ds5;
     mod feedback;
     mod route;
-    mod select_gesture;
 }
 // Menu-event synthesizer and pad descriptors. Desktop `gamepad` re-exports them; Android feeds the same synthesizer from Kotlin samples (`design/android-skia-console-port.md`).
 #[cfg(portable)]
@@ -79,7 +82,14 @@ pub mod findings;
 // Host power actions (`design/host-actions.md`). Android gets the row type and labels; ureq stays desktop-gated (Android uses OkHttp).
 #[cfg(portable)]
 pub mod host_actions;
-// Log ring (note/render, std only) on every platform. `send_to_host` stays desktop-gated; Android posts via OkHttp (`SkiaConsole.sendLogs`).
+// A sentence the host sent by the id of its message, worded in this app's language.
+#[cfg(portable)]
+pub mod host_text;
+// Which host screen this device streams (`design/screen-pick.md`); ureq stays desktop-gated.
+#[cfg(portable)]
+pub mod display_targets;
+// Log ring (note/render, std only) on every platform. `send_to_host` stays desktop-gated;
+// Android posts via OkHttp (`SendLogs`).
 #[cfg(portable)]
 pub mod logring;
 // `punktfunk://` grammar (`design/client-deep-links.md`). One parser/emitter, held to the Swift/Kotlin ports by a shared vector file.
@@ -88,11 +98,14 @@ pub mod deeplink;
 // Where a bare launch opens (`design/default-host.md`). One resolver, held to the Swift/Kotlin ports by a shared vector file.
 #[cfg(portable)]
 pub mod start;
-// Connect, the wake state machine, and the session spawn + stdout contract (`design/client-architecture-split.md`).
+// The connect decisions without a process: dial target, trust and exit routes, outcome, wake cadence.
+#[cfg(portable)]
+pub mod connect;
+// Connect plans, the session spawn + stdout contract, the blocking wake (`design/client-architecture-split.md`). Re-exports `connect`.
 #[cfg(desktop)]
 pub mod orchestrate;
 // Session grant snapshot, overlay chip, and AccessUpdate toast (`design/per-client-access.md`).
-// Presentation only; Apple/Android mirror the rules. Gated with session: macOS has no punktfunk-core to name the grants.
+// Presentation only; Apple/Android mirror the rules.
 #[cfg(desktop)]
 pub mod access;
 // Host OS-identity from mDNS `os=` TXT: sanitize + icon-walk order. Apple/Android mirror it rather than link it.
@@ -117,7 +130,7 @@ pub mod overlay_actions;
 // sRGB mixes and WCAG contrast for every client theme, the console's included.
 pub mod rgb;
 pub mod ring;
-// The in-stream keys, chords and gestures, for each client's reference screen.
+// In-stream shortcuts: the bindings, their engine and the reference rows.
 pub mod shortcuts;
 // DualSense voice-coil + speaker on the pad's 4-ch device (0xD1 plane): correlation, per-session renderer, tier-A registry the gamepad worker feeds.
 #[cfg(desktop)]
@@ -148,15 +161,22 @@ pub mod trust;
 // Profiles on a box and the picker rule every shell shares (`design/profiles-and-seats.md` §10).
 #[cfg(portable)]
 pub mod profiles;
+// "Hide for me": a title off the shelf of the profile this device plays as, and back.
+#[cfg(portable)]
+pub mod hide;
 // The unlock of a profile on a person's own account: prompt, device key, refusal.
 #[cfg(portable)]
 pub mod unlock;
 // The `host_sort` / `host_grouping` order every shell on a device shares.
 #[cfg(portable)]
 pub mod host_order;
+#[cfg(portable)]
+pub mod host_status;
 // A library's sections, favorites and play captions, shared the same way.
 #[cfg(portable)]
 pub mod library_layout;
+#[cfg(portable)]
+pub mod library_rows;
 // Client half of the signed-manifest update check (`design/host-update-from-web-console.md`).
 // Linux only: Windows ships inside the host installer, macOS through `clients/apple`.
 #[cfg(all(desktop, target_os = "linux"))]

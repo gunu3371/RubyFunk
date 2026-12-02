@@ -20,6 +20,21 @@ final class MetalPresenterTests: XCTestCase {
             "stage-2 Metal shaders failed to compile (presenter init returned nil)")
     }
 
+    /// The launch warm-up builds the shared pipelines off the main thread; `make()` then uses them.
+    func testWarmBuildsThePipelinesOffTheMainThread() throws {
+        guard MTLCreateSystemDefaultDevice() != nil else {
+            throw XCTSkip("no Metal device available in this environment")
+        }
+        let warmed = expectation(description: "warmed")
+        DispatchQueue.global(qos: .utility).async {
+            XCTAssertFalse(Thread.isMainThread)
+            MetalVideoPresenter.warm()
+            warmed.fulfill()
+        }
+        wait(for: [warmed], timeout: 60)
+        XCTAssertNotNil(MetalVideoPresenter.make(), "the warmed pipelines build a presenter")
+    }
+
     /// Linear always takes half-float; the env lever picks the PQ drawable over the device rule.
     func testHDRDrawableFormat() {
         XCTAssertEqual(hdrDrawableFormat(linear: true, env: "10", halfFloatPQ: false), .rgba16Float)
@@ -101,8 +116,8 @@ final class MetalPresenterTests: XCTestCase {
 
     /// A 10-bit SDR session presents through the 10-bit SDR drawable: sRGB-tagged like 8-bit SDR,
     /// no EDR, no metadata — and the layer must actually vend that format, which is the one thing
-    /// the SDK's stale "two supported values" comment cannot tell us. HDR outranks the depth flag,
-    /// and an 8-bit session keeps the 8-bit drawable.
+    /// the "two supported values" comment in the macOS 27 SDK's `CAMetalLayer.h` cannot tell us.
+    /// HDR outranks the depth flag, and an 8-bit session keeps the 8-bit drawable.
     func testConfigureTenBitSDRWidensTheDrawable() throws {
         guard let presenter = MetalVideoPresenter.make() else {
             throw XCTSkip("no Metal device available in this environment")
@@ -150,10 +165,31 @@ final class MetalPresenterTests: XCTestCase {
             "a 10-bit SDR frame reconciles the layer to the 10-bit drawable")
     }
 
-    /// `render` with a freshly-allocated NV12 buffer must present without crashing or hanging — the
-    /// main-thread present path is the highest-risk part of the stage-2 rewrite. (A headless CI with no
-    /// display can still allocate a drawable from a CAMetalLayer; if it can't, render returns false,
-    /// which is also a valid non-crashing outcome.)
+    /// The PyroWave twin: 16-bit planes without PQ are a 10-bit SDR stream, and take the 10-bit
+    /// drawable; 8-bit planes keep the plain one.
+    func testRenderPlanarTenBitSDRWidensTheDrawable() throws {
+        guard let presenter = MetalVideoPresenter.make(),
+              let device = MTLCreateSystemDefaultDevice()
+        else { throw XCTSkip("no Metal device available in this environment") }
+        func planes(_ format: MTLPixelFormat) throws -> WaveletPlanes {
+            func plane(_ side: Int) throws -> MTLTexture {
+                let d = MTLTextureDescriptor.texture2DDescriptor(
+                    pixelFormat: format, width: side, height: side, mipmapped: false)
+                return try XCTUnwrap(device.makeTexture(descriptor: d))
+            }
+            return WaveletPlanes(
+                y: try plane(64), cb: try plane(32), cr: try plane(32),
+                csc: CscUniform(r0: .zero, r1: .zero, r2: .zero), pq: false)
+        }
+        _ = presenter.renderPlanar(try planes(.r16Unorm))
+        XCTAssertEqual(presenter.layer.pixelFormat, .bgr10a2Unorm)
+        _ = presenter.renderPlanar(try planes(.r8Unorm))
+        XCTAssertEqual(presenter.layer.pixelFormat, .bgra8Unorm)
+    }
+
+    /// `render` with a freshly-allocated NV12 buffer must present without crashing or hanging.
+    /// (A headless CI with no display can still allocate a drawable from a CAMetalLayer; if it
+    /// can't, render returns false, which is also a valid non-crashing outcome.)
     func testRenderDoesNotCrashOnNV12Frame() throws {
         guard let presenter = MetalVideoPresenter.make() else {
             throw XCTSkip("no Metal device available in this environment")
@@ -165,7 +201,7 @@ final class MetalPresenterTests: XCTestCase {
             kCFAllocatorDefault, 256, 256, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
             attrs as CFDictionary, &pb)
         guard status == kCVReturnSuccess, let pixelBuffer = pb else {
-            throw XCTSkip("could not allocate a test pixel buffer")
+            throw XCTSkip("couldn't allocate a test pixel buffer")
         }
         // Just asserting it returns (true or false) without trapping — the layer may have no drawable
         // source headless, so a false return is acceptable.
@@ -204,6 +240,17 @@ final class MetalPresenterTests: XCTestCase {
         XCTAssertEqual(cache.insert("c2", for: 3), ["c"], "the same key replaces its entry")
         XCTAssertEqual(cache.removeAll().sorted(), ["a", "c2"])
         XCTAssertEqual(cache.count, 0)
+    }
+
+    /// A parked pass reads its uniform when the GPU runs it. With three buffers, pass 4 takes
+    /// pass 1's: it parks only once pass 1 has run, however far the GPU is behind.
+    func testAParkedPassWaitsForItsUniformsLastPass() {
+        let free = MetalVideoPresenter.latchUniformFree
+        XCTAssertTrue(free(3, 0, 3), "the first three passes share no buffer")
+        XCTAssertFalse(free(4, 0, 3), "pass 1 is still queued")
+        XCTAssertTrue(free(4, 1, 3))
+        XCTAssertFalse(free(9, 5, 3), "pass 6 is still queued")
+        XCTAssertFalse(free(1, 0, 0), "no buffer was allocated")
     }
 }
 #endif

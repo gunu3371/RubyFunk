@@ -1,18 +1,29 @@
 package io.unom.punktfunk
 
+import android.content.Context
+import androidx.test.core.app.ApplicationProvider
 import io.unom.punktfunk.kit.Gamepad
+import io.unom.punktfunk.kit.SlotId
+import io.unom.punktfunk.kit.chordChip
+import io.unom.punktfunk.kit.keyLegend
+import io.unom.punktfunk.kit.keyVk
 import java.io.File
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
 
 /**
  * Replays `clients/shared/overlay-actions-vectors.json`, which the Rust and Swift parsers replay
  * too, so the three cannot drift. A new case belongs in that file. Run:
  * `./gradlew :app:testDebugUnitTest`.
  */
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [36])
 class OverlayActionsTest {
     private val vectors: JSONObject by lazy {
         // The module directory is the working directory, so clients/ is two levels up.
@@ -38,6 +49,8 @@ class OverlayActionsTest {
         for (i in 0 until ids.length()) {
             assertEquals(ids.getString(i), SlotId.parse(ids.getString(i))?.id)
         }
+        val defaultRow = vectors.getJSONArray("default_row")
+        assertEquals((0 until defaultRow.length()).map(defaultRow::getString), DEFAULT_ROW.map { it.id })
         val cases = vectors.getJSONArray("cases")
         assertTrue("the vector file is the contract", cases.length() >= 10)
         for (i in 0 until cases.length()) {
@@ -52,6 +65,9 @@ class OverlayActionsTest {
             val ring = case.getJSONArray("ring")
             val want = (0 until ring.length()).map { if (ring.isNull(it)) null else ring.getString(it) }
             assertEquals("$name: ring", want, cfg.ring.map { it?.id })
+            // A case with no `row` expects a row the player never edited.
+            val wantRow = case.optJSONArray("row")?.let { r -> (0 until r.length()).map(r::getString) }
+            assertEquals("$name: row", wantRow, cfg.row?.map { it.id })
             val stored = JSONObject(cfg.toJson())
             assertTrue("$name: stored $stored", sameJson(stored, case.getJSONObject("round_trip")))
             assertEquals("$name: reparse", cfg, OverlayConfig.parse(cfg.toJson(), platform))
@@ -60,11 +76,12 @@ class OverlayActionsTest {
 
     @Test
     fun sharedPadTypeCycle() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
         fun pref(name: String) = Gamepad.PREFS.first { it.name == name }.wire
         val rows = vectors.getJSONArray("pad_type_cycle")
         val cycle = (0 until rows.length()).map { i ->
             val row = rows.getJSONObject(i)
-            pref(row.getString("name")).also { assertEquals(row.getString("label"), padTypeLabel(it)) }
+            pref(row.getString("name")).also { assertEquals(row.getString("label"), padTypeLabel(context, it)) }
         }
         assertEquals(cycle, PAD_TYPE_CYCLE.toList())
         cycle.forEachIndexed { i, p -> assertEquals(cycle[(i + 1) % cycle.size], nextPadType(p)) }

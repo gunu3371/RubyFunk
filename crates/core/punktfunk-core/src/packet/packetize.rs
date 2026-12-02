@@ -27,9 +27,10 @@ pub struct Packetizer {
     /// emits every block's data before any parity, so each block's recovery must live
     /// until the frame's second emission pass — one shared pool would overwrite.
     recovery: Vec<Vec<Vec<u8>>>,
-    /// Peer's per-block `data + recovery` ceiling, frozen from the negotiated config
-    /// ([`ReassemblerLimits::from_config`]). Adaptive FEC may raise `fec_percent` live;
-    /// clamp parity to this or the far side drops the whole block and loss ratchets FEC up.
+    /// Per-block `data + recovery` ceiling: a full block plus its parity at the session-start
+    /// `fec_percent`, capped by the scheme. Adaptive FEC may raise `fec_percent` live; parity
+    /// clamps to this. A block past the receiver's ceiling ([`ReassemblerLimits::from_config`])
+    /// is dropped whole.
     max_total_shards: usize,
     /// Per-frame block ceiling for streamed AUs (size unknown until finish). Receiver
     /// re-derives from each packet's `shard_bytes`; keep this in step with the stamped size.
@@ -37,6 +38,8 @@ pub struct Packetizer {
     /// Streamed block-count ceiling in SLICE mode ([`USER_FLAG_SLICE_STREAM`]): variable-K,
     /// floored at `min(MIN_STREAM_BLOCK_SHARDS, max_data_per_block)` shards per block.
     slice_block_cap: usize,
+    /// A PyroWave AU's tail blocks carry their percent too ([`Geometry::parity_of`]).
+    whole_frame: bool,
 }
 
 /// In-progress streamed access unit. Encoder chunks enter via
@@ -58,8 +61,9 @@ pub struct StreamedAu {
     emitted_shards: u64,
 }
 
-/// Slice-flush floor. Below this, per-block FEC is `ceil(k × pct/100) ≥ 1` regardless of
-/// `k` (~22 KB at the standard shard payload). Smaller slices ride with the next one.
+/// Slice-flush floor (~22 KB at the standard shard payload). With FEC on, a block pays at
+/// least `MIN_RECOVERY_SHARDS` parity whatever its `k` (`config::recovery_shards`), so a
+/// smaller slice rides with the next one.
 pub const MIN_STREAM_BLOCK_SHARDS: usize = 16;
 
 impl StreamedAu {
@@ -79,12 +83,12 @@ impl Packetizer {
             fec: config.fec,
             tail: Vec::new(),
             recovery: Vec::new(),
-            // Mirrors `ReassemblerLimits::from_config` — keep the two in step.
             max_total_shards: (max_data + config.fec.recovery_for(max_data))
                 .min(config.fec.scheme.max_total_shards()),
             // Derived from the shard size below (single source of truth for the formulas).
             max_blocks: 0,
             slice_block_cap: 0,
+            whole_frame: false,
         };
         p.set_shard_payload(config.shard_payload);
         p
@@ -127,6 +131,12 @@ impl Packetizer {
         self.fec.fec_percent
     }
 
+    /// Next AU on: whether a PyroWave AU's tail blocks carry their percent beside the head's
+    /// parity. Off, only the head carries any.
+    pub fn set_whole_frame_parity(&mut self, on: bool) {
+        self.whole_frame = on;
+    }
+
     /// One AU's shard geometry in uniform blocks: what the data pass, the parity pass and a
     /// parity thread agree on before any of them runs.
     pub fn geometry(&self, frame_len: usize) -> Geometry {
@@ -140,6 +150,7 @@ impl Packetizer {
             block_count: total_data.div_ceil(max_block).max(1),
             frame_bytes: frame_len as u32,
             head: 0,
+            whole: false,
             fec: self.fec,
             max_total_shards: self.max_total_shards,
         }
@@ -147,14 +158,16 @@ impl Packetizer {
 
     /// [`geometry`](Self::geometry) for this AU. A windowed PyroWave AU
     /// ([`USER_FLAG_CHUNK_ALIGNED`]) puts its head ([`crate::pyrowave::head_shards`]) in a block
-    /// of its own that carries all the frame's parity: a lost tail shard blurs one small patch
-    /// of one frame, a lost head shard up to half of it.
+    /// of its own with a parity floor: a lost tail shard blurs one small patch of one frame, a
+    /// lost head shard up to half of it. Its tail blocks carry parity only under
+    /// [`set_whole_frame_parity`](Self::set_whole_frame_parity).
     pub fn geometry_for(&self, frame: &[u8], user_flags: u32) -> Geometry {
         let mut geo = self.geometry(frame.len());
         if user_flags & USER_FLAG_CHUNK_ALIGNED != 0 {
             if let Some(head) = crate::pyrowave::head_shards(frame, geo.payload) {
                 if head > 0 && head < geo.total_data && head <= geo.max_block {
                     geo.head = head;
+                    geo.whole = self.whole_frame;
                     geo.block_count = 1 + (geo.total_data - head).div_ceil(geo.max_block);
                 }
             }
@@ -461,8 +474,8 @@ impl Packetizer {
     }
 }
 
-/// Parity floor on a PyroWave head block ([`Packetizer::geometry_for`]): a link's burst after
-/// idle takes the first packets of a frame, and a clean link still drops ~4 in a row.
+/// Parity floor on a PyroWave head block ([`Packetizer::geometry_for`]): a burst after idle
+/// loses a frame's first packets, 3–4 in a row on one wired client's NIC.
 /// cbindgen:ignore
 pub const HEAD_MIN_RECOVERY_SHARDS: usize = 4;
 
@@ -476,9 +489,11 @@ pub struct Geometry {
     pub block_count: usize,
     /// `frame.len()`, as the header carries it.
     pub frame_bytes: u32,
-    /// Data shards of a head block that carries all the frame's parity; the blocks after it
-    /// carry none. `0`: uniform blocks, each with its percent.
+    /// Data shards of a head block whose parity never drops under
+    /// [`HEAD_MIN_RECOVERY_SHARDS`]. `0`: uniform blocks, each with its percent.
     pub head: usize,
+    /// The blocks after the head carry their percent. Without it they carry none.
+    pub whole: bool,
     fec: crate::config::FecConfig,
     max_total_shards: usize,
 }
@@ -509,6 +524,7 @@ impl Geometry {
             (_, 0) if self.fec.fec_percent > 0 => {
                 self.fec.recovery_for(k).max(HEAD_MIN_RECOVERY_SHARDS)
             }
+            _ if self.whole => self.fec.recovery_for(k),
             _ => 0,
         };
         m.min(self.max_total_shards.saturating_sub(k))

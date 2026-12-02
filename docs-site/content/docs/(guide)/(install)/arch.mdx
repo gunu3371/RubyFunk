@@ -25,15 +25,12 @@ breaks them.
 
 <Install platform="arch" />
 
-`sudo pacman -Syu` updates every Punktfunk package from then on. Restart the console and the host
-afterwards with `systemctl --user restart punktfunk-web punktfunk-host`, or let the
-[console update it](/docs/updating).
-The host also installs `punktfunk-gamescope` (HDR on gamescope). The repo carries `punktfunk-client`
-too.
+`sudo pacman -Syu` updates every Punktfunk package from then on and restarts the running services,
+or let the [console update it](/docs/updating).
 
 ## 3. Let it use your controllers
 
-Join the groups, then **log out and back in**:
+Join the groups, then **restart the computer**:
 
 ```sh
 sudo usermod -aG input "$USER"       # virtual gamepads
@@ -42,7 +39,8 @@ sudo usermod -aG punktfunk "$USER"   # virtual Steam Deck controller
 
 ## 4. Start it
 
-From a terminal inside your desktop session. On Arch the plugin runner isn't started for you:
+From a terminal inside your desktop session. The install already enabled the plugin runner for
+every user; this starts it with the host and the console:
 
 ```sh
 systemctl --user enable --now punktfunk-host punktfunk-web punktfunk-scripting

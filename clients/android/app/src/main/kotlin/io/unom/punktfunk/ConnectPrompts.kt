@@ -1,16 +1,17 @@
 package io.unom.punktfunk
 
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
 import io.unom.punktfunk.kit.security.ClientIdentity
 import io.unom.punktfunk.kit.security.KnownHost
+import io.unom.punktfunk.kit.security.deviceCode
 import io.unom.punktfunk.models.PendingLinkConnect
 import io.unom.punktfunk.models.PendingTrust
 
 /**
  * Everything `ConnectScreen` puts ON TOP of whichever home it drew — the trust and pairing
- * ceremony, a link's connect confirmation, the parked "Waiting for approval…", the console's host
- * options, the speed test, the edit form, the local-network rationale, and finally the connect
- * takeover.
+ * ceremony, a link's connect confirmation, the parked "Waiting for approval…", the speed test,
+ * the edit form, the local-network rationale, and finally the connect takeover.
  *
  * They live together because their ORDER is the contract: this is a stack of siblings in one tree,
  * so the last one drawn is the one on top, and [ConnectOverlay] is last on purpose — a dial can
@@ -26,8 +27,6 @@ internal fun ConnectPrompts(
     identity: ClientIdentity?,
     /** Runs the PIN ceremony. */
     services: HostServices,
-    presets: List<StreamPreset>,
-    isOnline: (KnownHost) -> Boolean,
     // ---- trust / pairing --------------------------------------------------------------------
     pendingTrust: PendingTrust?,
     /** Dismiss (null) or re-aim the SAME decision at another kind — "Pair with PIN…" does that. */
@@ -105,7 +104,8 @@ internal fun ConnectPrompts(
     }
 
     awaitingHostName?.let { hostLabel ->
-        AwaitingApprovalPrompt(hostLabel = hostLabel, onCancel = onCancelApproval)
+        val deviceCode = remember(identity) { identity?.deviceCode() }
+        AwaitingApprovalPrompt(hostLabel = hostLabel, deviceCode = deviceCode, onCancel = onCancelApproval)
     }
 
     if (speedTest != null && speedTestTarget != null) {
@@ -119,7 +119,6 @@ internal fun ConnectPrompts(
         EditHostDialog(
             target = kh,
             suggestedMacs = editSuggestedMacs,
-            presets = presets,
             onSave = onSaveHost,
             onDismiss = onDismissEdit,
         )
@@ -135,7 +134,7 @@ internal fun ConnectPrompts(
         )
     }
 
-    // Topmost: the full-screen connect takeover — instant "Connecting…" feedback on any dial, flowing
+    // Topmost: the connect takeover — instant "Connecting…" feedback on any dial, flowing
     // seamlessly into the "Waking…" wait if the host turns out to be asleep.
     ConnectOverlay(
         connectingHostName = connectingHostName,

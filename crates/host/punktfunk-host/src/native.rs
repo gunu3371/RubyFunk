@@ -73,6 +73,8 @@ mod wire_mtu;
 
 mod control;
 mod cursor_fwd;
+/// How a session holds its display: [`geometry::Tenure`], [`geometry::Hold`].
+mod geometry;
 
 mod stream;
 #[cfg(feature = "gamestream")]
@@ -87,6 +89,7 @@ use wiring::SessionWiring;
 /// Every `PUNKTFUNK_*` read of the plane.
 mod knobs;
 pub(crate) use knobs::HostKnobs;
+pub use knobs::Ipv6;
 use knobs::SessionKnobs;
 mod scope;
 use scope::SessionScope;
@@ -94,6 +97,8 @@ mod planes;
 use planes::PlaneEnds;
 mod launch;
 use launch::Launch;
+/// A locked profile: its list, or its PIN, before anything places or plays it.
+mod lock;
 /// A person's own Linux account: the supervisor's unlock before placement, `Left` after.
 pub(crate) mod unlock;
 
@@ -106,7 +111,7 @@ pub enum Punktfunk1Source {
     /// [`SynthAbrShape`] is what it encodes, how long it holds the first frame back, and
     /// what it answers a keyframe ask with.
     SyntheticAbr(SynthAbrShape),
-    /// Virtual display at the requested mode → NVENC.
+    /// Virtual display at the requested mode → the encoder `pf_encode` resolves for this host.
     Virtual,
     /// A moving test picture through the software H.264 encoder, unbounded. No display and no
     /// GPU: what a headless host serves so a real client can be proved against it.
@@ -133,12 +138,14 @@ pub struct Punktfunk1Options {
     pub pairing_pin: Option<String>,
     /// Tests: store path. `None` = the default config path.
     pub paired_store: Option<std::path::PathBuf>,
-    /// Disconnect-detection latency. `None` = core default (8 s). From
+    /// Disconnect-detection latency. `None` = `endpoint::DEFAULT_IDLE_TIMEOUT`. From
     /// `PUNKTFUNK_IDLE_TIMEOUT_MS`; ≥1 s floor, keep-alive scales so a live session
     /// never false-closes.
     pub idle_timeout: Option<std::time::Duration>,
     /// `_punktfunk._udp` advert. `--no-mdns` / `PUNKTFUNK_MDNS=0` skips it.
     pub mdns: bool,
+    /// The IPv6 listener beside the IPv4 one, off unless the operator turned it on.
+    pub ipv6: Ipv6,
 }
 
 use crate::native_pairing::{NativePairing, PairingDecision};
@@ -180,7 +187,7 @@ pub fn run(opts: Punktfunk1Options) -> Result<()> {
         .enable_all()
         .build()
         .context("tokio runtime")?;
-    // Standalone CLI arms at startup from the flags (PIN is logged). `serve --native` arms on demand.
+    // Standalone CLI arms at startup from the flags (PIN is logged). `serve` arms on demand.
     let np = Arc::new(NativePairing::load_with(
         opts.paired_store.clone(),
         opts.pairing_pin.clone(),
@@ -239,7 +246,8 @@ pub(crate) struct NativeServe {
     pub webtransport_bind: Option<std::net::SocketAddr>,
 }
 
-/// NVENC session cap (high-res split-encode holds two). Overflow waits in the accept queue.
+/// Default cap on concurrent streaming sessions, each with its own encoder. Overflow waits in the
+/// accept queue.
 pub(crate) const DEFAULT_MAX_CONCURRENT: usize = 4;
 
 pub(crate) fn native_serve_opts(cfg: &NativeServe) -> Punktfunk1Options {
@@ -257,6 +265,7 @@ pub(crate) fn native_serve_opts(cfg: &NativeServe) -> Punktfunk1Options {
         paired_store: None,
         idle_timeout: knobs.idle_timeout,
         mdns: cfg.mdns,
+        ipv6: knobs.ipv6,
     }
 }
 
@@ -275,8 +284,8 @@ pub(crate) async fn serve(
     let fingerprint = endpoint::fingerprint_of_pem(&identity.cert_pem)
         .map_err(|e| anyhow!("cert fingerprint: {e}"))?;
     hold_guests_kept_at_start(&np);
-    // Media leaves from this socket. `pkf1` stays listed for [`serve_pkf1`]: an older client
-    // still pairs there, and is told to update for anything else.
+    // Media leaves from the socket a connection arrived on. `pkf1` stays listed for
+    // [`serve_pkf1`]: an older client still pairs there, and is told to update for anything else.
     let alpns: &[&[u8]] = &[
         punktfunk_core::quic::v2::registry::ALPN,
         endpoint::QUIC_ALPN,
@@ -290,8 +299,30 @@ pub(crate) async fn serve(
     )
     .map_err(|e| anyhow!("QUIC server endpoint: {e}"))?;
     let media_socket = Arc::new(media_socket);
+    // IPv6 only when the operator turned it on, on a socket of its own: a box without IPv6
+    // still serves IPv4.
+    let ep6 = (opts.ipv6 != Ipv6::Off)
+        .then(|| {
+            endpoint::server_shared(
+                (std::net::Ipv6Addr::UNSPECIFIED, opts.port).into(),
+                &identity.cert_pem,
+                &identity.key_pem,
+                opts.idle_timeout.unwrap_or(endpoint::DEFAULT_IDLE_TIMEOUT),
+                alpns,
+            )
+            .map(|(ep, media)| (ep, Arc::new(media)))
+            .map_err(|e| {
+                tracing::warn!(error = %e, "IPv6 QUIC endpoint did not bind — serving IPv4 only")
+            })
+            .ok()
+        })
+        .flatten();
+    // Bound: a test dials on this, not on a guessed delay.
+    #[cfg(test)]
+    let _listening = tests::Listening::on(opts.port);
     tracing::info!(
         port = opts.port,
+        ipv6 = ?ep6.as_ref().map(|_| opts.ipv6),
         source = ?opts.source,
         fingerprint = %hex::encode(fingerprint),
         "punktfunk host listening (QUIC) — clients pin this fingerprint"
@@ -305,8 +336,8 @@ pub(crate) async fn serve(
     let door = pf_paths::seat::role().is_door();
     // A sinkless capturer handed session to session (`AudioCapSlot`, `park_audio_capture`).
     let audio_cap: AudioCapSlot = Arc::new(std::sync::Mutex::new(None));
-    // Host-lifetime injector: one RemoteDesktop-portal grant. A CreateSession per session
-    // races portal teardown on reconnect and wedges KWin EIS. Gamepads stay per-session.
+    // Host-lifetime injector shared by every session: a portal session per stream session can
+    // stall EIS setup on rapid KWin reconnects. Gamepads stay per-session.
     let injector = (!door).then(crate::inject::InjectorService::start);
     let inj_sender = || {
         injector
@@ -352,6 +383,9 @@ pub(crate) async fn serve(
         // Console registry after the probed subsystems are up, so a probe never names a node
         // that was about to appear.
         crate::diagnostics::preflight();
+        // After the reading, so its stale "still setting up" never lands over a pushed verdict.
+        #[cfg(target_os = "windows")]
+        crate::audio::pad_endpoint::on_health_change(crate::diagnostics::catalog::push_pad_audio);
         install_shutdown_restore();
     }
     // Headless CLI: surface the PIN if armed at startup. The console arms on demand.
@@ -360,7 +394,7 @@ pub(crate) async fn serve(
         tracing::info!(
             paired = st.paired_clients,
             require = opts.require_pairing,
-            "pairing armed — enter the PIN shown on the console to pair a client"
+            "pairing armed — enter the PIN printed on stderr to pair a client"
         );
         // Shared secret: print to the operator's terminal, not tracing — GET /api/v1/logs
         // ships the DEBUG ring.
@@ -387,6 +421,7 @@ pub(crate) async fn serve(
         profiles: profiles.clone(),
         stats: stats.clone(),
         knobs: HostKnobs::get(),
+        host_fp: fingerprint,
     };
     // Secondary tier: a port it cannot bind must not take the streaming host down. Loud, though.
     if let Some(plane) = web {
@@ -395,7 +430,6 @@ pub(crate) async fn serve(
     let mut sessions = tokio::task::JoinSet::new();
     let at = Arc::new(Accepting {
         fingerprint,
-        media_socket,
         pairing_clocks: PairingClocks::default(),
         sem,
         accepted: std::sync::atomic::AtomicU32::new(0),
@@ -410,13 +444,25 @@ pub(crate) async fn serve(
         // A finished task stays in the set until joined; a serving host never reaches the drain
         // below, and every client probe is a task.
         while sessions.try_join_next().is_some() {}
-        let incoming = tokio::select! {
+        // Each connection keeps its endpoint's socket for media. A closed IPv6 endpoint leaves
+        // IPv4 serving.
+        let (incoming, media) = tokio::select! {
             i = ep.accept() => match i {
-                Some(i) => i,
+                Some(i) => (i, media_socket.clone()),
                 None => break,
             },
+            Some(i) = async {
+                let (ep6, media6) = ep6.as_ref()?;
+                Some((ep6.accept().await?, media6.clone()))
+            } => i,
             () = at.done.notified(), if at.max_sessions != 0 => break,
         };
+        // The IPv6 listener answers nobody over the public internet unless the operator opened
+        // it. No reply at all: a scan cannot tell it from a closed port.
+        if opts.ipv6 == Ipv6::Private && crossed_public_internet(&incoming) {
+            incoming.ignore();
+            continue;
+        }
         // A source that has not proved it can receive at the address it claims gets a Retry
         // rather than a task and a TLS handshake, so a spoofed-source flood cannot make this
         // host amplify. Costs the real client one RTT on first contact. A failed retry drops
@@ -425,12 +471,31 @@ pub(crate) async fn serve(
             let _ = incoming.retry();
             continue;
         }
-        sessions.spawn(serve_connection(incoming, host(), at.clone()));
+        sessions.spawn(serve_connection(incoming, media, host(), at.clone()));
     }
     // Drain in-flight sessions (max_sessions reached or endpoint closed).
     while sessions.join_next().await.is_some() {}
     ep.wait_idle().await;
+    if let Some((ep6, _)) = &ep6 {
+        ep6.wait_idle().await;
+    }
     Ok(())
+}
+
+/// Whether an IPv6 `incoming` may have crossed the public internet: either end is a public
+/// address, or the address it was sent to is unread. An IPv4 one is never asked: that listener
+/// answers every source. The first is logged for the operator, the rest at debug.
+fn crossed_public_internet(incoming: &quinn::Incoming) -> bool {
+    let (peer, local) = (incoming.remote_address(), incoming.local_ip());
+    if peer.is_ipv4() || punktfunk_core::provenance::off_internet_v6(peer.ip(), local) {
+        return false;
+    }
+    static TOLD: std::sync::Once = std::sync::Once::new();
+    TOLD.call_once(
+        || tracing::info!(%peer, "public IPv6 peer ignored — PUNKTFUNK_IPV6_PUBLIC=1 answers them"),
+    );
+    tracing::debug!(%peer, ?local, "public IPv6 peer ignored");
+    true
 }
 
 /// The `_punktfunk._udp` advert. None on a seat host, with `--no-mdns`, or when discovery fails:
@@ -472,7 +537,6 @@ fn advertise(
 /// What the accept loop shares with every connection's task.
 struct Accepting {
     fingerprint: [u8; 32],
-    media_socket: Arc<std::net::UdpSocket>,
     pairing_clocks: PairingClocks,
     /// The session slots, shared with the browser plane.
     sem: Arc<tokio::sync::Semaphore>,
@@ -485,8 +549,14 @@ struct Accepting {
 
 /// One connection, off the accept loop: a peer that stalls its handshake holds only its own task,
 /// up to the idle timeout. A pin mismatch ends here, before a session slot is taken; a `pkf1`
-/// client is answered on the pairing path; a session's error closes typed.
-async fn serve_connection(incoming: quinn::Incoming, host: SessionHost, at: Arc<Accepting>) {
+/// client is answered on the pairing path; a session's error closes typed. `media` is the socket
+/// of the endpoint the connection arrived on.
+async fn serve_connection(
+    incoming: quinn::Incoming,
+    media: Arc<std::net::UdpSocket>,
+    host: SessionHost,
+    at: Arc<Accepting>,
+) {
     let conn = match incoming.await {
         Ok(c) => c,
         Err(e) => {
@@ -504,22 +574,12 @@ async fn serve_connection(incoming: quinn::Incoming, host: SessionHost, at: Arc<
     let peer = conn.remote_address();
     if endpoint::negotiated_alpn(&conn).as_deref() != Some(punktfunk_core::quic::v2::registry::ALPN)
     {
-        serve_pkf1(
-            conn,
-            at.media_socket.clone(),
-            &at.fingerprint,
-            &host.np,
-            &at.pairing_clocks,
-        )
-        .await;
+        serve_pkf1(conn, media, &at.fingerprint, &host.np, &at.pairing_clocks).await;
         return;
     }
     tracing::info!(%peer, "client connected");
     let conn_err = conn.clone();
-    let link = link::SessionLink::QuicV2(
-        conn.clone(),
-        Arc::new(link::V2Link::new(conn, at.media_socket.clone())),
-    );
+    let link = link::SessionLink::QuicV2(conn.clone(), Arc::new(link::V2Link::new(conn, media)));
     let SessionHost {
         opts,
         audio_cap,
@@ -561,7 +621,10 @@ async fn serve_connection(incoming: quinn::Incoming, host: SessionHost, at: Arc<
             let detail = format!("{e:#}");
             conn_err.close(
                 punktfunk_core::reject::SETUP_FAILED_CLOSE_CODE.into(),
-                setup_failed_sentence(&e).unwrap_or_default().as_bytes(),
+                setup_failed_sentence(&e)
+                    .unwrap_or_default()
+                    .text
+                    .as_bytes(),
             );
             tracing::warn!(%peer, error = %detail, "session ended with error")
         }
@@ -573,21 +636,31 @@ async fn serve_connection(incoming: quinn::Incoming, host: SessionHost, at: Arc<
 #[cfg_attr(windows, allow(dead_code, reason = "the signal handler is Unix only"))]
 const SHUTDOWN_RESTORE_GRACE: std::time::Duration = std::time::Duration::from_secs(20);
 
-/// A stop asked from inside: `host.restart` on a host its unit or runner starts over.
+/// A stop asked from inside: `host.restart` on a host its unit, runner or login agent starts over.
 static STOP: tokio::sync::Notify = tokio::sync::Notify::const_new();
+/// The status a [`STOP`] exits with.
+static STOP_CODE: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
 
 /// Stops this host as its stop signal would: the box is given back first.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
 pub(crate) fn stop_self() -> Result<(), String> {
+    stop_exiting(0)
+}
+
+/// [`stop_self`], exiting with `code`.
+#[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
+pub(crate) fn stop_exiting(code: i32) -> Result<(), String> {
+    STOP_CODE.store(code, Ordering::SeqCst);
     STOP.notify_one();
     Ok(())
 }
 
-/// Catch `SIGTERM`/`SIGINT` or [`stop_self`], end the live sessions, give the box back, then
-/// exit. `exit(0)` runs no destructor, so this is where the audio defaults, every display's
-/// topology restore and output, and a Game Mode takeover are undone. Crash-restore lives in
-/// `$XDG_RUNTIME_DIR`, which logind removes with the user manager. Blocking, under
-/// [`SHUTDOWN_RESTORE_GRACE`].
+/// Catch `SIGTERM`/`SIGINT` or [`stop_exiting`], end the live sessions, give the box back, then
+/// exit: 0 on a signal, the stop's code otherwise. `exit` runs no destructor, so this is where
+/// the audio defaults, every display's topology restore and output, and a Game Mode takeover are
+/// undone, and where a macOS host's children end. Crash-restore lives in `$XDG_RUNTIME_DIR`,
+/// which logind removes with the user manager. Blocking, under [`SHUTDOWN_RESTORE_GRACE`] and
+/// the children's own graces.
 fn install_shutdown_restore() {
     #[cfg(unix)]
     tokio::spawn(async {
@@ -602,15 +675,18 @@ fn install_shutdown_restore() {
             );
             return;
         };
-        let sig = tokio::select! {
-            _ = term.recv() => "SIGTERM",
-            _ = int.recv() => "SIGINT",
-            _ = STOP.notified() => "host.restart",
+        let (sig, code) = tokio::select! {
+            _ = term.recv() => ("SIGTERM", 0),
+            _ = int.recv() => ("SIGINT", 0),
+            _ = STOP.notified() => ("host.restart", STOP_CODE.load(Ordering::SeqCst)),
         };
         tracing::info!(
             signal = sig,
             "host stopping — handing the box's session back"
         );
+        // Beside the restore, so the runner's plugin finalizers don't wait behind it.
+        #[cfg(target_os = "macos")]
+        let companions = tokio::task::spawn_blocking(crate::hostsys::companions::stop);
         // Sessions end first, as a power action ends them: each client hears a typed close
         // instead of freezing on a display torn down under it.
         crate::power::set_closing(true);
@@ -631,19 +707,22 @@ fn install_shutdown_restore() {
                 "the session restore did not finish in time — exiting anyway"
             );
         }
-        std::process::exit(0);
+        #[cfg(target_os = "macos")]
+        let _ = companions.await;
+        std::process::exit(code);
     });
 }
 
 /// Bound the control phase; an unfinished handshake would otherwise wedge the host.
 const HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
-/// Wait after `stop` before [`serve_session`] abandons the stream thread.
-/// Capture-loss rebuild is 40 s; a cold pipeline-build can take ~10 s. 90 s leaves headroom.
+/// Wait after `stop` before [`stream_session`] abandons the stream thread. A capture-loss
+/// rebuild checks `stop` only between attempts, and one managed gamescope attempt waits up to
+/// 45 s for its node, 90 s when the bind falls back.
 const STREAM_STOP_GRACE: std::time::Duration = std::time::Duration::from_secs(90);
 
 /// Resolves once `stop` has been set for [`STREAM_STOP_GRACE`].
-/// Polled: `stop` is a plain flag shared with blocking threads (500 ms, one relaxed load).
+/// Polled: `stop` is a plain flag shared with blocking threads (500 ms, one load).
 async fn stop_overdue(stop: &AtomicBool) {
     while !stop.load(Ordering::SeqCst) {
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
@@ -655,52 +734,71 @@ async fn stop_overdue(stop: &AtomicBool) {
 const REJECT_BUSY_CODE: u32 = punktfunk_core::reject::REJECT_BUSY_CLOSE_CODE;
 
 /// A seat host's pairing store and profiles are the box's files, edited in another process.
-/// Once a second its live sessions hear what changed in them: a grant narrowed, expired or
-/// revoked, and a profile removed.
+/// Once a second while anyone listens, its live sessions hear what changed in them: a grant
+/// narrowed, expired or revoked, and a profile removed. Idle, it looks every 10 s, and a new
+/// subscriber wakes it at once.
 fn spawn_box_watch(np: Arc<NativePairing>, profiles: Arc<crate::profiles::Profiles>) {
     tokio::spawn(async move {
         let mut known = std::collections::HashSet::new();
-        let mut tick = tokio::time::interval(std::time::Duration::from_secs(1));
         loop {
-            tick.tick().await;
+            let busy = np.watched() || crate::session_status::count() > 0;
+            let every = std::time::Duration::from_secs(if busy { 1 } else { 10 });
+            tokio::select! {
+                _ = tokio::time::sleep(every) => {}
+                _ = np.subscribed() => {}
+            }
             np.republish_watched();
             profiles.announce_removals(&mut known);
         }
     });
 }
 
-/// Ends the session as an operator stop when the console removes the profile it plays as.
-/// The end is written before the refuse, or the connection watcher would read the host's
-/// own close back as `lost`.
-fn spawn_profile_watch(scope: &SessionScope, profile: String) {
+/// Ends the session as an operator stop when the console removes the profile it plays as, or
+/// once device `fp` no longer opens it: signed out, the profile locked, a PIN's day over. The
+/// lock is read once a second. The end is written before the refuse, or the connection watcher
+/// would read the host's own close back as `lost`.
+fn spawn_profile_watch(
+    scope: &SessionScope,
+    profiles: &Arc<crate::profiles::Profiles>,
+    profile: String,
+    fp: Option<String>,
+) {
     let (conn, life) = (scope.conn().clone(), scope.life().clone());
+    let profiles = Arc::clone(profiles);
     let mut removed = crate::profiles::removed();
     scope.task(async move {
-        loop {
+        let mut tick = tokio::time::interval(std::time::Duration::from_secs(1));
+        let said = loop {
             tokio::select! {
                 _ = conn.closed() => return,
                 id = removed.recv() => match id {
-                    Ok(id) if id == profile => break,
+                    Ok(id) if id == profile => break Said::new(
+                        "close_profile_removed",
+                        "Your profile was removed by the host's owner.",
+                    ),
                     Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
                     Err(_) => return,
                 },
+                _ = tick.tick() => {
+                    if !lock::still_opens(&profiles, &profile, fp.as_deref()) {
+                        let (id, text) = lock::SIGNED_OUT;
+                        break Said::new(id, text);
+                    }
+                }
             }
-        }
-        tracing::info!(%profile, "profile removed — closing its session");
+        };
+        tracing::info!(%profile, why = %said.id, "profile closed to this device — ending its session");
         life.end(crate::events::SessionEndReason::StoppedByOperator);
         let reason = punktfunk_core::reject::RejectReason::SeatUnavailable;
-        conn.refuse(
-            reason.close_code(),
-            "Your profile was removed by the host's owner.",
-        )
-        .await;
+        conn.refuse_said(reason.close_code(), &said).await;
     });
 }
 
 /// Close with the typed reject code before the session task returns `Err`. A bare drop
 /// closes with code 0, which the client cannot tell from transport trouble.
 async fn close_rejected(conn: &link::SessionLink, reason: punktfunk_core::reject::RejectReason) {
-    conn.refuse(reason.close_code(), &reason.to_string()).await;
+    let said = Said::new(&reason.message_id(), &reason.to_string());
+    conn.refuse_said(reason.close_code(), &said).await;
 }
 
 /// Client close code for a deliberate quit (user "stop"). Tears the virtual display down
@@ -715,8 +813,9 @@ fn resolve_audio_channels(requested: u8) -> u8 {
 
 use crate::audio::AudioCapSlot;
 
-/// Park an unpaired knock for console Approve. QUIC keep-alive (4 s, under 8 s idle) holds
-/// the path; approval streams with no reconnect. Under the pending TTL (10 min).
+/// Park an unpaired knock for console Approve. QUIC keep-alive (under the idle timeout,
+/// `endpoint::stream_transport_idle`) holds the path; approval streams with no reconnect.
+/// Under the pending TTL (`native_pairing::approval::PENDING_TTL`).
 const PENDING_APPROVAL_WAIT: std::time::Duration = std::time::Duration::from_secs(180);
 
 /// How often a parked `punktfunk/2` knock is told the host is still deciding.
@@ -724,7 +823,7 @@ const PENDING_EVERY: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// [`wait_for_approval`], then a session slot like any fresh client's (waits if busy).
 ///
-/// `Ok(Ok(_))` is an approval with its slot. `Ok(Err(reason))` is the refusal to send.
+/// `Ok(Ok(_))` is an admission with its slot. `Ok(Err(reason))` is the refusal to send.
 /// `Err` means the client left before a decision.
 pub(crate) async fn park_knock(
     conn: &link::SessionLink,
@@ -738,14 +837,12 @@ pub(crate) async fn park_knock(
     if let Err(reason) = wait_for_approval(conn, send, np, label, fp_hex, profile).await? {
         return Ok(Err(reason));
     }
-    tracing::info!(name = %label, fingerprint = %fp_hex,
-        "device approved in console — admitting session (no reconnect)");
     Ok(Ok(slot_while_connected(conn, sem).await?))
 }
 
 /// A session slot, waited for only while the client is still there. A waiter that left must not
 /// take a slot, and with it, under `mode_conflict = steal`, another session's display.
-async fn slot_while_connected(
+pub(crate) async fn slot_while_connected(
     conn: &link::SessionLink,
     sem: &Arc<tokio::sync::Semaphore>,
 ) -> Result<tokio::sync::OwnedSemaphorePermit> {
@@ -756,10 +853,16 @@ async fn slot_while_connected(
     }
 }
 
+/// How long a seat host waits for a device the box admitted to reach its copy of the box's
+/// pairings. The supervisor copies them every 2 s; the box redirects at once.
+const TRUST_COPY_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
+
 /// Park an unpaired knock until the console decides, holding no session slot. A
-/// `punktfunk/2` client hears `Pending` on `v2` meanwhile, every [`PENDING_EVERY`].
+/// `punktfunk/2` client hears `Pending` on `v2` meanwhile, every [`PENDING_EVERY`]. A seat host
+/// parks nothing: it admits a device once the box's pairing reaches it, within
+/// [`TRUST_COPY_WAIT`], and refuses one the box never paired.
 ///
-/// `Ok(Ok(()))` is an approval. `Ok(Err(reason))` is the refusal to send. `Err` means the
+/// `Ok(Ok(()))` is an admission. `Ok(Err(reason))` is the refusal to send. `Err` means the
 /// client left before a decision.
 pub(crate) async fn wait_for_approval(
     conn: &link::SessionLink,
@@ -771,6 +874,11 @@ pub(crate) async fn wait_for_approval(
 ) -> Result<Result<(), punktfunk_core::reject::RejectReason>> {
     use punktfunk_core::reject::RejectReason;
     if np.pairing_refused() {
+        if np.admits_within(fp_hex, TRUST_COPY_WAIT).await {
+            tracing::info!(name = %label, fingerprint = %fp_hex,
+                "the box's pairing reached this seat — admitting session");
+            return Ok(Ok(()));
+        }
         tracing::info!(name = %label, fingerprint = %fp_hex,
             "unpaired device knocked on a seat — it pairs with the box");
         return Ok(Err(RejectReason::PairingNotArmed));
@@ -807,7 +915,11 @@ pub(crate) async fn wait_for_approval(
         }
     };
     let reason = match decision {
-        PairingDecision::Approved => return Ok(Ok(())),
+        PairingDecision::Approved => {
+            tracing::info!(name = %label, fingerprint = %fp_hex,
+                "device approved in console — admitting session (no reconnect)");
+            return Ok(Ok(()));
+        }
         PairingDecision::Denied => RejectReason::Denied,
         // The device can knock again.
         PairingDecision::TimedOut => RejectReason::ApprovalTimeout,
@@ -818,7 +930,7 @@ pub(crate) async fn wait_for_approval(
 }
 
 /// A QUIC handshake that closes code 0 with no control stream is a reachability probe
-/// (`--reachable` / hosts-page pips). Log at debug, not warn.
+/// (`punktfunk reachable` / hosts-page pips). Log at debug, not warn.
 pub(crate) enum Served {
     Session,
     ProbeClose,
@@ -827,35 +939,102 @@ pub(crate) enum Served {
     Access,
 }
 
-/// The sentence a person reads when setup fails, or `None` where the host has no
+/// A close reason a person reads: its English, the host message it is (`close_*`,
+/// `reject_*`, `apierr_*`; empty for none), and that message's placeholder values. The
+/// native close carries the English alone; a browser's `Refused` frame carries all three.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Said {
+    pub(crate) text: String,
+    pub(crate) id: String,
+    pub(crate) params: Vec<(String, String)>,
+}
+
+impl Said {
+    pub(crate) fn new(id: &str, text: &str) -> Self {
+        Said {
+            text: text.to_string(),
+            id: id.to_string(),
+            params: Vec::new(),
+        }
+    }
+
+    /// Fills the placeholder `name`.
+    pub(crate) fn param(mut self, name: &str, value: impl ToString) -> Self {
+        self.params.push((name.to_string(), value.to_string()));
+        self
+    }
+
+    /// The `Refused` frame a browser reads for a close with `code` and these words.
+    pub(crate) fn refused(&self, code: u32) -> punktfunk_core::quic::Refused {
+        let params: Vec<(&str, &str)> = self
+            .params
+            .iter()
+            .map(|(name, value)| (name.as_str(), value.as_str()))
+            .collect();
+        punktfunk_core::quic::Refused {
+            code,
+            reason: self.text.clone(),
+            ..Default::default()
+        }
+        .worded(&self.id, &params)
+    }
+}
+
+/// The words a person reads when setup fails, or `None` where the host has no
 /// wording better than the client's own generic one. Every close that carries text
 /// goes through here: the reason bytes reach a user, and an `anyhow` chain is
 /// operator register.
 ///
 /// `downcast_ref` walks the context chain, so a failure keeps its sentence however
 /// deep under `.context()` it was raised.
-pub(crate) fn setup_failed_sentence(e: &anyhow::Error) -> Option<String> {
+pub(crate) fn setup_failed_sentence(e: &anyhow::Error) -> Option<Said> {
     if let Some(m) = e.downcast_ref::<pf_vdisplay::monitors::MonitorNotFound>() {
-        return Some(m.user_message());
+        let (id, params) = m.message();
+        return Some(
+            params
+                .into_iter()
+                .fold(Said::new(id, &m.user_message()), |said, (name, value)| {
+                    said.param(name, value)
+                }),
+        );
     }
     #[cfg(target_os = "linux")]
     if let Some(n) = e.downcast_ref::<pf_vdisplay::NoVirtualOutputs>() {
-        return Some(n.user_message().into());
+        return Some(Said::new("close_niri_no_outputs", n.user_message()));
     }
     #[cfg(target_os = "linux")]
     if let Some(m) = e.downcast_ref::<pf_vdisplay::UmbrielIpcMismatch>() {
-        return Some(m.user_message().into());
+        return Some(Said::new("close_umbriel_mismatch", m.user_message()));
     }
-    // Umbriel is the one Linux backend whose outputs have no PipeWire node.
+    // Umbriel and mango are the Linux backends whose outputs have no PipeWire node. The backend
+    // in use says which one refused.
     #[cfg(target_os = "linux")]
     if e.downcast_ref::<pf_capture::NoPipeWireNode>().is_some() {
-        return Some(
-            "This Umbriel session can't be captured directly; the stream needs a GPU encoder."
-                .into(),
-        );
+        if crate::vdisplay::in_use() == Some(crate::vdisplay::Compositor::Mango) {
+            return Some(Said::new(
+                "close_mango_no_capture",
+                "This mango session can't be captured directly; the stream needs a GPU encoder.",
+            ));
+        }
+        return Some(Said::new(
+            "close_umbriel_no_capture",
+            "This Umbriel session can't be captured directly; the stream needs a GPU encoder.",
+        ));
+    }
+    #[cfg(target_os = "linux")]
+    if e.downcast_ref::<pf_capture::SharedCaptureTaken>().is_some() {
+        return Some(Said::new(
+            "close_join_other_codec",
+            "Couldn't join the shared screen — this device streams with a video codec that \
+             can't share it. Set the same video codec on both devices, then join again.",
+        ));
+    }
+    #[cfg(target_os = "macos")]
+    if let Some(n) = e.downcast_ref::<pf_capture::NoScreenRecording>() {
+        return Some(Said::new("close_no_screen_recording", n.user_message()));
     }
     e.downcast_ref::<pf_vdisplay::DisplayAsleep>()
-        .map(|d| d.user_message())
+        .map(|d| Said::new("close_display_asleep", &d.user_message()))
 }
 
 /// Handshake → input/audio → data plane. RAII teardown. A first-message PairRequest is
@@ -890,7 +1069,13 @@ async fn serve_session(
                 .local_ip()
                 .unwrap_or(std::net::Ipv4Addr::UNSPECIFIED.into());
             let local = std::net::SocketAddr::new(ip, opts.port);
-            crate::webtransport::mgmt::serve_quic(conn.quic().clone(), (send, recv), local).await?;
+            // A paired device's connections count against it, not its address: a home LAN on
+            // IPv6 is one /64.
+            let device = punktfunk_core::quic::endpoint::peer_fingerprint(conn.quic())
+                .map(hex::encode)
+                .filter(|fp| np.effective(fp, crate::clock::unix_secs()).is_some());
+            let quic = conn.quic().clone();
+            crate::webtransport::mgmt::serve_quic(quic, (send, recv), local, device).await?;
             return Ok(Served::Management);
         }
         link::Accepted::Stream(send, recv) => (send, link::CtlReader::new(recv)),
@@ -985,6 +1170,7 @@ async fn serve_session(
         profiles: profiles.clone(),
         stats,
         knobs: HostKnobs::get(),
+        host_fp: *host_fp,
     };
     let data_plane = DataPlane::Shared(
         conn.v2()
@@ -1033,9 +1219,7 @@ where
         crate::native_pairing::PinAttempt::Pin(pin) => pin,
         crate::native_pairing::PinAttempt::Disarmed => {
             close_rejected(conn, punktfunk_core::reject::RejectReason::PairingNotArmed).await;
-            anyhow::bail!(
-                "pairing not armed (arm it in the console, or start with --allow-pairing)"
-            )
+            anyhow::bail!("pairing not armed (arm it in the console or with `ctl pair arm`)")
         }
         // Armed for a different device: reject without the ceremony so this does not burn the window.
         crate::native_pairing::PinAttempt::BoundToOther => {
@@ -1114,6 +1298,8 @@ pub(crate) struct SessionHost {
     pub(crate) profiles: Arc<crate::profiles::Profiles>,
     pub(crate) stats: Arc<StatsRecorder>,
     pub(crate) knobs: &'static HostKnobs,
+    /// SHA-256 of this host's certificate, as a client pins it: a key proof signs it.
+    pub(crate) host_fp: [u8; 32],
 }
 
 impl SessionHost {
@@ -1138,6 +1324,7 @@ impl SessionHost {
                 paired_store: None,
                 idle_timeout: None,
                 mdns: false,
+                ipv6: Ipv6::Off,
             }),
             audio_cap: Arc::new(std::sync::Mutex::new(None)),
             inj_tx: std::sync::mpsc::channel().0,
@@ -1146,6 +1333,7 @@ impl SessionHost {
             profiles,
             stats: StatsRecorder::new(crate::stats_recorder::default_dir()),
             knobs: HostKnobs::get(),
+            host_fp: [0; 32],
         }
     }
 }
@@ -1184,8 +1372,14 @@ pub(crate) async fn run_admitted(
     // Held first, so the slot comes back last.
     scope.hold(permit);
     scope.hold(who.count.take());
+    scope.hold(who.presence.take());
     spawn_end_watch(&scope);
-    spawn_profile_watch(&scope, resolved.id.clone());
+    spawn_profile_watch(
+        &scope,
+        &host.profiles,
+        resolved.id.clone(),
+        who.fp_hex.clone(),
+    );
     scope.life().enter(crate::lifecycle::Phase::Negotiating);
     // Every phase's error returns here, so every exit reaches the one teardown.
     let result: Result<()> = async {
@@ -1230,6 +1424,8 @@ struct Admitted {
     profile_ref: crate::events::ProfileRef,
     /// This device's session count, until the scope holds it.
     count: Option<crate::native_pairing::SessionCountGuard>,
+    /// Its place on a locked profile's list, until the scope holds it.
+    presence: Option<crate::profiles::locks::Presence>,
     knobs: SessionKnobs,
     /// Hello in hand; send thread finishes this when the first video packet leaves.
     bringup: Arc<crate::bringup::Trace>,
@@ -1273,22 +1469,26 @@ async fn admit_here(
         }
     };
     tracing::info!(profile = %resolved.id, name = %resolved.display_name, via = ?resolved.via, "profile");
+    // Before placement, so a profile that plays here and one sent to its seat pass one check.
+    let fp = fp_hex.as_deref();
+    let wire = (&mut *send, &mut *recv);
+    let (presence, unlocked) = lock::admit(host, conn, wire, first, &resolved, fp).await?;
     // A refusal ends the connect here and leaves the profile's last-used time alone.
     let placed = place_profile(
         conn,
         (send, recv),
         fp_hex.clone(),
         first,
-        &resolved,
-        &host.np,
+        (&resolved, unlocked),
+        host,
     )
     .await?;
     host.profiles.touch(&resolved.id);
-    if placed.is_some() {
-        if let (Some(guard), Some(fp)) = (session, fp_hex) {
-            if host.np.is_session_only(&fp) {
-                hold_while_on_seat(guard, fp, false);
-            }
+    if let Some(sent) = placed {
+        // Every redirect record is held, so each one ends when its device leaves.
+        if let (Some(fp), Some(sent)) = (fp_hex, sent) {
+            let count = session.filter(|_| host.np.is_session_only(&fp));
+            hold_while_on_seat((count, presence), fp, sent, false);
         }
         return Ok(None);
     }
@@ -1304,6 +1504,7 @@ async fn admit_here(
         expires_in_secs: remaining_secs_wire(deadline_unix, at_unix),
         profile_ref,
         count: session,
+        presence,
         knobs: SessionKnobs::read(),
         bringup: crate::bringup::Trace::start("bringup", Arc::new(AtomicU32::new(0))),
         counters: Arc::new(crate::session_status::SessionCounters::default()),
@@ -1317,6 +1518,7 @@ struct Agreed {
     /// `Copy` so the control task's `async move` and SessionContext both keep it.
     codec: crate::encode::Codec,
     live_reconfig_ok: bool,
+    exact_rate_ok: bool,
     format_change_ok: bool,
     /// The further screens the client asked for, when it speaks them.
     screens: Option<Vec<v2msg::Screen>>,
@@ -1361,30 +1563,29 @@ async fn negotiate_session(
         host_mbps = n.host_link.link_mbps,
         "link facts of both ends"
     );
-    let join_live = n.joined.is_some();
     // Live reconfigure is off for gamescope (resize must not relaunch the title),
-    // `identity: per-client-mode` (resize would resolve a different slot), a monitor
-    // mirror (physical head ignores the requested mode) and a `join` session (the mode
-    // is the owner's). Synthetic stays on. Captured once here, the mirror pin too: a console
-    // change mid-session must not change this session's answer.
-    let mirrored = crate::session_plan::mirrored();
+    // `identity: per-client-mode` (resize would resolve a different slot) and a monitor
+    // mirror (physical head ignores the requested mode). The tenure is the handshake's: a
+    // console change mid-session must not change this session's answer. A `join` session is
+    // asked at each switch, by its display's hold.
+    let tenure = n.terms.tenure;
     let live_reconfig_ok = {
         let per_client_mode_identity = crate::vdisplay::policy::prefs()
             .configured_effective()
             .is_some_and(|e| e.identity == crate::vdisplay::policy::Identity::PerClientMode);
         reconfig_allowed(
-            n.compositor,
+            n.terms.compositor,
             per_client_mode_identity,
-            mirrored || join_live,
+            tenure.mirrors(),
         )
     };
-    // A mirror and a `join` session share another session's capture: their format stays.
-    let format_change_ok = !(mirrored || join_live);
+    let exact_rate_ok = handshake::runs_exact_rate(n.terms.compositor, tenure.mirrors());
+    let format_change_ok = tenure.may_change_format();
     let codec = crate::encode::codec_from_wire(n.welcome.codec);
     tracing::info!(
         peer = %scope.conn().remote_address(),
-        mode = ?n.hello.mode,
-        compositor = n.compositor.map(|c| c.id()).unwrap_or("none"),
+        mode = ?n.terms.hello.mode,
+        compositor = n.terms.compositor.map(|c| c.id()).unwrap_or("none"),
         gamepad = n.welcome.gamepad.as_str(),
         // Build + the shell that dialled, so two sessions from one device are told apart here.
         // "-" is a client too old to send one.
@@ -1399,6 +1600,7 @@ async fn negotiate_session(
         n,
         codec,
         live_reconfig_ok,
+        exact_rate_ok,
         format_change_ok,
         screens,
     })
@@ -1442,6 +1644,7 @@ async fn wire_session(
         shared,
     } = SessionWiring::new(
         &n.welcome,
+        &n.terms.tenure,
         host.opts.source,
         crate::send_pacing::Ports::of(
             (n.host_link.iface_kind, n.host_link.link_mbps),
@@ -1452,7 +1655,7 @@ async fn wire_session(
     // the Welcome value for the session; a mid-stream re-key would desync). Not for a browser
     // either: the driver's targets are UDP-over-IP maths, and a WebTransport datagram also
     // carries QUIC and HTTP/3 framing, so a grow it computed would not fit.
-    let shard_reneg = (n.hello.max_shard_payload > 0
+    let shard_reneg = (n.terms.hello.max_shard_payload > 0
         && agreed.codec != crate::encode::Codec::PyroWave
         && shared_plane)
         .then_some(wire_mtu::ShardReneg {
@@ -1465,7 +1668,7 @@ async fn wire_session(
     wire_mtu::spawn_watch(
         conn.clone(),
         n.welcome.shard_payload as usize,
-        n.hello.max_shard_payload,
+        n.terms.hello.max_shard_payload,
         shard_reneg,
     );
     let gamescope_xwayland = pf_clipboard::GamescopeXwayland::default();
@@ -1475,7 +1678,7 @@ async fn wire_session(
         conn,
         who.grants,
         clip_enabled.clone(),
-        clip_target(n.compositor, &gamescope_xwayland),
+        clip_target(n.terms.compositor, &gamescope_xwayland),
     )
     .await;
     let clip_available = clip.available;
@@ -1507,7 +1710,7 @@ async fn wire_session(
         launch_outcome_rx,
     };
     spawn_control(scope, host, who, agreed, to_control);
-    let client_name = client_name(&host.np, who.fp_hex.as_deref(), &n.hello);
+    let client_name = client_name(&host.np, who.fp_hex.as_deref(), &n.terms.hello);
     watch_access(
         scope,
         who,
@@ -1579,7 +1782,8 @@ fn session_lanes(host: &SessionHost, who: &Admitted, n: &handshake::Negotiated) 
     // What `DELETE /session/{id}` and its siblings act on. `ceiling` is the pairing's own
     // mask: a live re-point clamps to it, so the console never grants past the pairing.
     let controls = crate::session_status::SessionControls {
-        // One relaxed load per event; the lifecycle task is the only writer after admission.
+        // One relaxed load per event. Written by `access_lifecycle` and by the console's
+        // re-point (`SessionControls::set_grants`).
         grants: Arc::new(AtomicU32::new(who.grants)),
         ceiling: Arc::new(AtomicU32::new(who.grants)),
         muted: Arc::new(AtomicBool::new(false)),
@@ -1596,6 +1800,9 @@ fn session_lanes(host: &SessionHost, who: &Admitted, n: &handshake::Negotiated) 
         preferred_pad_slot: Arc::new(std::sync::atomic::AtomicU8::new(
             preferred_pad_slot.unwrap_or(crate::session_status::NO_PAD_SLOT),
         )),
+        shared_pad_slot: Arc::new(std::sync::atomic::AtomicU8::new(
+            crate::session_status::NO_PAD_SLOT,
+        )),
         // Written by the input thread, read by `GET /session/{id}/pads`.
         pads: Arc::new(crate::pad_feed::PadFeed::new()),
     };
@@ -1604,7 +1811,7 @@ fn session_lanes(host: &SessionHost, who: &Admitted, n: &handshake::Negotiated) 
     // consumer; pen batches amplify. Drop is correct — stale input is already worthless;
     // the injector re-syncs from the next event.
     const INPUT_QUEUE_DEPTH: usize = 1024;
-    let input = std::sync::mpsc::sync_channel::<ClientInput>(INPUT_QUEUE_DEPTH);
+    let input = input::queue(INPUT_QUEUE_DEPTH);
     // The client's feedback datagrams, datagram reader → control task. Bounded: the peer sets
     // the rate, and each datagram repeats the last closed window, so a full lane drops.
     const FEEDBACK_DEPTH: usize = 64;
@@ -1665,7 +1872,8 @@ fn spawn_control(
 ) {
     let conn = scope.conn();
     let (n, codec, source, knobs) = (&agreed.n, agreed.codec, host.opts.source, who.knobs);
-    let (hello, welcome, host_link, features) = (&n.hello, &n.welcome, &n.host_link, &n.features);
+    let (terms, welcome, host_link, features) = (&n.terms, &n.welcome, &n.host_link, &n.features);
+    let hello = &terms.hello;
     let ToControl {
         ctrl_send,
         ctrl_recv,
@@ -1688,14 +1896,12 @@ fn spawn_control(
     // a proposal only after its encoder accepts the matching rate. Fixed synthetic and
     // the standalone software source have no coordinated retarget path.
     let adaptive_fec = adaptive_fec_for(source, knobs.fec_pct.is_some());
-    // Negotiated rate; PyroWave retarget-refusals ack this pin.
-    let session_bitrate_kbps = welcome.bitrate_kbps;
     scope.task(control::run(control::Task {
         ctrl_send,
         ctrl_recv,
+        terms: terms.clone(),
         clock: conn.v2_session().clock.clone(),
         input_tx,
-        initial_mode: hello.mode,
         stream_config: v2msg::StreamConfig {
             stream: 0,
             epoch: 0,
@@ -1713,10 +1919,12 @@ fn spawn_control(
             host_link_mbps: host_link.link_mbps,
             host_sndbuf_kb: host_link.sndbuf_kb,
             host_forced_shape: host_link.forced_shape,
+            picture: terms.intent.picture().wire(welcome.mode),
         },
         anchored: features.has(punktfunk_core::quic::v2::registry::FEATURE_STREAM_CONFIG),
         codec,
         live_reconfig_ok: agreed.live_reconfig_ok,
+        exact_rate_ok: agreed.exact_rate_ok,
         // `0` is an older client's byte: it decodes HEVC.
         client_codecs: match hello.video_codecs {
             0 => punktfunk_core::quic::CODEC_HEVC,
@@ -1730,20 +1938,14 @@ fn spawn_control(
                 | punktfunk_core::quic::CODEC_HEVC
                 | punktfunk_core::quic::CODEC_AV1
         } else {
-            n.encoder.wire_caps()
+            terms.encoder.wire_caps()
         },
         format_change_ok: agreed.format_change_ok
             && features.has(punktfunk_core::quic::v2::registry::FEATURE_FORMAT_EPOCH),
         adaptive_fec,
-        session_bitrate_kbps,
-        // Automatic, so negotiable: the governor may move it. PyroWave's floor still binds.
-        bitrate_automatic: hello.bitrate_kbps == 0,
-        pyrowave_automatic: hello.bitrate_kbps == 0 && codec == crate::encode::Codec::PyroWave,
-        pyrowave_bpp: n.pyrowave_bpp,
-        pyrowave_max_kbps: knobs.pyrowave_max_kbps,
+        pyrowave_automatic: terms.bitrate_auto() && codec == crate::encode::Codec::PyroWave,
         wire_bytes: u64::from(welcome.shard_payload)
             + punktfunk_core::abr::budget::SHARD_WIRE_OVERHEAD,
-        audio_kbps: audio_reserved_kbps(welcome),
         ack_reason: n.abr_features & punktfunk_core::quic::EXT_ABR_ACK_REASON != 0,
         feedback_rx,
         feedback_tx,
@@ -1762,6 +1964,7 @@ fn spawn_control(
         plane: conn.plane(),
         counters: who.counters.clone(),
         stats: host.stats.clone(),
+        conn: conn.clone(),
     }));
 }
 
@@ -1799,7 +2002,7 @@ fn watch_access(
 }
 
 /// The data plane bound, then the source on its stream thread until it returns, or until
-/// [`STREAM_STOP_GRACE`] after `stop`.
+/// [`STREAM_STOP_GRACE`] after `stop`, then the [`drain`].
 async fn stream_session(
     scope: &mut SessionScope,
     host: &SessionHost,
@@ -1823,7 +2026,8 @@ async fn stream_session(
         #[cfg(target_os = "linux")]
         input_tx,
     } = wired;
-    let (hello, welcome) = (&n.hello, &n.welcome);
+    let (hello, welcome) = (&n.terms.hello, &n.welcome);
+    let pads_of = (controls.pads.clone(), controls.fingerprint.clone());
     let clear = n
         .features
         .has(punktfunk_core::quic::v2::registry::FEATURE_CLEAR_PLACEMENT);
@@ -1837,7 +2041,7 @@ async fn stream_session(
         .map_err(|e| anyhow!("host session: {e:?}"))?;
     let common = StreamCommon {
         session,
-        mode: hello.mode,
+        intent: n.terms.intent,
         seconds: host.opts.seconds,
         life: scope.life().clone(),
         counters: who.counters,
@@ -1895,30 +2099,58 @@ async fn stream_session(
     );
     // Client address: what the registry groups sessions of one NAT or tunnel by.
     let (plane, peer) = (conn.plane(), conn.remote_address().ip());
-    // Native thread: no async on the hot path.
-    let stream_thread = tokio::task::spawn_blocking(move || {
-        run_source(
-            common, source, frames, probe_only, fit_pin, plane, peer, display, prep,
-        )
-    });
+    // Its own thread, not a pool thread: no async on the hot path, and what it spawns (the
+    // encoder's and the driver's threads) inherits its raise, which a pool thread's children
+    // never do. It keeps the runtime's context for the calls that need one.
+    let rt = tokio::runtime::Handle::current();
+    let (done_tx, done) = tokio::sync::oneshot::channel();
+    std::thread::Builder::new()
+        .name("punktfunk1-stream".into())
+        .spawn(move || {
+            let _rt = rt.enter();
+            let _ = done_tx.send(run_source(
+                common, source, frames, probe_only, fit_pin, plane, peer, display, prep,
+            ));
+        })
+        .context("spawn stream thread")?;
     // `stop` is advisory: a stuck syscall inside an iteration never sees it, and teardown
     // waits on this join. Bound the wait: after `STREAM_STOP_GRACE`, abandon the thread
     // (cannot cancel a blocking thread) so the slot and admission entry come back.
-    tokio::select! {
-        joined = stream_thread => joined.context("stream thread")??,
+    let joined = tokio::select! {
+        joined = done => joined.context("stream thread"),
         () = stop_overdue(scope.life().stop_flag()) => {
             tracing::error!(
                 grace_s = STREAM_STOP_GRACE.as_secs(),
-                "stream thread has not returned since the session was stopped — abandoning it so \
-                 the session slot is freed. Its capture/encoder stay held until the stuck call \
-                 returns; this is a HOST WEDGE — please report it with the log above"
+                "stream thread wedged after stop: abandoned to free the session slot, its capture \
+                 and encoder held until the stuck call returns — report this with the log above"
             );
-            anyhow::bail!("stream thread wedged after stop");
+            Err(anyhow!("stream thread wedged after stop"))
         }
+    };
+    // The device's pads, for its next emulator launch ([`crate::emulators::remember_pads`]).
+    if let (feed, Some(device)) = pads_of {
+        tokio::task::spawn_blocking(move || crate::emulators::remember_pads(&device, &feed.seen()));
     }
-    // Drain window before close.
-    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    joined??;
+    drain(scope.life().stop_flag(), || conn.close_reason().is_some()).await;
     Ok(())
+}
+
+/// Longest a session that ended keeps its connection open for its last control bytes to leave.
+const DRAIN: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Waits out [`DRAIN`] until nothing more can leave: `closed` says the connection is gone, or
+/// this client's own reconnect superseded the session
+/// ([`supersede`](crate::vdisplay::admission::supersede)). A stolen session drains in full: its
+/// client is still there.
+async fn drain(stop: &Arc<AtomicBool>, closed: impl Fn() -> bool) {
+    let deadline = tokio::time::Instant::now() + DRAIN;
+    while !closed()
+        && !crate::vdisplay::admission::superseded(stop)
+        && tokio::time::Instant::now() < deadline
+    {
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
 }
 
 /// What the display half takes of the session's lanes.
@@ -1955,50 +2187,34 @@ fn display_half(
     let inj_tx = host.inj_tx.clone();
     let host_knobs = host.knobs;
     let handshake::Negotiated {
-        hello,
+        terms,
         welcome,
-        compositor,
-        gamescope_route,
-        encoder,
-        pyrowave_bpp,
-        slices,
-        joined,
         features,
         ..
     } = n;
-    // Read back from what the ServerHello agreed, like `cursor_forward` below.
-    let format_facts = handshake::FormatFacts::of(
-        &hello,
+    // Read back from what the ServerHello agreed.
+    let mut format_facts = handshake::FormatFacts::of(
+        &terms.hello,
         crate::session_plan::StudioAsk::of(&features),
-        compositor,
-        gamescope_route.as_ref(),
+        terms.compositor,
+        terms.gamescope_route.as_ref(),
         &knobs,
+        terms.joined.as_ref(),
+        handshake::follows_source(&features, &terms.tenure),
+        terms.mirrored(),
     );
-    let reframe_to = joined.as_ref().map(|(_, view)| {
-        (
-            punktfunk_core::video_fit::VideoFit::from_wire(hello.video_fit),
-            *view,
-        )
-    });
-    // Read back from Welcome, not recomputed (would re-probe and could drift).
-    let cursor_forward = welcome.host_caps & punktfunk_core::quic::HOST_CAP_CURSOR != 0;
+    // The content the Welcome was resolved for, not a second look at it.
+    format_facts.content_hdr = format_facts
+        .follows_content()
+        .then_some(welcome.color.is_hdr());
     // Mid-stream resize counterpart; latest accepted Reconfigure wins.
     let resize_ms: Arc<AtomicU32> = Arc::new(AtomicU32::new(0));
     move |common| SessionContext {
         common,
-        compositor: compositor
-            .expect("the Virtual source resolves a compositor during the handshake"),
-        gamescope_route,
+        terms,
         format_facts,
-        encoder,
         host_knobs,
         knobs,
-        bitrate_auto: hello.bitrate_kbps == 0,
-        pyrowave_bpp,
-        cursor_forward,
-        // Sentinel-headed streamed blocks: ship early FEC while the AU tail still encodes.
-        streamed_au: hello.video_caps & punktfunk_core::quic::VIDEO_CAP_STREAMED_AU != 0,
-        slices,
         conn,
         launch: launch.command,
         launch_target: launch.target,
@@ -2006,10 +2222,6 @@ fn display_half(
         launch_stamp: launch.stamp,
         launch_owner: launch.owner,
         launch_outcome: lanes.launch_outcome,
-        // `None` = older client or no HDR: the EDID and 0xCE take built-in defaults.
-        client_hdr: hello.display_hdr.map(crate::encode::hdr_meta_from_wire),
-        join_live: joined.is_some(),
-        reframe_to,
         frame_map: lanes.frame_map,
         #[cfg(target_os = "linux")]
         gamescope_xwayland: lanes.gamescope_xwayland,
@@ -2032,16 +2244,19 @@ fn display_half(
 
 /// A seat profile plays on its seat's host: send the client there, or say why not. A person's
 /// own Linux account goes there only once the supervisor unlocked it for this device, and the
-/// device's claim on it goes to [`unlock::watch_left`]. `Some` when the session ended in a
-/// redirect; `None` when it plays here.
+/// device's claim on it goes to [`unlock::watch_left`]. A made seat starts for a dial that
+/// announced an unlock ([`start_for_dial`]) when `unlocked` (that unlock opened the profile's
+/// lock) or when the wake route would start it for this device ([`crate::mgmt::may_wake`]).
+/// `Some` when the session ended in a redirect, with the redirect record made once the redirect
+/// left (none for a device with no fingerprint); `None` when it plays here.
 async fn place_profile(
     conn: &link::SessionLink,
     (send, recv): (&mut link::CtlSend, &mut link::CtlReader),
     fp: Option<String>,
     first: &ClientHello,
-    resolved: &crate::profiles::Resolved,
-    np: &NativePairing,
-) -> Result<Option<Served>> {
+    (resolved, unlocked): (&crate::profiles::Resolved, bool),
+    host: &SessionHost,
+) -> Result<Option<Option<crate::seats::sent::Sent>>> {
     use crate::seats::placement::{here, place, Asker, Placement};
     if here(&resolved.os_account) {
         return Ok(None);
@@ -2054,7 +2269,8 @@ async fn place_profile(
     let claim = match snap.person_row(&resolved.os_account).cloned() {
         Some(row) => {
             let device = fp.as_deref().map(|fp| {
-                let label = np
+                let label = host
+                    .np
                     .list()
                     .into_iter()
                     .find(|c| c.fingerprint.eq_ignore_ascii_case(fp))
@@ -2070,11 +2286,23 @@ async fn place_profile(
         }
         None => None,
     };
+    // A dial with an announced unlock starts its stopped seat when that unlock opened the
+    // lock, or as a wake would.
+    if claim.is_none()
+        && first.unlock_follows()
+        && (unlocked
+            || crate::mgmt::may_wake(Some(&host.np), &host.profiles, &resolved.id, fp.as_deref()))
+    {
+        snap = start_for_dial(conn, send, &seats, snap, &resolved.os_account).await?;
+    }
     let follows = first
         .features
         .has(punktfunk_core::quic::v2::registry::FEATURE_PROFILES);
     let browser = conn.is_web();
     let who = resolved.clone();
+    // The row `place` redirects to, and the device it redirects.
+    let row = snap.row_of(&resolved.os_account).map(str::to_owned);
+    let device = fp.clone();
     let placed = tokio::task::spawn_blocking(move || {
         let joins = crate::vdisplay::policy::prefs()
             .get()
@@ -2100,7 +2328,10 @@ async fn place_profile(
                 unlock::watch_left(seats, claim, sent.is_ok());
             }
             sent?;
-            Ok(Some(Served::Session))
+            let record = device
+                .zip(row)
+                .map(|(fp, row)| crate::seats::sent::record(&fp, &row));
+            Ok(Some(record))
         }
         Placement::Refuse(reason) => {
             if let Some(claim) = claim {
@@ -2109,6 +2340,75 @@ async fn place_profile(
             close_rejected(conn, reason).await;
             anyhow::bail!("seat refused: {reason}");
         }
+    }
+}
+
+/// How long a dial waits for the seat it started. A first logon takes tens of seconds.
+const SEAT_START_WAIT: std::time::Duration = std::time::Duration::from_secs(180);
+
+/// The ledger once `account`'s made seat is up, started for this dial when it was down, with
+/// `Pending` to the client every [`PENDING_EVERY`] meanwhile. A seat already up, a person's own
+/// account, one that went down again and one still down after [`SEAT_START_WAIT`] come back as
+/// they stand, and placement answers for them.
+async fn start_for_dial(
+    conn: &link::SessionLink,
+    send: &mut link::CtlSend,
+    seats: &Arc<dyn crate::mgmt::owner::Seats>,
+    snap: crate::seats::Snapshot,
+    account: &crate::profiles::OsAccount,
+) -> Result<crate::seats::Snapshot> {
+    let Some(id) = snap.row_of(account).map(str::to_string) else {
+        return Ok(snap);
+    };
+    let mut moved = false;
+    match snap.seat(&id) {
+        Some((s, _)) if !s.kind.starts_on_proof() && !start_settled(Some(s), &mut moved) => {}
+        _ => return Ok(snap),
+    }
+    tracing::info!(seat = %id, "starting the seat for a dial");
+    crate::mgmt::start_seat(&id);
+    let deadline = tokio::time::Instant::now() + SEAT_START_WAIT;
+    let mut pending = tokio::time::interval(PENDING_EVERY);
+    let mut poll = tokio::time::interval(std::time::Duration::from_secs(1));
+    loop {
+        tokio::select! {
+            _ = conn.closed() => anyhow::bail!("client left while its seat started"),
+            _ = pending.tick() => {
+                // Bounded: a peer that stops reading would hold the other arms with this one.
+                let sent = punktfunk_core::quic::v2::io::send(&mut *send, &v2msg::Pending {});
+                if !matches!(tokio::time::timeout(PENDING_EVERY, sent).await, Ok(Ok(_))) {
+                    anyhow::bail!("client stopped reading while its seat started");
+                }
+            }
+            _ = poll.tick() => {
+                let asked = Arc::clone(seats);
+                let now = tokio::task::spawn_blocking(move || asked.ledger())
+                    .await
+                    .context("seat ledger task")?;
+                let settled = start_settled(now.seat(&id).map(|(s, _)| s), &mut moved);
+                if settled || tokio::time::Instant::now() >= deadline {
+                    return Ok(now);
+                }
+            }
+        }
+    }
+}
+
+/// Whether a dial stops waiting on `seat`: up with its host's pin, gone, or down again once
+/// `moved` saw it starting.
+fn start_settled(seat: Option<&pf_seats::Seat>, moved: &mut bool) -> bool {
+    use pf_seats::RuntimeState::{Failed, Running, Starting, Stopped};
+    let Some(seat) = seat else {
+        return true;
+    };
+    match seat.runtime.state {
+        Running if seat.fingerprint.is_some() => true,
+        Starting | Running => {
+            *moved = true;
+            false
+        }
+        Failed | Stopped => *moved,
+        _ => false,
     }
 }
 
@@ -2123,21 +2423,37 @@ const SEAT_LANDING: std::time::Duration = std::time::Duration::from_secs(120);
 /// hangs is not serving anyone.
 const SEAT_SILENCE: std::time::Duration = std::time::Duration::from_secs(60);
 
-/// Holds each "this session" guest the startup sweep kept, as a redirect holds its own: the guest
-/// plays on a seat of a box whose host restarted. Spawns tasks, so it runs inside the runtime.
+/// The longest the door holds a redirected device, whatever its seat says: 24 hours, the cap a
+/// person's presence on their own account has. The player on a seat controls what it lists.
+const SEAT_HOLD_CAP: std::time::Duration =
+    std::time::Duration::from_secs(pf_seats::unlock::CAP_SECS.unsigned_abs());
+
+/// Resumes the hold of each device a redirect record names, as the records stood before this
+/// host restarted, timed from the record. A "this session" guest the startup sweep kept holds
+/// its grant's count again. Spawns tasks, so it runs inside the runtime.
 pub(crate) fn hold_guests_kept_at_start(np: &Arc<NativePairing>) {
-    for (fp, landed) in np.take_kept_at_start() {
-        hold_while_on_seat(np.session_started(&fp), fp, landed);
+    let kept: std::collections::HashMap<String, bool> = np
+        .take_kept_at_start()
+        .into_iter()
+        .map(|(fp, landed)| (fp.to_ascii_lowercase(), landed))
+        .collect();
+    for (fp, sent) in crate::seats::sent::all() {
+        let landed = kept.get(&fp).copied();
+        let count = landed.map(|_| np.session_started(&fp));
+        hold_while_on_seat(count, fp, sent, landed.unwrap_or(false));
     }
 }
 
-/// A guest on a "this session" record plays on a seat after the redirect ended the door's own
-/// session. Holds the count until it has played there and left, so the record outlasts the
-/// play and not the redirect. The grace after the last count is the usual one. `landed` is true
-/// for a guest already seen on a seat.
+/// A redirected device plays on its seat after the redirect ended the door's own session. Holds
+/// `session`, a "this session" grant's count or a place on a locked profile's list, while the
+/// device plays on the seat `sent` names, so either outlasts the play and not the redirect. Only
+/// that seat is asked, never past [`SEAT_HOLD_CAP`] from `sent`'s start, and the redirect record
+/// ends with the hold. The grace after is the usual one. `landed` is true for a device already
+/// seen there.
 fn hold_while_on_seat(
-    session: crate::native_pairing::SessionCountGuard,
+    session: impl Send + 'static,
     fp: String,
+    sent: crate::seats::sent::Sent,
     mut landed: bool,
 ) {
     tokio::spawn(async move {
@@ -2145,8 +2461,8 @@ fn hold_while_on_seat(
         let mut heard = started;
         loop {
             tokio::time::sleep(SEAT_POLL).await;
-            let fp = fp.clone();
-            let asked = tokio::task::spawn_blocking(move || crate::seats::plays_on_a_seat(&fp));
+            let (seat, who) = (sent.seat.clone(), fp.clone());
+            let asked = tokio::task::spawn_blocking(move || crate::seats::plays_on(&seat, &who));
             let here = tokio::time::timeout(SEAT_SILENCE, asked)
                 .await
                 .ok()
@@ -2156,26 +2472,32 @@ fn hold_while_on_seat(
                 heard = std::time::Instant::now();
                 landed |= here;
             }
-            if hold_over(here, landed, started.elapsed(), heard.elapsed()) {
+            let held = crate::clock::unix_secs().saturating_sub(sent.since_unix);
+            let held = std::time::Duration::from_secs(u64::try_from(held).unwrap_or(0));
+            if hold_over(here, landed, started.elapsed(), heard.elapsed(), held) {
                 break;
             }
         }
+        crate::seats::sent::forget(&fp, &sent);
         drop(session);
     });
 }
 
-/// A redirected guest's hold ends once it is off the seat after playing there, or never came,
-/// or no seat has said anything for [`SEAT_SILENCE`]. `here` is `None` when a seat can't say.
+/// A redirected device's hold ends once it is off its seat after playing there, or never came,
+/// or its seat has said nothing for [`SEAT_SILENCE`], and [`SEAT_HOLD_CAP`] after it began
+/// whatever the seat says. `here` is `None` when the seat can't say.
 fn hold_over(
     here: Option<bool>,
     landed: bool,
     waited: std::time::Duration,
     silent: std::time::Duration,
+    held: std::time::Duration,
 ) -> bool {
-    match here {
-        Some(here) => !here && (landed || waited > SEAT_LANDING),
-        None => silent > SEAT_SILENCE,
-    }
+    held >= SEAT_HOLD_CAP
+        || match here {
+            Some(here) => !here && (landed || waited > SEAT_LANDING),
+            None => silent > SEAT_SILENCE,
+        }
 }
 
 /// The stream thread's body. A probe-only session answers probes and builds nothing; otherwise
@@ -2203,7 +2525,7 @@ fn run_source(
         Punktfunk1Source::Software => software_stream(
             &mut common.session,
             common.codec,
-            common.mode,
+            common.intent.mode(),
             common.bitrate_kbps,
             common.life.stop_flag(),
             &common.ends.probe_rx,
@@ -2303,6 +2625,14 @@ async fn admit(
         None => (GRANT_ALL, None, None),
     };
     let session = fp_hex.map(|fp_hex| host.np.session_started(fp_hex));
+    if let Some(fp_hex) = fp_hex {
+        // A browser is told apart by the plane it came in on; any other client says.
+        let platform = match conn {
+            link::SessionLink::Web(..) => Some("web"),
+            _ => first.platform.as_deref(),
+        };
+        host.np.note_session(fp_hex, platform);
+    }
     if grants & GRANT_LAUNCH == 0 && first.hello.launch.is_some() {
         close_rejected(
             conn,
@@ -2521,25 +2851,6 @@ fn bind_data_plane(
             };
             Ok((Box::new(sender), v2.media_socket.try_clone().ok(), media))
         }
-    }
-}
-
-/// Integer Hz from `1/effective_hz` (exact). Differs from the request when e.g. KWin caps at 60.
-fn interval_hz(interval: std::time::Duration) -> u32 {
-    (1.0 / interval.as_secs_f64()).round() as u32
-}
-
-/// Mode the pipeline is actually delivering, for a corrective `Reconfigured` ack. Diverges
-/// when a backend cannot honor the request (KWin refresh cap; Windows `SetMode` not in EDID).
-fn delivered_mode(
-    frame_width: u32,
-    frame_height: u32,
-    interval: std::time::Duration,
-) -> punktfunk_core::Mode {
-    punktfunk_core::Mode {
-        width: frame_width,
-        height: frame_height,
-        refresh_hz: interval_hz(interval),
     }
 }
 

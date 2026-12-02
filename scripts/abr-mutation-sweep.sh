@@ -15,9 +15,9 @@
 # the table. `PROVEN_BUCKET_WINDOWS` is in it and expected green: see
 # `KNOWN_GREEN`. `PROBE_AFTERMATH_WINDOWS` is mutated to 0 rather than to
 # another count: its budget binds only for a client that never gets its
-# picture back, and no scenario models one. `SHARD_WIRE_OVERHEAD` is the
-# packet header's size and `NO_SHARE_KBPS` a wire value, not decisions, so
-# neither is in the table.
+# picture back, and no scenario models one. `SHARD_WIRE_OVERHEAD` prices the
+# per-shard wire overhead and `NO_SHARE_KBPS` is a wire value, not decisions,
+# so neither is in the table.
 set -u
 cd "$(dirname "$0")/.." || exit 2
 
@@ -31,7 +31,7 @@ restore() { cp -R "$BACKUP/." "$DIR/"; }
 trap 'restore; rm -rf "$BACKUP"' EXIT INT TERM
 
 # Constants whose mutation the simulator cannot see, with the reason.
-# `proven_cur_kbps` is refreshed from the deciding window before the climb
+# `Proven::cur_kbps` is refreshed from the deciding window before the climb
 # gate reads it, and the utilisation gate guarantees that refreshed value
 # already licenses a step, so the bucket period only changes a step's size
 # in a window that is clean enough to climb and delivering less than the
@@ -63,6 +63,7 @@ DECODE_SEVERE_US|const DECODE_SEVERE_US: i64 = 45_000;|const DECODE_SEVERE_US: i
 DECODE_HOLD_PCT|const DECODE_HOLD_PCT: i64 = 80;|const DECODE_HOLD_PCT: i64 = 99;
 DECODE_RETREAT_PCT|const DECODE_RETREAT_PCT: i64 = 90;|const DECODE_RETREAT_PCT: i64 = 45;
 DECODE_WARMUP_WINDOWS|const DECODE_WARMUP_WINDOWS: u32 = 4;|const DECODE_WARMUP_WINDOWS: u32 = 0;
+PIPELINE_WINDOWS|const PIPELINE_WINDOWS: u32 = 4;|const PIPELINE_WINDOWS: u32 = 40;
 ANSWER_PCT|const ANSWER_PCT: i64 = 5;|const ANSWER_PCT: i64 = 50;
 RETREAT_DIV|const RETREAT_DIV: u32 = 8;|const RETREAT_DIV: u32 = 3;
 VERDICT_WINDOWS|const VERDICT_WINDOWS: u32 = 2;|const VERDICT_WINDOWS: u32 = 4;
@@ -111,6 +112,7 @@ LOSS_HORIZON_WINDOWS|const LOSS_HORIZON_WINDOWS: u32 = 32;|const LOSS_HORIZON_WI
 LOSS_BUDGET_SECS|const LOSS_BUDGET_SECS: u64 = 600;|const LOSS_BUDGET_SECS: u64 = 60;
 LOSS_RELEASE_PCT|const LOSS_RELEASE_PCT: u32 = 125;|const LOSS_RELEASE_PCT: u32 = 100;
 LOSS_PCT_MAX|const LOSS_PCT_MAX: u8 = 25;|const LOSS_PCT_MAX: u8 = 50;
+LOSSY_WINDOWS|const LOSSY_WINDOWS: u32 = 800;|const LOSSY_WINDOWS: u32 = 4;
 MIN_BITRATE_KBPS|const MIN_BITRATE_KBPS: u32 = 500;|const MIN_BITRATE_KBPS: u32 = 5_000;
 FEC_MIN|const FEC_MIN: u8 = 5;|const FEC_MIN: u8 = 20;
 FEC_MAX|const FEC_MAX: u8 = 50;|const FEC_MAX: u8 = 15;

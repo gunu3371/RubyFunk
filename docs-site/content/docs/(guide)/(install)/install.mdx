@@ -17,6 +17,7 @@ Install the host on the PC you stream *from*. Pick your system:
   <Card title="SteamOS (Steam Deck as host)" href="/docs/steamos-host" description="One script, built on the device." />
   <Card title="NixOS" href="/docs/nixos" description="A flake input and a NixOS module, with a binary cache." />
   <Card title="Windows 11" href="/docs/windows-host" description="winget or a signed installer." />
+  <Card title="macOS" href="/docs/macos-host" description="A disk image: drag the app to Applications." />
 </Cards>
 
 Streaming *to* a device instead? That's a client: [Install a Client](/docs/install-client).
@@ -39,8 +40,8 @@ press Enter to install, or edit a row. It then asks for a console password and w
 should listen. Without a terminal it takes the defaults.
 
 It covers Ubuntu, Debian, Fedora, Arch and its derivatives, Bazzite / Fedora Atomic and SteamOS.
-On SteamOS it hands over to the on-device build. For NixOS and Windows it points you to their
-pages. It doesn't install GPU drivers: it warns when an NVIDIA GPU has no working driver. When
+On SteamOS it hands over to the on-device build. For NixOS, Windows and macOS it points you to
+their pages. It doesn't install GPU drivers: it warns when an NVIDIA GPU has no working driver. When
 Sunshine, Apollo or Vibeshine is running, it moves the management API off their port. Re-running
 it is safe.
 
@@ -74,12 +75,11 @@ Each option also has an environment twin (`1` or `0` for on/off options). `--hel
 - **Sunshine, Apollo or Vibeshine installed?** They can run side by side with one port moved:
   [Switching from Sunshine](/docs/switching-from-sunshine). `punktfunk-host detect-conflicts`
   lists what it finds.
-- **Three packages.** `punktfunk-host` is the host, `punktfunk-web` the browser console,
-  `punktfunk-scripting` the plugin runner that fills your [game library](/docs/game-library).
-  Every install line names all three, so a package manager that skips recommended packages still
-  installs the console you pair with.
+- **Three packages.** `punktfunk-host` (`punktfunk` on Fedora) is the host, `punktfunk-web` the
+  browser console, `punktfunk-scripting` the plugin runner that fills your
+  [game library](/docs/game-library).
 - **Status icon.** The host starts its tray icon at your next log-in. Turn that off with **Start
-  at log-in** in the icon's menu, under **Host** → **Settings** → **Tray autostart** in the
+  at log-in** in the icon's menu, under **Host** → **System** → **Tray autostart** in the
   console, or in your desktop's startup settings. GNOME shows it only with the AppIndicator
   extension.
 - **Stable by default.** Every guide uses the stable channel. The latest `main` build is

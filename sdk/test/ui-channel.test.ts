@@ -1,13 +1,12 @@
 // The reverse tunnel a Windows plugin serves its page through, against a stand-in host on a unix
 // socket: the plugin dials, asks for the upgrade, and the host sends requests down the parked
-// connection, one each. The stand-in is a raw socket server: bun's `node:http` server hands no
-// usable socket out of an upgrade, and the real host is hyper.
+// connection, one each. The stand-in is a raw socket server; the real host is hyper.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import * as fs from "node:fs";
 import * as net from "node:net";
 import * as os from "node:os";
 import * as path from "node:path";
-import { redirectUiServeToChannel } from "../src/ui-forward.js";
+import { attachOverPipe, redirectUiServeToChannel } from "../src/ui-forward.js";
 
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pf-ui-"));
 const sock = path.join(dir, "host.sock");
@@ -42,8 +41,8 @@ afterAll(() => {
 });
 
 /**
- * The host's side of one request: raw HTTP/1.1 down a parked connection (bun's client cannot
- * take a ready socket), the answer read to the close and its chunks joined.
+ * The host's side of one request: raw HTTP/1.1 down a parked connection, the answer read to the
+ * close and its chunks joined.
  */
 const down = (socket: net.Socket, method: string, pathname: string, body = "") =>
 	new Promise<{ status: number; text: string }>((resolve, reject) => {
@@ -113,11 +112,31 @@ describe("redirectUiServeToChannel", () => {
 			const second = await down(parked.shift() as net.Socket, "POST", "/api/save", "{\"a\":1}");
 			expect(second.text).toBe('hello {"a":1}');
 			expect(seen).toEqual(["GET /__health Bearer s3cret", "POST /api/save Bearer s3cret"]);
-			// Two used, two dialed again: the plugin keeps four parked.
+			// Two used, two dialed again: the plugin tops up to PARKED (ui-forward.ts).
 			await waitFor(() => parked.length >= 4);
 		} finally {
 			server.stop(true);
 			other.stop(true);
+		}
+	});
+});
+
+describe("attachOverPipe", () => {
+	test("an absent host costs one warning, not one per parked dial", async () => {
+		const warn = console.warn;
+		const lines: string[] = [];
+		console.warn = (m: string) => {
+			lines.push(m);
+		};
+		const channel = attachOverPipe(path.join(dir, "absent.sock"), "demo", async () => new Response("x"));
+		try {
+			await waitFor(() => lines.length > 0);
+			await new Promise((r) => setTimeout(r, 200));
+			expect(lines).toHaveLength(1);
+			expect(lines[0]).toContain("the UI channel did not attach");
+		} finally {
+			channel.stop();
+			console.warn = warn;
 		}
 	});
 });

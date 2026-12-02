@@ -28,8 +28,12 @@ use crate::enc_h264::VaEncMiscParameterHrd;
 use crate::enc_h264::VaEncMiscParameterRateControl;
 use crate::enc_h264::VaEncSequenceParameterBufferH264;
 
-/// A macroblock is 16×16; every VAAPI dimension is counted in them.
+/// A macroblock is 16×16; the H.264 VA buffers count dimensions in them.
 const MB: u32 = 16;
+
+/// Frames an H.264 DPB holds for the kept pair: pin, candidate, the last picture, the one
+/// in coding, and the gap placeholder.
+pub const H264_MIN_DPB_FRAMES: u64 = 5;
 
 /// What a session is. Everything below is derived from this and nothing else.
 #[derive(Clone, Copy, Debug)]
@@ -50,7 +54,7 @@ pub struct SessionParams {
     pub max_num_reorder_frames: u32,
     pub initial_qp: u8,
     /// VBV depth in frames of bits. One holds picture size roughly constant and
-    /// takes motion as a QP dip; the libav path's `PUNKTFUNK_VBV_FRAMES` knob.
+    /// takes motion as a QP dip. Filled from `PUNKTFUNK_VBV_FRAMES`.
     pub vbv_frames: f32,
     /// The range the VPP writes and the VUI states, either codec; `false` is studio.
     pub full_range: bool,
@@ -68,7 +72,7 @@ impl SessionParams {
     }
 
     /// Macroblocks in a picture — the slice's `num_macroblocks` when it is the
-    /// whole frame, which is the only shape WP2 emits.
+    /// whole frame, which is the only shape the encoder emits.
     pub fn mbs_per_picture(&self) -> u32 {
         u32::from(self.width_in_mbs()) * u32::from(self.height_in_mbs())
     }
@@ -77,7 +81,7 @@ impl SessionParams {
     ///
     /// `bitstream_restriction` is the point of packing our own: it states the
     /// reorder bound, so a client outputs on it instead of holding pictures until
-    /// the DPB fills. AMF and Media Foundation have no API for this at all.
+    /// the DPB fills. AMF (SDK 1.5.3) and Media Foundation (SDK 10.0.26100) have no API for it.
     pub fn sps(&self) -> Rc<Sps> {
         let mut sps = SpsBuilder::new()
             .seq_parameter_set_id(0)
@@ -102,7 +106,7 @@ impl SessionParams {
             .bitstream_restriction(self.max_num_reorder_frames)
             .build();
         // The colour a decoder sizes its matrix from: BT.709 at the range the VPP writes. Left
-        // untagged, ffmpeg reads a small stream as 601, and a client that trusts the SPS would
+        // untagged, swscale reads any stream as 601, and a client that trusts the SPS would
         // too. The builder has no setter; the Rc is still ours.
         let vui = &mut Rc::get_mut(&mut sps)
             .expect("fresh from build, unshared")
@@ -118,37 +122,42 @@ impl SessionParams {
     }
 
     /// The smallest level from 4.1 up whose frame size and macroblock rate hold
-    /// this stream (A.3.1): 4.2 for 1080p60, 5.2 for 4K60. A decoder that trusts
-    /// the level sizes its DPB and its throughput from it.
+    /// this stream and whose DPB holds [`H264_MIN_DPB_FRAMES`] (A.3.1): 5.0 for
+    /// 1080p60, 5.2 for 4K60. A decoder that trusts the level sizes its DPB and
+    /// its throughput from it.
     pub fn h264_level(&self) -> Level {
+        self.h264_row().1
+    }
+
+    /// The most slots this level's DPB holds beside the gap placeholder (A.3.1
+    /// `MaxDpbMbs`): 8 at 1080p and 1440p, 4 at 4K. The kept pair sits in this
+    /// ring, so it is the anchor's reach.
+    pub fn h264_max_slots(&self) -> u8 {
+        let frames = (self.h264_row().0 / u64::from(self.mbs_per_picture())).min(16) as u8;
+        frames.saturating_sub(1).clamp(1, 8)
+    }
+
+    /// `MaxDpbMbs` and the level [`Self::h264_level`] picks.
+    fn h264_row(&self) -> (u64, Level) {
         let mbs = u64::from(self.mbs_per_picture());
         let rate = mbs * u64::from(self.fps_num) / u64::from(self.fps_den.max(1));
+        // MaxFS, MaxMBPS, MaxDpbMbs.
         let ladder = [
-            (8_192, 245_760, Level::L4_1),
-            (8_192, 522_240, Level::L4_2),
-            (22_080, 983_040, Level::L5_1),
-            (36_864, 2_073_600, Level::L5_2),
-            (139_264, 4_177_920, Level::L6_1),
+            (8_192, 245_760, 32_768, Level::L4_1),
+            (8_192, 522_240, 34_816, Level::L4_2),
+            (22_080, 589_824, 110_400, Level::L5),
+            (22_080, 983_040, 184_320, Level::L5_1),
+            (36_864, 2_073_600, 184_320, Level::L5_2),
+            (139_264, 4_177_920, 696_320, Level::L6_1),
         ];
         ladder
             .into_iter()
-            .find(|&(max_fs, max_mbps, _)| mbs <= max_fs && rate <= max_mbps)
-            .map_or(Level::L6_2, |(_, _, level)| level)
-    }
-
-    /// The most slots this level's DPB holds beside the current picture and the
-    /// gap placeholder (A.3.1 `MaxDpbMbs`): 3 at 1080p, 4 at 4K, 8 at 1440p.
-    /// The ceiling is the anchor's reach — a ring shallower than the client's
-    /// loss report has evicted every pre-loss picture by the time it lands.
-    pub fn h264_max_slots(&self) -> u8 {
-        let max_dpb_mbs: u64 = match self.h264_level() {
-            Level::L4_1 => 32_768,
-            Level::L4_2 => 34_816,
-            Level::L5_1 | Level::L5_2 => 184_320,
-            _ => 696_320,
-        };
-        let frames = (max_dpb_mbs / u64::from(self.mbs_per_picture())).min(16) as u8;
-        frames.saturating_sub(1).clamp(1, 8)
+            .find(|&(max_fs, max_mbps, max_dpb, _)| {
+                mbs <= max_fs && rate <= max_mbps && max_dpb / mbs >= H264_MIN_DPB_FRAMES
+            })
+            .map_or((696_320, Level::L6_2), |(_, _, max_dpb, level)| {
+                (max_dpb, level)
+            })
     }
 
     /// Coded luma samples per picture: the size the level ladders are read at.
@@ -312,7 +321,7 @@ impl SessionParams {
 ///
 /// radeonsi regenerates the PPS from these bits, not from the packed one, so a bit
 /// that disagrees with the PPS is a stream whose PPS disagrees with the host's.
-/// Every picture here is a reference: the next P has only this one to point at.
+/// Every picture here is a reference: a P names its reference by slot ([`PictureSlice`]).
 pub fn va_pic_fields(pps: &Pps, is_idr: bool) -> u32 {
     // idr_pic_flag:1 | reference_pic_flag:2 | entropy_coding_mode:1 |
     // weighted_pred:1 | weighted_bipred_idc:2 | constrained_intra_pred:1 |
@@ -482,13 +491,14 @@ mod tests {
         }
     }
 
-    /// 1080p60 is 489 600 macroblocks a second — past level 4.1's 245 760, which
-    /// is what the SPS used to claim. 4K60 needs 5.2; the DPB there holds five.
+    /// 1080p60 is 489 600 macroblocks a second, past level 4.1's 245 760, and
+    /// 4.2's DPB holds four frames: 5.0 holds the kept pair. 4K60 needs 5.2; the
+    /// DPB there holds five.
     #[test]
     fn the_level_follows_the_picture_rate() {
         let p = params();
-        assert_eq!(p.h264_level() as u8, Level::L4_2 as u8, "1080p60");
-        assert_eq!(p.h264_max_slots(), 3);
+        assert_eq!(p.h264_level() as u8, Level::L5 as u8, "1080p60");
+        assert_eq!(p.h264_max_slots(), 8);
         let uhd = SessionParams {
             width: 3840,
             height: 2160,
@@ -505,9 +515,9 @@ mod tests {
         assert_eq!(small.sps().level_idc as u8, Level::L4_1 as u8);
     }
 
-    /// The anchor's reach is the level's DPB. 1440p100 has the room a Wi-Fi loss
-    /// report needs; 4K60 sits just over `MaxLumaPs * 3/4`, where the level allows
-    /// five, and asking for eight there would write a non-conforming SPS.
+    /// The anchor's reach is the level's DPB. 4K60 sits just over `MaxLumaPs * 3/4`,
+    /// where the level allows five, and asking for eight there would write a
+    /// non-conforming SPS.
     #[test]
     fn the_dpb_ceiling_follows_the_level() {
         let qhd = SessionParams {
@@ -614,7 +624,7 @@ mod tests {
             );
         }
         // E.2.1: never below max_num_ref_frames, or a conforming decoder livelocks
-        // waiting for a DPB that can never drain (the sweep's S-77).
+        // waiting for a DPB that can never drain.
         assert!(
             sps.vui_parameters.max_dec_frame_buffering >= u32::from(sps.max_num_ref_frames),
             "max_dec_frame_buffering must not sit below max_num_ref_frames"

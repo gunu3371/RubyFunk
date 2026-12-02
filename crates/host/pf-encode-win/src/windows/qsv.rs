@@ -105,6 +105,46 @@ fn split_rate(bps: u64) -> (u16, u16) {
     ((kbps / mult as u64) as u16, mult)
 }
 
+/// Rate-control fields the runtime reports, in real units: `BRCParamMultiplier` is applied.
+struct RateReadback {
+    buffer_kb: u32,
+    initial_delay_kb: u32,
+    target_kbps: u32,
+    max_kbps: u32,
+}
+
+impl RateReadback {
+    fn of(mfx: &mut vpl::mfxInfoMFX) -> Self {
+        let mult = mfx.BRCParamMultiplier.max(1) as u32;
+        let e = enc_of(mfx);
+        // SAFETY: every member of these three unions is an `mfxU16`, so any of them reads as
+        // a valid value; CBR uses InitialDelayInKB, TargetKbps and MaxKbps.
+        let (delay, target, max) = unsafe {
+            (
+                e.__bindgen_anon_1.InitialDelayInKB,
+                e.__bindgen_anon_2.TargetKbps,
+                e.__bindgen_anon_3.MaxKbps,
+            )
+        };
+        RateReadback {
+            buffer_kb: e.BufferSizeInKB as u32 * mult,
+            initial_delay_kb: delay as u32 * mult,
+            target_kbps: target as u32 * mult,
+            max_kbps: max as u32 * mult,
+        }
+    }
+
+    /// Bytes for one pooled bitstream buffer: the runtime's worst-case AU, 256 KiB at least.
+    fn pool_bytes(&self) -> usize {
+        (self.buffer_kb as usize * 1000).max(256 * 1024)
+    }
+
+    /// One frame at the target rate, in the unit of the buffer fields (1 KB = 1000 bytes).
+    fn frame_kb(&self, fps: u32) -> f64 {
+        self.target_kbps as f64 / 8.0 / fps.max(1) as f64
+    }
+}
+
 const fn align16(v: u32) -> u16 {
     (v.div_ceil(16) * 16) as u16
 }
@@ -131,7 +171,8 @@ fn ltr_disabled() -> bool {
     crate::knobs::get().no_qsv_ltr != 0
 }
 
-/// Frames between LTR marks. Default ~1/4 s so a loss usually finds a recent slot.
+/// Frames between LTR marks while the client sends no confirmations. Default ~1/4 s so a loss
+/// usually finds a recent slot.
 fn ltr_mark_interval(fps: u32) -> i64 {
     super::policy::ltr_interval().unwrap_or_else(|| (fps as i64 / 4).max(1))
 }
@@ -708,6 +749,10 @@ const IN_FLIGHT_MAX: usize = 4;
 /// under the session watchdog's ~2 s floor.
 const BUSY_BUDGET: std::time::Duration = std::time::Duration::from_millis(200);
 
+/// [`BUSY_BUDGET`] before the session's first AU, while the runtime warms up. H.265 from BGRA
+/// stays busy 240 ms on its first frame on a UHD 750; this is four times that, under the floor.
+const WARMUP_BUDGET: std::time::Duration = std::time::Duration::from_millis(1000);
+
 /// Recycled bitstream boxes, under the queue lock beside the in-flight FIFO.
 #[derive(Default)]
 struct BsPool {
@@ -740,6 +785,12 @@ impl Retrieve {
             RetrieveThread::spawn("punktfunk-qsv-out", move |stop| sync_loop(s, &t_q, &stop))?;
         Ok(Self { q, thread })
     }
+
+    /// Queue `p` behind the frames in flight and wake the sync thread if it is parked.
+    fn push(&self, p: Pending) {
+        self.q.lock().pending.push_back(p);
+        self.thread.wake();
+    }
 }
 
 /// How long one `SyncOperation` may block before the loop looks at the stop flag.
@@ -754,8 +805,9 @@ fn sync_loop(session: usize, q: &OutQueue, stop: &AtomicBool) {
         // The front's sync point, copied out so the lock is not held across the wait. Only this
         // thread pops, so the entry it names is still the front when the lock comes back.
         let Some(syncp) = q.lock().pending.front().map(|p| p.syncp) else {
-            // Nothing owed: wait for `submit` rather than spin on an empty queue.
-            std::thread::sleep(std::time::Duration::from_micros(250));
+            // Nothing owed: park until `Retrieve::push` or a stop wakes us. A wake between the
+            // check and the park leaves the token set, so the park returns at once.
+            std::thread::park();
             continue;
         };
         // SAFETY: `session` is live until this thread is joined, and `syncp` belongs to an
@@ -803,7 +855,7 @@ fn au_from(done: Pending) -> Result<(EncodedFrame, Box<BsBuf>)> {
             done.bs.buf.len()
         );
     }
-    let data = done.bs.buf[off..off + len].to_vec();
+    let data = crate::au_pool::copied(&done.bs.buf[off..off + len]);
     let key_flag =
         bs.FrameType & (vpl::MFX_FRAMETYPE_IDR as u16 | vpl::MFX_FRAMETYPE_I as u16) != 0;
     let au = EncodedFrame {
@@ -849,8 +901,8 @@ struct Inner {
 
 impl Drop for Inner {
     /// Join, then Close, then the fields. Every `pending` entry owns a bitstream the runtime
-    /// may still be writing, and Close is what aborts those writes; field order alone freed
-    /// the boxes under the runtime whenever a session ended with a frame in flight.
+    /// may still be writing, and Close is what aborts those writes; field order alone would
+    /// free the boxes under the runtime whenever a session ends with a frame in flight.
     fn drop(&mut self) {
         self.retrieve.thread.stop_and_join();
         // SAFETY: the session is live and its sync thread joined; Close on an encoder in any
@@ -911,6 +963,8 @@ pub struct QsvEncoder {
     ltr_mark_interval: i64,
     /// The newest frame the client confirmed, while the host holds confirmed references.
     reference_floor: Option<crate::Acked>,
+    /// What the client confirmed it decoded clean, whatever the link: the kept pair's marks.
+    confirmed: Option<crate::Acked>,
     ltr_test_force_at: Option<i64>,
     /// Refuse this frame after the LTR decision, as a failed surface fetch would.
     #[cfg(test)]
@@ -990,6 +1044,7 @@ impl QsvEncoder {
             ltr: LtrMirror::default(),
             ltr_mark_interval: ltr_mark_interval(fps),
             reference_floor: None,
+            confirmed: None,
             ltr_test_force_at: ltr_test_force_at(),
             #[cfg(test)]
             fail_submit_at: None,
@@ -1034,9 +1089,10 @@ impl QsvEncoder {
         }
     }
 
-    /// Query-gate LTR/IR, Init, then size the bitstream pool from `BufferSizeInKB`. Also
-    /// returns the `FrameInfo` the encoder took, which surfaces of ours must carry. A runtime
-    /// that refuses VDEnc for this codec (HEVC on Gen9) gets the whole sequence again without it.
+    /// Query-gate LTR/IR, Init, then size the bitstream pool from `BufferSizeInKB`, which it
+    /// logs with the rest of the rate control. Also returns the `FrameInfo` the encoder took,
+    /// which surfaces of ours must carry. A runtime that refuses VDEnc for this codec (HEVC on
+    /// Gen9) gets the whole sequence again without it.
     fn init_encode(
         &mut self,
         session: vpl::mfxSession,
@@ -1094,17 +1150,26 @@ impl QsvEncoder {
         // Asked-for, not installed — confirmed by GetVideoParam below.
         let ir_requested = cfg.intra_refresh && set.co2.is_some();
         // SAFETY: `session` is live; `got` and its (empty) ext chain outlive the call.
-        let (bs_bytes, info) = unsafe {
+        let (rate, info) = unsafe {
             let mut got = vpl::mfxVideoParam::default();
             vpl_ok(
                 vpl::MFXVideoENCODE_GetVideoParam(session, &mut got),
                 "MFXVideoENCODE_GetVideoParam",
             )?;
             let m = &mut got.__bindgen_anon_1.mfx;
-            let mult = m.BRCParamMultiplier.max(1) as usize;
-            let kb = enc_of(m).BufferSizeInKB as usize;
-            ((kb * mult * 1000).max(256 * 1024), m.FrameInfo)
+            (RateReadback::of(m), m.FrameInfo)
         };
+        let bs_bytes = rate.pool_bytes();
+        // The runtime's own buffer bound next to one frame at the target rate.
+        tracing::info!(
+            codec = ?cfg.codec,
+            buffer_kb = rate.buffer_kb,
+            initial_delay_kb = rate.initial_delay_kb,
+            target_kbps = rate.target_kbps,
+            max_kbps = rate.max_kbps,
+            frame_kb = %format_args!("{:.1}", rate.frame_kb(cfg.fps)),
+            "QSV rate-control buffer read back"
+        );
         // Query/Init can warn INCOMPATIBLE_VIDEO_PARAM and still drop the wave
         // (`IntRefType=0`). `ir_active` feeds `EncoderCaps::intra_refresh`; a false
         // true stops the client asking for IDRs. Separate GetVideoParam so a dislike
@@ -1313,7 +1378,7 @@ impl QsvEncoder {
         inner
             .retrieve
             .q
-            .wait_until(BUSY_BUDGET, "QSV output", |o| o.pending.len() < cap)?;
+            .wait_until(inner.busy_budget(), "QSV output", |o| o.pending.len() < cap)?;
         let mut input =
             inner.frame_input(&frame.texture, in_place.is_some(), cur_idx, captured.pts_ns)?;
         let mut ctrl = frame_ctrl(
@@ -1346,7 +1411,7 @@ impl QsvEncoder {
             // Releases here; the runtime holds its own reference for the in-flight encode.
             FrameInput::Runtime(_) => None,
         };
-        inner.retrieve.q.lock().pending.push_back(Pending {
+        inner.retrieve.push(Pending {
             syncp,
             bs,
             pts_ns: captured.pts_ns,
@@ -1368,8 +1433,9 @@ impl QsvEncoder {
         }
         let floor = self.reference_floor.filter(|_| self.codec != Codec::Av1);
         let interval = self.ltr_mark_interval;
+        let confirmed = self.confirmed.as_ref();
         self.ltr
-            .step(forced, cur_idx, interval, floor, false, false)
+            .step(forced, cur_idx, interval, confirmed, floor, false, false)
     }
 }
 
@@ -1610,8 +1676,8 @@ impl Inner {
                     self.array_warned = true;
                     tracing::warn!(
                         array_size = desc.ArraySize,
-                        "QSV runtime handed out an ARRAY texture — subresource-0 copy may \
-                         target the wrong slice (needs the on-glass check, design §3.4)"
+                        "QSV runtime handed out an array texture — the subresource-0 copy \
+                         may target the wrong slice"
                     );
                 }
             }
@@ -1626,8 +1692,18 @@ impl Inner {
         }
     }
 
+    /// How long a submit waits out the runtime: [`WARMUP_BUDGET`] until this session's first AU
+    /// is out, [`BUSY_BUDGET`] after.
+    fn busy_budget(&self) -> std::time::Duration {
+        if self.retrieve.q.delivered() {
+            BUSY_BUDGET
+        } else {
+            WARMUP_BUDGET
+        }
+    }
+
     /// Hand `surf` to the runtime, re-offering it while the device stays busy within
-    /// [`BUSY_BUDGET`]. Returns the sync point the retrieve thread waits on.
+    /// [`Self::busy_budget`]. Returns the sync point the retrieve thread waits on.
     fn encode_async(
         &self,
         surf: *mut vpl::mfxFrameSurface1,
@@ -1636,7 +1712,7 @@ impl Inner {
     ) -> Result<vpl::mfxSyncPoint> {
         let ctrl_ptr = ctrl.map_or(ptr::null_mut(), |c| &mut c.ctrl as *mut vpl::mfxEncodeCtrl);
         let mut syncp: vpl::mfxSyncPoint = ptr::null_mut();
-        let deadline = std::time::Instant::now() + BUSY_BUDGET;
+        let deadline = std::time::Instant::now() + self.busy_budget();
         let sts = loop {
             // SAFETY: encode thread, live session. `EncodeFrameAsync` copies `ctrl`; its ext
             // buffers and `bs` live on in the `Pending` entry until the sync point completes.
@@ -1736,6 +1812,10 @@ impl Encoder for QsvEncoder {
 
     fn set_reference_floor(&mut self, acked: Option<crate::Acked>) {
         self.reference_floor = acked;
+    }
+
+    fn note_confirmed(&mut self, acked: Option<crate::Acked>) {
+        self.confirmed = acked;
     }
 
     /// Withdraw anchor trust from every live LTR and drop a queued force
@@ -1901,10 +1981,13 @@ impl Encoder for QsvEncoder {
             };
             // Reset needs every sync completed; the sync thread is what completes them, so this
             // waits for the queue to empty rather than draining it here.
-            let settled = inner
-                .retrieve
-                .q
-                .wait_until(BUSY_BUDGET, "QSV retarget drain", |o| o.pending.is_empty());
+            let settled =
+                inner
+                    .retrieve
+                    .q
+                    .wait_until(inner.busy_budget(), "QSV retarget drain", |o| {
+                        o.pending.is_empty()
+                    });
             if let Err(e) = settled {
                 tracing::warn!(
                     error = %format!("{e:#}"),
@@ -1947,14 +2030,19 @@ impl Encoder for QsvEncoder {
         let refreshed = unsafe {
             let mut got = vpl::mfxVideoParam::default();
             let sts = vpl::MFXVideoENCODE_GetVideoParam(session, &mut got);
-            (sts >= vpl::MFX_ERR_NONE).then(|| {
-                let m = &mut got.__bindgen_anon_1.mfx;
-                let mult = m.BRCParamMultiplier.max(1) as usize;
-                let kb = enc_of(m).BufferSizeInKB as usize;
-                (kb * mult * 1000).max(256 * 1024)
-            })
+            (sts >= vpl::MFX_ERR_NONE).then(|| RateReadback::of(&mut got.__bindgen_anon_1.mfx))
         };
-        match (refreshed, self.inner.as_mut()) {
+        if let Some(rate) = &refreshed {
+            tracing::debug!(
+                buffer_kb = rate.buffer_kb,
+                initial_delay_kb = rate.initial_delay_kb,
+                target_kbps = rate.target_kbps,
+                max_kbps = rate.max_kbps,
+                frame_kb = %format_args!("{:.1}", rate.frame_kb(cfg.fps)),
+                "QSV rate-control buffer after retarget"
+            );
+        }
+        match (refreshed.map(|r| r.pool_bytes()), self.inner.as_mut()) {
             (Some(bytes), Some(inner)) if bytes > inner.bs_bytes => {
                 tracing::debug!(
                     old_bytes = inner.bs_bytes,
@@ -1993,7 +2081,7 @@ impl Encoder for QsvEncoder {
                 if sts < vpl::MFX_ERR_NONE || syncp.is_null() {
                     break; // MFX_ERR_MORE_DATA = drained
                 }
-                inner.retrieve.q.lock().pending.push_back(Pending {
+                inner.retrieve.push(Pending {
                     syncp,
                     bs,
                     pts_ns: 0,
@@ -2493,9 +2581,9 @@ mod tests {
 
     /// The driver answers SET_ENCODE — where the host latches these caps for the session —
     /// before any frame is submitted, so what `caps()` says then must be what the encoder
-    /// negotiated. LTR and intra-refresh are decided in `ensure_inner`, which used to run only
-    /// at the first submit: the host latched `supports_rfi: false` and never sent a
-    /// reference-frame invalidation, costing a full IDR per lost frame.
+    /// negotiated. LTR and intra-refresh are decided in `ensure_inner`; read before it runs,
+    /// caps say `supports_rfi: false`, and the host then never sends a reference-frame
+    /// invalidation, costing a full IDR per lost frame.
     ///
     /// Compares the two reads rather than demanding LTR, so a GPU that genuinely declines still
     /// passes; the printed values say which happened.

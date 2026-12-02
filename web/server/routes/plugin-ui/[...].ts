@@ -1,12 +1,11 @@
-// /plugin-ui/<id>/** → a plugin's loopback UI server (plugin-ui-surface §5). By the time we get
-// here the gate (middleware/auth.ts) has confirmed a session — a plugin UI is reachable only by the
-// logged-in operator, on the console's own origin, with no separate password. We look up the
-// plugin's `{port, secret}` server-side, inject the secret as a bearer, strip the browser's cookie,
-// and stream the response through (SSE included). An HTML page is buffered to carry the theme
-// receiver. The plugin only ever gets dialed on 127.0.0.1.
+// /plugin-ui/<id>-<exp>-<mac>/** → a plugin's loopback UI server (plugin-ui-surface §5), on the
+// plugin listener only. The gate (middleware/auth.ts) has checked the page path; it is checked
+// again here, since the path names the plugin. We look up the plugin's `{port, secret}`
+// server-side, inject the secret as a bearer, strip the browser's cookie, and stream the response
+// through (SSE included). An HTML page is buffered to carry the theme receiver. The prefix the
+// plugin sees keeps the credential segment. The plugin only ever gets dialed on 127.0.0.1.
 //
-// This route runs in the built Bun/Nitro server. In `vite dev` a small middleware in vite.config.ts
-// handles `/plugin-ui` instead (it intercepts before this route, like the /api dev proxy).
+// In `vite dev` a middleware in vite.config.ts handles `/plugin-ui` instead, with the same rules.
 import {
 	defineEventHandler,
 	getProxyRequestHeaders,
@@ -15,23 +14,20 @@ import {
 	sendWebResponse,
 	setResponseStatus,
 } from "h3";
-import {
-	callPlugin,
-	injectThemeReceiver,
-	PLUGIN_ID_RE,
-} from "../../util/pluginProxy";
+import { personPluginPage, personReach } from "../../util/personPlugins";
+import { pluginPage } from "../../util/pluginPage";
+import { callPlugin, injectThemeReceiver } from "../../util/pluginProxy";
 
 export default defineEventHandler(async (event) => {
 	const { pathname, search } = getRequestURL(event);
-	// /plugin-ui/<id>/<rest…>
-	const m = pathname.match(/^\/plugin-ui\/([^/]+)(\/.*)?$/);
-	const id = m?.[1];
-	if (!id || !PLUGIN_ID_RE.test(id)) {
-		setResponseStatus(event, 404);
-		return { error: "not a valid plugin-ui path" };
+	// A person's page dials their seat host's plugin with the credential their session reads.
+	const person = pluginPage(pathname) ? null : personPluginPage(pathname);
+	const page = pluginPage(pathname) ?? person;
+	if (!page) {
+		setResponseStatus(event, 401);
+		return { error: "unauthorized" };
 	}
-	const rest = m?.[2] ?? "/";
-	const prefix = `/plugin-ui/${id}`;
+	const { id, prefix, rest } = page;
 
 	// Forwardable request headers (h3 strips hop-by-hop + host); we set our own auth and drop the
 	// session cookie so plugin code never sees it.
@@ -41,18 +37,17 @@ export default defineEventHandler(async (event) => {
 	headers["x-forwarded-prefix"] = prefix;
 	const method = event.method;
 	// Only read a body for the methods that can carry one. `readRawBody` asserts a payload method,
-	// so calling it for OPTIONS (a plugin UI's CORS preflight, or any client probing Allow) threw
-	// 405 out of the CONSOLE before the plugin was ever dialed.
+	// so an OPTIONS the gate does not answer as a preflight would 405 before the plugin is dialed.
 	const body = BODY_METHODS.has(method)
 		? ((await readRawBody(event, false)) as Uint8Array | undefined)
 		: undefined;
 
-	let resp = await callPlugin(id, `${rest}${search}`, {
-		method,
-		headers,
-		body,
-		redirect: "manual",
-	});
+	let resp = await callPlugin(
+		id,
+		`${rest}${search}`,
+		{ method, headers, body, redirect: "manual" },
+		person ? personReach(person.session, id) : undefined,
+	);
 	if (!resp) {
 		setResponseStatus(event, 502);
 		return { error: `plugin "${id}" is not running` };
@@ -69,19 +64,19 @@ export default defineEventHandler(async (event) => {
 const BODY_METHODS = new Set(["POST", "PUT", "PATCH", "DELETE"]);
 
 /**
- * Rebuild a plugin's response before it goes out on the console's own origin.
+ * Rebuild a plugin's response before it goes out on the plugin origin.
  *
- * An ALLOWLIST, not a denylist. A plugin UI is proxied same-origin by design, so any header it
- * returns is asserted for the console itself — and the first version of this dropped four names it
- * had thought of. `Clear-Site-Data: "*"` from a plugin's error page was not one of them: the
- * browser would honour it for this origin and wipe `pf_session`, signing the operator out of the
- * console because a plugin 500'd. Same shape for a plugin-supplied `Content-Security-Policy`,
- * `X-Frame-Options` or `Access-Control-Allow-Origin` — all of which would speak for us.
+ * An ALLOWLIST, not a denylist. Any header a plugin returns goes out as this server's answer, so
+ * a name nobody thought of would speak for the console: `Clear-Site-Data: "*"` from a plugin's
+ * error page is honoured by the browser and can wipe `pf_session` (cookies are not scoped to a
+ * port), signing the operator out because a plugin 500'd. Same shape for a plugin-supplied
+ * `Content-Security-Policy`, `X-Frame-Options` or `Access-Control-Allow-Origin` — all of which
+ * would speak for us.
  *
  * So: name what a plugin page legitimately needs, and drop the rest. Framing headers
  * (content-encoding/length, transfer-encoding) are deliberately absent — `fetch` already decoded
- * the body, so re-emitting the plugin's originals made compressed pages fail to decode; ours are
- * recomputed.
+ * the body, so re-emitting the plugin's originals would make compressed pages fail to decode;
+ * ours are recomputed.
  */
 const PLUGIN_HEADER_ALLOWLIST = new Set([
 	"content-type",

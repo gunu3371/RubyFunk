@@ -1,18 +1,20 @@
 //! PipeWire playback (decoded PCM → stream) and mic uplink (capture → Opus → 0xCB).
 //!
-//! Playback matches the host virtual-mic producer: the pump pushes one decoded
-//! frame per arrival; PipeWire pulls quanta on the device clock. Prime ~3 quanta,
-//! cap the ring, re-prime after a real drain.
+//! Playback: the pump pushes one decoded frame per arrival; PipeWire pulls quanta on
+//! the device clock. `TUNING` sets the ring's prime depth and `hard_cap_ms`, and the
+//! ring re-primes after a real drain.
 //!
 //! Opens at the session-negotiated [`PlaybackFormat`]: 48 kHz / 5 ms Opus (`0xC9`)
-//! or 48/96 kHz PCM of 1–5 ms (`0xD3`, `design/hi-res-audio.md`). Graph format is
-//! F32LE at every rate — core already decoded to f32 (process-callback `stride`).
+//! or lossless PCM of 1–5 ms at any `pcm::rate_is_supported` rate (`0xD3`,
+//! `design/hi-res-audio.md`). Graph format is F32LE at every rate — core already
+//! decoded to f32 (process-callback `stride`).
 
-use anyhow::{Context, Result};
+use anyhow::{anyhow, Context, Result};
 use punktfunk_core::client::NativeClient;
 use std::collections::VecDeque;
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError};
 use std::sync::Arc;
+use std::time::Duration;
 
 /// Mic uplink only. libopus is 48 kHz; playback takes its rate from [`PlaybackFormat`].
 const SAMPLE_RATE: u32 = 48_000;
@@ -20,6 +22,9 @@ const SAMPLE_RATE: u32 = 48_000;
 const MIC_CHANNELS: usize = 1;
 
 struct Terminate;
+
+/// The longest `spawn` waits for a stream to connect. A connect that lands later is stopped.
+const OPEN_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// PipeWire endpoint for the settings pickers.
 #[derive(Clone, Debug)]
@@ -99,10 +104,9 @@ pub fn devices() -> Result<(Vec<AudioDevice>, Vec<AudioDevice>)> {
 pub struct PlaybackFormat {
     /// Interleaved count (2/6/8). Wire order FL FR FC LFE RL RR SL SR.
     pub channels: u32,
-    /// 48_000 on Opus; 48_000 or 96_000 on lossless (`design/hi-res-audio.md`).
-    /// 44.1 kHz and its multiples are deferred: they truncate `JitterPolicy`'s integer samples-per-ms.
+    /// 48_000 on Opus; any `pcm::rate_is_supported` rate on lossless.
     pub rate_hz: u32,
-    /// One protocol frame in µs: 5_000 on Opus; lossless from path MTU (4 ms at 48/24, 2 ms at 96/24).
+    /// One protocol frame in µs: 5_000 on Opus; lossless from path MTU (`pcm::frame_us_for`).
     /// Sizes the graph quantum and the policy's shed/floor arithmetic.
     pub frame_us: u32,
 }
@@ -126,7 +130,8 @@ pub struct AudioPlayer {
 }
 
 impl AudioPlayer {
-    /// No PipeWire → `Err`; caller continues video-only. `policy` is the session's
+    /// No PipeWire, or a stream that does not connect within [`OPEN_TIMEOUT`] → `Err`; caller
+    /// continues video-only. `policy` is the session's
     /// ([`punktfunk_core::audio::AudioPlayout::jitter`]); the callback owns it from here.
     pub fn spawn(
         fmt: PlaybackFormat,
@@ -143,24 +148,34 @@ impl AudioPlayer {
         let sync_cb = sync.clone();
         let vitals: Arc<crate::audio_vitals::PlaybackVitals> = Arc::default();
         let vitals_cb = vitals.clone();
+        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<()>>(1);
         let thread = std::thread::Builder::new()
             .name("punktfunk-audio".into())
             .spawn(move || {
-                if let Err(e) =
-                    pw_thread(pcm_rx, recycle_tx, quit_rx, fmt, policy, sync_cb, vitals_cb)
-                {
-                    tracing::warn!(error = %e, "audio playback thread ended");
+                if let Err(e) = pw_thread(
+                    pcm_rx, recycle_tx, quit_rx, &ready_tx, fmt, policy, sync_cb, vitals_cb,
+                ) {
+                    tracing::warn!(error = %format!("{e:#}"), "audio playback thread ended");
+                    let _ = ready_tx.try_send(Err(e));
                 }
             })
             .context("spawn audio thread")?;
-        Ok(AudioPlayer {
-            pcm_tx,
-            recycle_rx,
-            quit_tx,
-            thread: Some(thread),
-            sync,
-            vitals,
-        })
+        match ready_rx.recv_timeout(OPEN_TIMEOUT) {
+            Ok(Ok(())) => Ok(AudioPlayer {
+                pcm_tx,
+                recycle_rx,
+                quit_tx,
+                thread: Some(thread),
+                sync,
+                vitals,
+            }),
+            Ok(Err(e)) => Err(e),
+            Err(_) => {
+                // The thread quits as soon as its loop runs.
+                let _ = quit_tx.send(Terminate);
+                Err(anyhow!("pipewire playback open timed out"))
+            }
+        }
     }
 
     pub fn sync_cell(&self) -> Arc<punktfunk_core::audio::AudioSyncCell> {
@@ -194,7 +209,6 @@ impl Drop for AudioPlayer {
 }
 
 /// This backend's de-jitter numbers, named so the decode thread reads what the callback runs.
-/// If they drift, one platform quietly carries a third of another's slack.
 pub(crate) const TUNING: punktfunk_core::audio::JitterTuning =
     punktfunk_core::audio::JitterTuning::PIPEWIRE;
 
@@ -225,10 +239,13 @@ struct PlayerData {
     vitals: Arc<crate::audio_vitals::PlaybackVitals>,
 }
 
+/// Every `Err` precedes the `ready` signal, which [`AudioPlayer::spawn`] waits on.
+#[allow(clippy::too_many_arguments)] // one call site, `AudioPlayer::spawn`
 fn pw_thread(
     pcm_rx: Receiver<Vec<f32>>,
     recycle_tx: SyncSender<Vec<f32>>,
     quit_rx: pipewire::channel::Receiver<Terminate>,
+    ready: &SyncSender<Result<()>>,
     fmt: PlaybackFormat,
     policy: punktfunk_core::audio::JitterPolicy,
     sync: Arc<punktfunk_core::audio::AudioSyncCell>,
@@ -269,7 +286,6 @@ fn pw_thread(
     // Settings speaker pick; unset/empty = PipeWire's default routing.
     if let Ok(target) = std::env::var("PUNKTFUNK_AUDIO_SINK") {
         if !target.is_empty() {
-            // Raw key: `keys::TARGET_OBJECT` is feature-gated on a newer libpipewire than we require.
             props.insert("target.object", target);
         }
     }
@@ -278,14 +294,15 @@ fn pw_thread(
 
     // Pre-reserved so `extend` never reallocates on the realtime loop. Cap plus the
     // 64-chunk channel of this plane's frame; sized from rate, frame, and channels.
+    // Divide last: 44 100 Hz has no whole samples per millisecond.
     let ring_capacity = {
-        let per_ms = fmt.rate_hz as usize * channels / 1000;
+        let cap = fmt.rate_hz as usize * channels * TUNING.hard_cap_ms as usize / 1000;
         let frame = punktfunk_core::audio::pcm::samples_per_frame(
             fmt.rate_hz,
             fmt.frame_us,
             fmt.channels as u8,
         );
-        per_ms * TUNING.hard_cap_ms as usize + 64 * frame
+        cap + 64 * frame
     };
     let ud = PlayerData {
         rx: pcm_rx,
@@ -352,9 +369,10 @@ fn pw_thread(
                     chunk.clear();
                     let _ = ud.recycle.try_send(chunk);
                 }
-                // `requested` is this cycle's quantum; the mapped buffer is sized for PipeWire's
-                // `quantum-limit` (8192 ≈ 170 ms). Filling to capacity taught the policy a 170 ms
-                // drain and lifted the underrun floor above any sync target. `requested == 0` → capacity.
+                // `requested` is this cycle's quantum; the mapped buffer is sized for
+                // PipeWire's `quantum-limit` (8192 ≈ 170 ms). Filling to capacity would teach
+                // the policy a 170 ms drain and lift the underrun floor above any sync
+                // target. `requested == 0` → capacity.
                 let requested = usize::try_from(buffer.requested()).unwrap_or(0);
                 // F32LE at every rate and depth. Core already decoded 16/24-bit to f32; S24 would
                 // rewrite this callback to carry bits that already fit in the f32 mantissa.
@@ -470,6 +488,7 @@ fn pw_thread(
             &mut params,
         )
         .context("pw stream connect")?;
+    let _ = ready.send(Ok(()));
 
     mainloop.run();
     tracing::debug!("pipewire playback loop exited");
@@ -483,31 +502,43 @@ pub struct MicStreamer {
 }
 
 impl MicStreamer {
-    /// `muted` is in-stream (B4): the callback keeps pulling and discards frames.
-    /// Stopping the stream was rejected — unmute re-primes the device and re-runs
-    /// source selection, so the first second back is glitchy.
+    /// `muted` is in-stream (B4): the callback keeps pulling and discards frames. The
+    /// stream is never stopped: unmute would re-prime the device and re-run source
+    /// selection, so the first second back is glitchy.
     ///
     /// `echo_cancel` is the Settings toggle; `PUNKTFUNK_NO_AEC=1` overrides it off.
+    ///
+    /// `Err` when the stream does not connect within [`OPEN_TIMEOUT`]: no uplink runs.
     pub fn spawn(
         connector: Arc<NativeClient>,
         muted: Arc<std::sync::atomic::AtomicBool>,
         echo_cancel: bool,
     ) -> Result<MicStreamer> {
         let (quit_tx, quit_rx) = pipewire::channel::channel::<Terminate>();
+        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<()>>(1);
         let thread = std::thread::Builder::new()
             .name("punktfunk-mic".into())
             .spawn(move || {
                 // Capture `process` runs here (no RT_PROCESS): encode and send are on this thread; a late tick is mic latency.
                 crate::audio_rt::boost_and_log("punktfunk-mic");
-                if let Err(e) = mic_thread(&connector, quit_rx, muted, echo_cancel) {
-                    tracing::warn!(error = %e, "mic uplink thread ended");
+                if let Err(e) = mic_thread(&connector, quit_rx, &ready_tx, muted, echo_cancel) {
+                    tracing::warn!(error = %format!("{e:#}"), "mic uplink thread ended");
+                    let _ = ready_tx.try_send(Err(e));
                 }
             })
             .context("spawn mic thread")?;
-        Ok(MicStreamer {
-            quit_tx,
-            thread: Some(thread),
-        })
+        match ready_rx.recv_timeout(OPEN_TIMEOUT) {
+            Ok(Ok(())) => Ok(MicStreamer {
+                quit_tx,
+                thread: Some(thread),
+            }),
+            Ok(Err(e)) => Err(e),
+            Err(_) => {
+                // The thread quits as soon as its loop runs.
+                let _ = quit_tx.send(Terminate);
+                Err(anyhow!("pipewire mic open timed out"))
+            }
+        }
     }
 }
 
@@ -538,7 +569,7 @@ fn aec_enabled(echo_cancel: bool) -> bool {
 /// the first echo-cancelled source so a desktop already running `module-echo-cancel`
 /// does not feed the downlink back into the host mic. `None` = PipeWire default.
 ///
-/// Preference only: `pw_context_load_module` is not safely exposed in pipewire 0.9.
+/// Preference only: `pw_context_load_module` is not safely exposed in pipewire 0.10.
 fn mic_capture_target(echo_cancel: bool) -> Option<String> {
     if let Ok(target) = std::env::var("PUNKTFUNK_AUDIO_SOURCE") {
         if !target.is_empty() {
@@ -572,9 +603,11 @@ fn echo_cancel_source() -> Option<String> {
     })
 }
 
+/// Every `Err` precedes the `ready` signal, which [`MicStreamer::spawn`] waits on.
 fn mic_thread(
     connector: &Arc<NativeClient>,
     quit_rx: pipewire::channel::Receiver<Terminate>,
+    ready: &SyncSender<Result<()>>,
     muted: Arc<std::sync::atomic::AtomicBool>,
     echo_cancel: bool,
 ) -> Result<()> {
@@ -611,7 +644,6 @@ fn mic_thread(
         *pw::keys::NODE_LATENCY     => "480/48000",
     };
     if let Some(target) = mic_capture_target(echo_cancel) {
-        // Raw key: `keys::TARGET_OBJECT` is feature-gated on a newer libpipewire than we require.
         props.insert("target.object", target);
     }
     let stream = pw::stream::StreamBox::new(&core, "punktfunk-mic-capture", props)
@@ -689,6 +721,7 @@ fn mic_thread(
             &mut params,
         )
         .context("pw mic stream connect")?;
+    let _ = ready.send(Ok(()));
 
     mainloop.run();
     tracing::debug!("pipewire mic capture loop exited");

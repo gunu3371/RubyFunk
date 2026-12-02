@@ -63,15 +63,17 @@ struct ContentView: View {
         /// The link's `as=`: the host profile to play as, this connect only.
         var asProfile: String?
 
-        var actionTitle: String { browse ? "Open Library" : "Connect" }
+        var actionTitle: String {
+            String(localized: browse ? L10n.appleLinkOpenLibrary : L10n.commonConnect)
+        }
         var message: String {
-            let asked = browse
-                ? "open \(host.displayName)'s game library"
-                : "connect to \(host.displayName)"
-                    + (launch.map { " and launch \u{201C}\($0)\u{201D}" } ?? "")
-            return "A link asked to \(asked). It names the host by its label or address, which "
-                + "anything that can open a link could guess — a shortcut made in Punktfunk names "
-                + "the host's id and opens without asking."
+            var paragraphs =
+                browse
+                ? [L10n.appleLinkConfirmAsksLibrary(host: host.displayName)]
+                : [L10n.linkConfirmAsks(host: host.displayName, address: host.address)]
+            if !browse, let launch { paragraphs.append(L10n.linkConfirmLaunch(game: launch)) }
+            paragraphs.append(String(localized: L10n.linkConfirmGuessable))
+            return paragraphs.joined(separator: "\n\n")
         }
     }
     @State private var deepLinkConfirm: DeepLinkConfirm?
@@ -87,7 +89,7 @@ struct ContentView: View {
     /// drops it when the pair screen closes).
     @State private var pairThen: (@MainActor (StoredHost) -> Void)?
     /// A fresh `pair=required`/unknown host the user tapped: drives the choice between no-PIN
-    /// delegated approval ("Request Access") and the SPAKE2 PIN ceremony (rule 3b).
+    /// delegated approval ("Request Access") and the SPAKE2 PIN ceremony.
     @State private var approvalChoice: ApprovalRequest?
     /// A delegated-approval connect is in flight (host parks it until the operator approves):
     /// drives the cancelable "Waiting for approval" prompt and the pin-as-paired on success.
@@ -98,11 +100,20 @@ struct ContentView: View {
     @State private var seatWait: SeatWait?
     /// The password prompt of a profile on a person's own account, before the dial.
     @State private var unlockAsk: UnlockAsk?
+    /// What this window's connect flow keeps between taps.
+    @State private var flowLife = ConnectFlow.Life()
     @State private var speedTestTarget: StoredHost?
     @State private var libraryTarget: LibraryTarget?
+    /// The start screen's stream, once the touch or Mac UI took it. A pad arriving while that
+    /// connect still waits on who plays hands it to the console (`handStartToConsole`).
+    @State private var startStream: LibraryTarget?
     #if os(iOS) || os(visionOS) || os(tvOS)
     /// The touch and TV UIs' tab. A written `libraryTarget` lands on the Library tab.
     @State private var touchTab: TouchTab = .hosts
+    #endif
+    #if os(iOS) || os(visionOS)
+    /// What the search tab is looking for.
+    @State private var librarySearch = ""
     #endif
     @AppStorage(DefaultsKey.libraryShelf) private var libraryShelfID = ""
     #if os(macOS)
@@ -115,8 +126,7 @@ struct ContentView: View {
     @Environment(\.controlActiveState) private var controlActiveState
     #endif
     /// Wakes a sleeping host and waits for it to come back online before connecting (drives the
-    /// "Waking…" phase of the connect overlay). Available on every platform now that the iOS/tvOS
-    /// multicast entitlement is granted (see PunktfunkConnection.wakeOnLANAvailable).
+    /// "Waking…" phase of the connect overlay). Available on every platform (`WakePolicy`).
     @StateObject private var waker = HostWaker()
     #if os(macOS)
     /// Whether the hosting window is native-fullscreen right now (reported by
@@ -134,26 +144,23 @@ struct ContentView: View {
     /// on all three (§2.5, §2.6).
     @StateObject private var ring = RingState()
 
-    #if !os(macOS)
-    @State private var showSettings = false
-    #endif
     // A connected controller (+ the Settings toggle) swaps the whole home screen for the console
     // (ConsoleHomeView) instead of retrofitting HomeView's touch/desktop UI — see `home` below.
     // On tvOS the same screens are focus-engine-driven, so the Siri Remote keeps working;
-    // with no (extended) controller attached tvOS falls back to HomeView as before.
+    // with no (extended) controller attached tvOS falls back to HomeView.
     @ObservedObject private var gamepadManager = GamepadManager.shared
     @AppStorage(DefaultsKey.gamepadUIEnabled) private var gamepadUIEnabled = SettingDefault.gamepadUIEnabled
     /// When the switch above takes over — "connected" (default) or "always". See
     /// `GamepadUIEnvironment`.
     @AppStorage(DefaultsKey.gamepadUIMode) private var gamepadUIMode =
         GamepadUIEnvironment.modeWhenConnected
-    /// Auto-wake on connect (Settings → General). On (default): a dial to an offline saved host
-    /// fires Wake-on-LAN up front and falls into the "Waking…" wait if the dial fails. Off: connects
+    /// Auto-wake on connect (Settings → General). On: a dial to an offline saved host fires
+    /// Wake-on-LAN up front and falls into the "Waking…" wait if the dial fails. Off: connects
     /// go straight through with no wake. The explicit "Wake Host" action is unaffected either way.
     @AutoWake private var autoWakeEnabled
-    /// Where a bare launch opens (Settings → Library). Library (the default) opens the default
-    /// host's shelf; Stream also dials its desktop. Resolved once per process by
-    /// `applyStartScreen`, never on foregrounding — see `startApplied`.
+    /// Where a bare launch opens (`StartIn`, Settings → Library). Hosts opens the host list,
+    /// Library the default host's shelf, Stream also dials its desktop. Resolved once per
+    /// process by `applyStartScreen`, never on foregrounding — see `startApplied`.
     @AppStorage(DefaultsKey.startIn) private var startInRaw = SettingDefault.startIn
     /// Which host that is, when several are paired. Empty until somebody picks one; with exactly
     /// one paired host the default is derived and this stays empty.
@@ -162,9 +169,9 @@ struct ContentView: View {
     /// by `applyStartScreen` and by `handleDeepLink`, so whichever fires first on a cold start
     /// wins and the other stands down.
     @MainActor private static var startApplied = false
-    /// Background keep-alive (Settings → General, iOS-only). Default OFF (today's freeze-on-background
-    /// is the default). When on, backgrounding a live session keeps audio + the connection alive and
-    /// drops video, auto-disconnecting after `backgroundTimeoutMinutes`.
+    /// Background keep-alive (Settings → General; touch and TV, not macOS). Off: backgrounding a
+    /// live session ends it. On: it keeps audio + the connection alive and drops video,
+    /// auto-disconnecting after `backgroundTimeoutMinutes` (`BackgroundPolicy.decide`).
     @AppStorage(DefaultsKey.backgroundKeepAlive) private var backgroundKeepAlive = SettingDefault.backgroundKeepAlive
     @AppStorage(DefaultsKey.backgroundTimeoutMinutes) private var backgroundTimeoutMinutes =
         SettingDefault.backgroundTimeoutMinutes
@@ -186,6 +193,15 @@ struct ContentView: View {
             fullscreenAlways: fullscreenAlways)
     }
 
+    /// This device's code as a paragraph under the approval wait's message. The identity is
+    /// loaded by the time a request waits, so this reads the store's cached copy.
+    private var deviceCodeLine: String {
+        guard let code = (try? ClientIdentityStore.shared.load())?.identity.deviceCode else {
+            return ""
+        }
+        return "\n\n" + L10n.pairDeviceCode(code: code)
+    }
+
     /// A console that could not be built hands the screen back to this app's own UI.
     private var gamepadUIActive: Bool {
         !consoleFailed
@@ -200,49 +216,56 @@ struct ContentView: View {
     // macOS builds never reveal. Keep new modifiers on whichever half is shorter.
     var body: some View {
         driven
+            #if os(iOS) || os(visionOS)
+            // Full Keyboard Access is noticed here, before any stream (`FullKeyboardAccessProbe`).
+            .background { FullKeyboardAccessProbe() }
+            #endif
             // Fresh pair=required / unknown host: the two ways in. An alert, since iOS 26 draws a
             // confirmation dialog as a narrow popover that squeezes this message. "Request Access"
             // is the no-PIN approval path, "Pair with PIN…" the SPAKE2 ceremony. The follow-on
             // presentation waits a tick so this alert is fully dismissed first.
             .alert(
-                "Pairing required",
+                L10n.pairRequiredTitle,
                 isPresented: approvalChoicePresented,
                 presenting: approvalChoice
             ) { req in
-                Button("Request Access") {
-                    DispatchQueue.main.async { flow.requestAccess(req) }
+                // A request names the fingerprint the host must show. A typed host has none.
+                if req.advertisedFingerprint != nil {
+                    Button(L10n.pairRequestAccess) {
+                        DispatchQueue.main.async { flow.requestAccess(req) }
+                    }
                 }
-                Button("Pair with PIN…") {
+                Button(L10n.pairUsePin) {
                     DispatchQueue.main.async {
                         pairThen = req.thenConnect
                         pairingTarget = req.host
                     }
                 }
-                Button("Cancel", role: .cancel) {}
+                Button(L10n.commonCancel, role: .cancel) {}
             } message: { req in
-                Text("\(req.host.displayName) requires pairing. Request access and approve this "
-                    + "device in the host's web console (port 47992 → Pairing) — no PIN needed. Or "
-                    + "pair with the 4-digit PIN it can display.")
+                Text(
+                    L10n.pairRequiredBody(host: req.host.displayName) + "\n\n"
+                        + String(
+                            localized: req.advertisedFingerprint == nil
+                                ? L10n.pairIntroPinOnly : L10n.pairIntro))
             }
             // One "Connection failed" surface for every home screen (touch grid, gamepad launcher)
             // and platform — SessionModel funnels all connect/session errors into `errorMessage`.
-            .alert("Connection failed", isPresented: connectionErrorPresented) {
-                Button("OK", role: .cancel) {}
+            .alert(L10n.appleDialFailedTitle, isPresented: connectionErrorPresented) {
+                Button(L10n.commonOk, role: .cancel) {}
             } message: {
                 Text(model.errorMessage ?? "")
             }
             // The delegated-approval wait: the host holds the request until the operator approves
-            // it. Cancel returns the UI at once; `ConnectFlow.requestAccess` drops the late answer.
+            // it. Cancel returns the UI at once and ends a dial the host parked (`cancelApproval`).
             .alert(
-                "Waiting for approval",
+                L10n.pairWaitingForApproval,
                 isPresented: awaitingApprovalPresented,
                 presenting: awaitingApproval
-            ) { _ in
-                Button("Cancel", role: .cancel) {}
+            ) { req in
+                Button(L10n.commonCancel, role: .cancel) { flow.cancelApproval(req) }
             } message: { req in
-                Text("Approve \u{201C}\(DeviceName.current)\u{201D} in \(req.host.displayName)'s "
-                    + "web console (port 47992 → Pairing). This device is paired once you "
-                    + "approve it.")
+                Text(L10n.dialApproveNoPin(host: req.host.displayName) + deviceCodeLine)
             }
             // Who is playing: shown by a connect when its host lists several profiles.
             .sheet(item: $profileAsk) { ProfilePickerView(ask: $0) }
@@ -251,20 +274,20 @@ struct ContentView: View {
             .sheet(item: $unlockAsk) { UnlockPromptView(ask: $0) }
             // Informational deep-link outcome (unknown host, a refused preset, already
             // streaming). Not an error.
-            .alert("Can't open", isPresented: deepLinkNoticePresented) {
-                Button("OK", role: .cancel) {}
+            .alert(L10n.linkRefusedTitle, isPresented: deepLinkNoticePresented) {
+                Button(L10n.commonOk, role: .cancel) {}
             } message: {
                 Text(deepLinkNotice ?? "")
             }
             // A link that named a saved host by a guessable reference: the dial (or the library)
             // happens on the user's word rather than on the link's.
             .alert(
-                "Open this link?",
+                L10n.linkConfirmTitle,
                 isPresented: deepLinkConfirmPresented,
                 presenting: deepLinkConfirm
             ) { confirm in
                 Button(confirm.actionTitle) { runDeepLinkConfirm(confirm) }
-                Button("Cancel", role: .cancel) {}
+                Button(L10n.commonCancel, role: .cancel) {}
             } message: { confirm in
                 Text(confirm.message)
             }
@@ -332,13 +355,16 @@ struct ContentView: View {
         }
         .animation(.easeInOut(duration: 0.3), value: model.launchHold)
         .onAppear {
+            flowLife.open()
             // A plain connect the host parked for its operator gets the request-access wait.
             let approval = $awaitingApproval
             model.onAwaitingApproval = { host in
                 if approval.wrappedValue == nil {
-                    approval.wrappedValue = ApprovalRequest(host: host, advertisedFingerprint: nil)
+                    approval.wrappedValue = ApprovalRequest(
+                        host: host, advertisedFingerprint: nil, viaDial: true)
                 }
             }
+            model.currentRecord = { [store] id in store.hosts.first { $0.id == id } }
             DemoMode.resume(in: store)
             autoConnectIfAsked()
             // An intent that ran before this window subscribed. Ahead of the start screen,
@@ -347,6 +373,7 @@ struct ContentView: View {
             applyStartScreen()
             #if os(iOS)
             SessionActivityController.sweepOrphans() // end any Activity a prior killed launch left
+            model.onEnded = { [liveActivity] in liveActivity.end() }
             #endif
         }
         // Deep links (widget quick-launch, Siri/Shortcuts): route into the SAME connect path a card
@@ -365,29 +392,19 @@ struct ContentView: View {
             model.cycleStats()
         }
         #if os(iOS) || os(visionOS) || os(tvOS)
-        // Coming back to the app re-arms the LAN browse. The home's `onAppear`/`onDisappear` do
-        // NOT fire across background/foreground, and a browse the system suspended while we were
-        // away does not resume on its own — so the host grid came back empty and stayed empty
-        // until the app was relaunched. No-op unless the browse is already running (mid-session
-        // the home has deliberately torn it down).
-        //
-        // Mobile only: macOS never suspends the process, and its `scenePhase` flips on every
-        // window focus change — re-arming there would rebuild the browser each time you alt-tab.
-        // A Mac browse that genuinely breaks is caught by `HostDiscovery`'s own sweep instead.
+        // Coming back to the app re-arms the LAN browse: `onAppear` does not fire across
+        // background/foreground, and a browse the system suspended does not resume on its own.
+        // No-op unless a browse is running. Mobile only: macOS never suspends the process and
+        // its `scenePhase` flips on every focus change; `HostDiscovery`'s sweep catches a dead one.
         .onChange(of: scenePhase) { _, phase in
             if phase == .active { discovery.refreshIfRunning() }
         }
         #endif
         #if os(iOS) || os(visionOS) || os(tvOS)
-        // Backgrounding driver. Only .background/.active matter; .inactive (a transient peek) is
-        // ignored so neither branch fires for a Control-Center pull.
-        //
-        // Backgrounding MUST end the session one way or the other: the app keeps running while
-        // streaming (the `audio` background mode plus a live audio session), so its QUIC connection
-        // keeps answering the host's keep-alives with the user long gone — the host has no way to
-        // tell that apart from someone watching, and the session survived indefinitely. Either hold
-        // it under the opt-in keep-alive (bounded by that path's own auto-disconnect timer) or end
-        // it here.
+        // Backgrounding driver: .inactive (a transient peek) is ignored. The `audio` background
+        // mode keeps a streaming app running and answering the host's keep-alives, so the session
+        // must end or be held under the opt-in keep-alive (bounded by its own timer): the host
+        // cannot tell that from a viewer. `BackgroundPolicy` decides which.
         .onChange(of: scenePhase) { _, phase in
             switch phase {
             case .background:
@@ -407,15 +424,14 @@ struct ContentView: View {
         #endif
         #if os(iOS)
         // Live Activity lifecycle, driven from the model's published state. iPhone/iPad only —
-        // ActivityKit (and so `liveActivity`) does not exist on tvOS, which is why this stays in its
-        // own os(iOS) block rather than riding the backgrounding driver's.
+        // ActivityKit (and so `liveActivity`) is absent from the tvOS and visionOS SDKs (27.0),
+        // which is why this stays in its own os(iOS) block rather than the backgrounding driver's.
         .onChange(of: model.phase) { _, phase in
             switch phase {
             case .streaming:
                 if let host = model.activeHost {
                     liveActivity.begin(
                         hostID: host.id, hostName: host.displayName,
-                        launchTitle: nil, // no live foreground-app title mid-session (v1)
                         modeLine: currentModeLine(), startedAt: Date())
                 }
             case .idle:
@@ -423,6 +439,12 @@ struct ContentView: View {
             default:
                 break
             }
+        }
+        // The picture's size lands after the activity begins: a host that scales sends less
+        // than its mode.
+        .onChange(of: model.pictureText) { _, _ in
+            let line = currentModeLine()
+            liveActivity.update { $0.modeLine = line }
         }
         .onChange(of: model.isBackgrounded) { _, backgrounded in
             liveActivity.update {
@@ -443,41 +465,47 @@ struct ContentView: View {
         // nothing.
         .onReceive(NotificationCenter.default.publisher(for: .punktfunkOpenDeepLink)) { note in
             guard let link = note.object as? NSURL else { return }
-            #if os(macOS)
-            // Every window hears it: the front one takes it now, another only if none did.
-            let wait: TimeInterval = controlActiveState == .key ? 0 : 0.25
-            DispatchQueue.main.asyncAfter(deadline: .now() + wait) {
+            @MainActor func run() {
                 guard DeepLinkInbox.take(link) else { return }
                 handleDeepLink(link as URL)
             }
-            #else
-            guard DeepLinkInbox.take(link) else { return }
-            handleDeepLink(link as URL)
-            #endif
+            // Every window hears it; the first to take it from the inbox runs it.
+            switch LinkArbiter.decide(
+                kind: .link(.current), isBusy: !linkSession.isIdle, isFront: isFrontWindow)
+            {
+            case .runHere: run()
+            case .retryAfter(let wait):
+                DispatchQueue.main.asyncAfter(deadline: .now() + wait) { run() }
+            case .leave: break
+            }
+        }
+        .onChange(of: flowLife.asking == nil && profileAsk == nil) { _, idle in
+            // The start screen's stream stopped asking who plays (the player cancelled): a pad
+            // arriving later must not hand a later connect to the console.
+            if idle { startStream = nil }
         }
         .onChange(of: model.phase) { _, phase in
+            // A parked dial that streamed, failed or was cancelled has nothing left to wait for.
+            if awaitingApproval?.viaDial == true, phase != .connecting { awaitingApproval = nil }
+            // The start screen's stream dialed: no pad can take it over now.
+            if phase != .idle { startStream = nil }
             switch phase {
             case .streaming:
                 #if os(iOS) || os(visionOS)
                 showTouchExit = true // the off-tier exit disc's 8 s window, per session start
                 #endif
                 ring.close()
-                ring.native = nil // this session's Welcome mode, captured at its first open
+                ring.native = model.connection.map { // the sheet's Native: this session's Welcome
+                    RingNav.Mode(width: $0.width, height: $0.height, hz: $0.refreshHz)
+                }
                 // Host-action slots are pre-fetched here, never when the ring opens (§3.1).
                 if let host = model.activeHost { HostPowerStore.shared.refresh(host) }
-                // `Select+A` on a pad opens the ring in the middle of the stage; while it is up
-                // the pad belongs to it. On tvOS the remote's short Back arrives here too, and on
-                // macOS the chord and the menu item do — on both, a second press closes it again,
-                // because on neither is there a finger to tap the scrim with. iOS opens only: the
-                // twist that opened it also winds it back.
-                model.onRingChord = { [ring] pad in
-                    #if os(tvOS) || os(macOS)
-                    ring.toggleCentred()
-                    #else
-                    ring.pressTick &+= 1
-                    ring.openCentred()
-                    #endif
-                    if ring.committed { ring.opener = pad }
+                // The remote's short Back opens the ring in the middle of the stage; a pad's
+                // Quick actions shortcut does the same through `onShortcut`. While it is up the
+                // pad belongs to it.
+                model.onRingChord = { [ring] pad in ring.chordToggle(pad: pad) }
+                model.onShortcut = { [weak model, ring] action, phase, pad in
+                    model?.runShortcut(action, phase, pad: pad, ring: ring)
                 }
                 model.onRingNav = { [ring] nav in ring.nav(nav) }
                 // A session actually started — remember it on the card ("Connected … ago"
@@ -498,6 +526,7 @@ struct ContentView: View {
         }
         .onDisappear { // window closed mid-session or mid-wake (Cmd+N spawns more)
             waker.cancel() // its onOnline would dial for a window that is gone
+            flowLife.close() // and so would the connect flow's deferred work
             model.disconnect()
         }
         // Expose the session to the Scene-level Stream menu (Disconnect ⌃⌥⇧D works even when
@@ -518,18 +547,6 @@ struct ContentView: View {
             cycleStats: { model.cycleStats() },
             toggleQuickActions: { if model.phase == .streaming { ring.toggleCentred() } },
             disconnect: { model.disconnect() }))
-        // ⌃⌥⇧A fired while input was CAPTURED (InputCapture's chord path posts it — the menu's
-        // identical equivalent can't reach a captured stream). Same toggle either way. It names
-        // its session, so a second window's stream keeps its own mic state.
-        .onReceive(NotificationCenter.default.publisher(for: .punktfunkToggleMicMute)) { note in
-            guard note.object as AnyObject === model.connection else { return }
-            model.toggleMicMute()
-        }
-        // ⌃⌥⇧C, captured: the same rule.
-        .onReceive(NotificationCenter.default.publisher(for: .punktfunkToggleClipboard)) { note in
-            guard note.object as AnyObject === model.connection else { return }
-            model.toggleClipboardSync()
-        }
         #endif
         #if os(macOS)
         // Fullscreen from launch under Always, else only while a session is up (incl. the trust
@@ -572,8 +589,7 @@ struct ContentView: View {
         }
         #endif
         // On the outer Group so the sheet survives the trust-prompt → home transition
-        // (the "Pair with PIN instead" path disconnects first — the host's accept loop
-        // is sequential, a pairing connection would queue behind the live session).
+        // (the trust card's "Pair with PIN…" disconnects first).
         #if !os(tvOS)
         // The touch UI's pairing sheet. The console pairs on its own screen, so the sheet hides
         // while the console owns the screen (see `touchPairingTarget`).
@@ -585,7 +601,7 @@ struct ContentView: View {
 
     // Presentation flags for the prompt chain, extracted from their `.alert`/`.confirmationDialog`
     // calls so each manual get/set Binding type-checks on its own instead of inflating the body's
-    // budget (inline, they tip SwiftUI's per-expression limit — see the split sections idiom).
+    // budget (inline, they tip SwiftUI's per-expression limit — see the note above `body`).
 
     private var deepLinkNoticePresented: Binding<Bool> {
         Binding(
@@ -603,40 +619,72 @@ struct ContentView: View {
     #if os(iOS) || os(visionOS) || os(tvOS)
     /// In the touch and TV UIs a shelf is a tab, not a presentation: a written `libraryTarget`
     /// becomes the Library tab's shelf and clears, so the gamepad shell never inherits it as an
-    /// open layer.
+    /// open layer. A stream shelf connects over it, so cancelling leaves the shelf underneath.
+    /// The search tab, now off screen, starts empty next time.
     private func showShelfInTab() {
         guard !gamepadUIActive, let shelf = libraryTarget else { return }
         libraryShelfID = shelf.id
         touchTab = .library
         libraryTarget = nil
+        #if os(iOS) || os(visionOS)
+        librarySearch = ""
+        #endif
+        if shelf.stream { connectStart(shelf) }
     }
     #endif
 
     #if os(macOS)
     /// On the Mac a shelf is the Library row's pick, not a presentation: a written `libraryTarget`
-    /// becomes that pick, selects the row and clears. In gamepad mode the console takes it.
+    /// becomes that pick, selects the row and clears. In gamepad mode the console takes it. A
+    /// stream shelf connects over it.
     private func showShelfInSidebar() {
         guard !gamepadUIActive, let shelf = libraryTarget else { return }
         libraryShelfID = shelf.id
         macDestination = .library
         libraryTarget = nil
+        if shelf.stream { connectStart(shelf) }
+    }
+    #endif
+
+    /// The start screen's stream, on this app's UI. It runs at the first appear, before
+    /// GameController reports a pad that was connected at launch, so `handStartToConsole` may
+    /// still give it to the console.
+    private func connectStart(_ shelf: LibraryTarget) {
+        startStream = shelf
+        flow.connect(shelf.host)
     }
 
+    /// A pad took the screen. While the start screen's stream still waits on who plays, the
+    /// console asks instead: the same route as a connect from the gamepad UI. Once it dials, or
+    /// once the player cancelled, there is nothing to hand over.
+    private func handStartToConsole() {
+        guard let shelf = startStream else { return }
+        startStream = nil
+        let waiting = flowLife.asking?.hostID == shelf.host.id || profileAsk?.host.id == shelf.host.id
+        guard waiting, model.phase == .idle else { return }
+        flowLife.asking = nil
+        profileAsk = nil
+        libraryTarget = shelf
+    }
+
+    #if os(macOS)
     /// Run a host window's pending request here, unless another main window took it first. A
-    /// connect or a pairing needs an idle window: a busy one leaves it to an idle one, then opens
-    /// a window of its own for it.
+    /// window `LinkArbiter` sends away leaves it to an idle one, then opens a window of its own
+    /// for it.
     private func takeHostRequest() {
         guard let request = hostRouter.pending else { return }
-        switch request {
-        case .connect, .pair:
-            guard !model.isBusy else {
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
-                    if hostRouter.claimOpening(request) { openWindow(id: PunktfunkClientApp.mainSceneID) }
-                }
-                return
+        let kind: LinkArbiter.Kind =
+            switch request {
+            case .connect, .pair: .hostDial
+            case .browse, .wake: .hostOther
             }
-        case .browse, .wake:
-            break
+        let decision = LinkArbiter.decide(
+            kind: kind, isBusy: !linkSession.isIdle, isFront: isFrontWindow)
+        guard decision != .leave else {
+            DispatchQueue.main.asyncAfter(deadline: .now() + LinkArbiter.delay) {
+                if hostRouter.claimOpening(request) { openWindow(id: PunktfunkClientApp.mainSceneID) }
+            }
+            return
         }
         _ = hostRouter.take()
         func saved(_ id: StoredHost.ID) -> StoredHost? { store.hosts.first { $0.id == id } }
@@ -699,7 +747,8 @@ struct ContentView: View {
     }
 
     #if os(iOS) || os(visionOS)
-    /// The Live Activity mode line, e.g. "2560×1440 @120 · HEVC · HDR", from the live connection.
+    /// The Live Activity mode line, e.g. "2560×1440 @120 · HEVC · HDR", from the live connection:
+    /// the decoded picture's size once a frame arrived, the mode's before.
     private func currentModeLine() -> String {
         guard let c = model.connection else { return "" }
         let codec: String
@@ -709,13 +758,51 @@ struct ContentView: View {
         case .av1: codec = "AV1"
         case .pyrowave: codec = "PyroWave"
         }
-        var line = "\(c.width)×\(c.height)"
+        var line = model.pictureText.isEmpty ? "\(c.width)×\(c.height)" : model.pictureText
         if c.refreshHz > 0 { line += " @\(c.refreshHz)" }
         line += " · \(codec)"
         if c.isHDR { line += " · HDR" }
         return line
     }
     #endif
+
+    #if os(iOS) || os(visionOS) || os(tvOS)
+    /// Perform what `BackgroundPolicy` decides for this window's session.
+    private func applyBackgroundPolicy() {
+        switch BackgroundPolicy.decide(
+            phase: model.phase, keepAlive: backgroundKeepAlive, minutes: backgroundTimeoutMinutes)
+        {
+        case .hold(let minutes): model.enterBackground(timeoutMinutes: minutes)
+        case .end: model.disconnect(deliberate: false)
+        case .none: break
+        }
+    }
+    #endif
+
+    /// The key window on a Mac, a foreground-active scene elsewhere.
+    private var isFrontWindow: Bool {
+        #if os(macOS)
+        controlActiveState == .key
+        #else
+        scenePhase == .active
+        #endif
+    }
+
+    /// The wake wait that ends in a connect. A wake alone starts no session, so a link may.
+    private var wakeToConnect: HostWaker.Waking? {
+        waker.waking.flatMap { $0.connectsAfter ? $0 : nil }
+    }
+
+    /// What a link sees of this window: busy with its session, or with a redial, a wake or a
+    /// profile fetch on its way to one. The host a redial or a wake is for counts as the live one.
+    private var linkSession: DeepLinkRouter.SessionState {
+        DeepLinkRouter.SessionState(
+            isIdle: LinkIdle.isIdle(
+                phase: model.phase, redialPending: model.redial != nil,
+                waking: wakeToConnect != nil, preDialFetch: flowLife.asking != nil),
+            activeHostID: model.activeHost?.id ?? model.redial?.host.id ?? wakeToConnect?.hostID,
+            activeHostName: model.activeHost?.displayName)
+    }
 
     /// Route a `punktfunk://` deep link into the existing connect path — the whole §2 grammar
     /// (design/client-deep-links.md): a stable id, a unique host name or an `addr[:port]`, with
@@ -728,20 +815,6 @@ struct ContentView: View {
     /// live session (same host → focus, different host → say so; NEVER tear one down on a
     /// background tap), and carries only references — a preset it can't honor refuses with a
     /// notice rather than streaming with the wrong settings.
-    #if os(iOS) || os(visionOS) || os(tvOS)
-    /// Hold a streaming session under the opt-in keep-alive, or end it.
-    private func applyBackgroundPolicy() {
-        guard model.phase == .streaming else { return }
-        if backgroundKeepAlive {
-            model.enterBackground(timeoutMinutes: backgroundTimeoutMinutes)
-        } else {
-            // Not deliberate: the user may come straight back, so let the host linger the
-            // display for a fast reconnect instead of tearing it down.
-            model.disconnect(deliberate: false)
-        }
-    }
-    #endif
-
     private func handleDeepLink(_ url: URL) {
         // Explicit intent beats the start-screen policy, and the two race on a cold start:
         // `.onOpenURL` and `.onAppear` have no guaranteed order. Claiming the once-per-process
@@ -755,32 +828,28 @@ struct ContentView: View {
             return // not ours — ignore it silently rather than warning about someone else's URL
         } catch {
             deepLinkNotice = (error as? DeepLinkError)?.message
-                ?? "That link is malformed and was ignored."
+                ?? String(localized: L10n.linkErrorMalformed)
             return
         }
         switch link.route {
         case .connect:
             break
         case .browse:
-            // The reserved library route, now real: open the host's game library without starting
-            // a session. `launch=`/`preset=` are meaningless on a browse (nothing streams until a
-            // title is picked, and that connect resolves its own preset) — ignored, not refused,
-            // per the unknown-parameter rule.
+            // Open the host's game library without starting a session. `launch=`/`preset=` are
+            // meaningless on a browse (nothing streams until a title is picked, and that connect
+            // resolves its own preset) — ignored, not refused, per the unknown-parameter rule.
             openLibrary(from: link)
             return
         case .wake:
-            // Still reserved: saying so beats silently connecting instead. (Shortcuts users have
-            // the Wake Host intent, which never round-trips through a URL.)
-            deepLinkNotice = "Punktfunk links can't do “wake” yet."
+            // Reserved in the grammar, not acted on here: saying so beats silently connecting
+            // instead. (Shortcuts users have the Wake Host intent, which never round-trips
+            // through a URL.)
+            deepLinkNotice = L10n.linkRouteUnsupported(route: "wake")
             return
         }
-        let session = DeepLinkRouter.SessionState(
-            isIdle: model.phase == .idle,
-            activeHostID: model.activeHost?.id,
-            activeHostName: model.activeHost?.displayName)
         switch DeepLinkRouter.resolve(
             link: link, hosts: store.hosts, catalog: presets.catalog,
-            session: session, browse: false
+            session: linkSession, browse: false
         ) {
         case .notice(let text):
             deepLinkNotice = text
@@ -806,13 +875,9 @@ struct ContentView: View {
     /// host can't be browsed — the library fetch rides the paired mTLS identity, so there is
     /// nothing to show before the host is saved (the notice says what to do instead).
     private func openLibrary(from link: DeepLink) {
-        let session = DeepLinkRouter.SessionState(
-            isIdle: model.phase == .idle,
-            activeHostID: model.activeHost?.id,
-            activeHostName: model.activeHost?.displayName)
         switch DeepLinkRouter.resolve(
             link: link, hosts: store.hosts, catalog: presets.catalog,
-            session: session, browse: true
+            session: linkSession, browse: true
         ) {
         case .notice(let text):
             deepLinkNotice = text
@@ -848,23 +913,23 @@ struct ContentView: View {
                     ConnectOverlay(
                         connectingHostName: connectingOverlayName,
                         waker: waker,
-                        onCancelConnect: { model.disconnect() })
+                        onCancelConnect: { flow.cancelConnect() })
+                        // The overlay's own fade needs a driver to run on.
+                        .animation(
+                            .easeOut(duration: 0.2),
+                            value: connectingOverlayName != nil || waker.waking != nil)
                 }
             }
+            .onChange(of: gamepadUIActive) { _, up in if up { handStartToConsole() } }
     }
 
-    /// The host label for the connect takeover's "Connecting…" phase — a plain dial in flight. Nil
-    /// during the delegated-approval wait (that has its own "Waiting for approval" prompt, so the
-    /// takeover must not stack over it) and, of course, when idle or streaming.
+    /// The host label for the connect takeover's "Connecting…" phase (`ConnectPlan.takeover`).
     private var connectingOverlayName: String? {
-        // A lost session waiting out its redial keeps the takeover between its dials.
-        if model.phase == .idle, let redial = model.redial { return redial.host.displayName }
-        // A launch dial has the launch hold instead — that says which GAME is coming, and stacking
-        // "Connecting to <host>" on top of it would be two takeovers for one act.
-        guard awaitingApproval == nil, model.launchHold == nil,
-              model.phase == .connecting, let host = model.activeHost
-        else { return nil }
-        return host.displayName
+        ConnectPlan.takeover(
+            phase: model.phase, dialing: model.activeHost?.displayName,
+            asking: flowLife.asking.flatMap { $0.late ? $0.hostName : nil },
+            redialing: model.redial?.host.displayName,
+            approvalWait: awaitingApproval != nil, launchHold: model.launchHold != nil)
     }
 
     @ViewBuilder private var homeBase: some View {
@@ -907,7 +972,7 @@ struct ContentView: View {
         #endif
     }
 
-    /// The shared console (`design/console-ui-element-layer.md`): home, library, settings,
+    /// The shared console (`pf-console-ui`): home, library, settings,
     /// pairing and the host menu are all drawn by it, so this branch mounts nothing else. A
     /// shelf written while it is up is a navigation inside it, not a presentation over it.
     private var console: some View {
@@ -921,7 +986,16 @@ struct ContentView: View {
             requestAccess: flow.consoleRequestAccess,
             requestAccessDiscovered: flow.requestAccessDiscovered,
             launchTitle: { launch($0, $1, profile: $2) }, connectShelf: connectFromShelf,
-            wakeOnly: { flow.wakeOnly($0) }, awaitingApproval: awaitingApproval != nil)
+            wakeOnly: { flow.wakeOnly($0) }, onQuit: quitApp,
+            awaitingApproval: awaitingApproval != nil)
+    }
+
+    /// The console's exit question was answered yes. Only a Mac asks it: no other Apple app
+    /// may close itself.
+    private func quitApp() {
+        #if os(macOS)
+        NSApplication.shared.terminate(nil)
+        #endif
     }
 
     #if !os(macOS)
@@ -931,7 +1005,6 @@ struct ContentView: View {
             store: store, model: model, discovery: discovery,
             showAddHost: $showAddHost, pairingTarget: pairingBinding,
             speedTestTarget: $speedTestTarget, libraryTarget: $libraryTarget,
-            showSettings: $showSettings,
             connect: { flow.connect($0, preset: $1) }, connectDiscovered: flow.connectDiscovered,
             onPaired: handlePaired, onLaunchTitle: launchTitle,
             onConnectShelf: connectFromShelf, wake: { flow.wakeOnly($0) })
@@ -940,25 +1013,39 @@ struct ContentView: View {
 
     #if os(iOS) || os(visionOS) || os(tvOS)
     #if os(iOS) || os(visionOS)
-    /// Hosts and Library. On iPadOS 18 the tab bar turns into a sidebar at a tap, as iPad apps do;
-    /// iOS 17 keeps the plain tab bar.
+    /// Hosts, Library and Settings. iOS 18+ and visionOS add the search tab, whose field iOS 26
+    /// keeps in the tab bar; on iPadOS 18 the tab bar turns into a sidebar at a tap, as iPad apps
+    /// do. iOS 17 keeps the plain tab bar. Settings brings its own split view.
     @ViewBuilder private var touchTabs: some View {
         if #available(iOS 18, *) {
             TabView(selection: $touchTab) {
-                Tab("Hosts", systemImage: "desktopcomputer", value: TouchTab.hosts) { touchHome }
-                Tab("Library", systemImage: "square.grid.2x2", value: TouchTab.library) {
-                    libraryTab
-                }
+                Tab(
+                    String(localized: L10n.hostsTab), systemImage: "desktopcomputer",
+                    value: TouchTab.hosts
+                ) { touchHome }
+                Tab(
+                    String(localized: L10n.hostsTabLibrary), systemImage: "square.grid.2x2",
+                    value: TouchTab.library
+                ) { libraryTab() }
+                Tab(
+                    String(localized: L10n.hostsTabSettings), systemImage: "gearshape",
+                    value: TouchTab.settings
+                ) { SettingsView() }
+                Tab(value: TouchTab.search, role: .search) { libraryTab(search: $librarySearch) }
             }
             .tabViewStyle(.sidebarAdaptable)
+            .modifier(TabBarSearch())
         } else {
             TabView(selection: $touchTab) {
                 touchHome
-                    .tabItem { Label("Hosts", systemImage: "desktopcomputer") }
+                    .tabItem { Label(L10n.hostsTab, systemImage: "desktopcomputer") }
                     .tag(TouchTab.hosts)
-                libraryTab
-                    .tabItem { Label("Library", systemImage: "square.grid.2x2") }
+                libraryTab()
+                    .tabItem { Label(L10n.hostsTabLibrary, systemImage: "square.grid.2x2") }
                     .tag(TouchTab.library)
+                SettingsView()
+                    .tabItem { Label(L10n.hostsTabSettings, systemImage: "gearshape") }
+                    .tag(TouchTab.settings)
             }
         }
     }
@@ -970,22 +1057,24 @@ struct ContentView: View {
             touchHome
                 .tabItem { TouchTab.hostsLabel }
                 .tag(TouchTab.hosts)
-            libraryTab
-                .tabItem { Label("Library", systemImage: "square.grid.2x2") }
+            libraryTab()
+                .tabItem { Label(L10n.hostsTabLibrary, systemImage: "square.grid.2x2") }
                 .tag(TouchTab.library)
             NavigationStack { SettingsView() }
                 .tvPushSlide()
-                .tabItem { Label("Settings", systemImage: "gearshape") }
+                .tabItem { Label(L10n.hostsTabSettings, systemImage: "gearshape") }
                 .tag(TouchTab.settings)
         }
     }
     #endif
 
-    private var libraryTab: some View {
+    /// The Library tab, or with `search` the search tab over the same shelf.
+    private func libraryTab(search: Binding<String>? = nil) -> some View {
         LibraryTabView(
             store: store, onLaunch: launchTitle, onConnectShelf: connectFromShelf,
             onConnectHost: { flow.connect($0, preset: .inherit, fromLibrary: true) },
-            showHosts: { touchTab = .hosts }, wake: { flow.wakeOnly($0, onOnline: $1) })
+            showHosts: { touchTab = .hosts }, wake: { flow.wakeOnly($0, onOnline: $1) },
+            search: search)
     }
     #endif
 
@@ -1004,7 +1093,7 @@ struct ContentView: View {
                 // Blur the live stream during the trust prompt (heavy) and during a resize (lighter
                 // — the deliberate "hold on" while the host rebuilds its pipeline and the decoder
                 // re-inits on the new-mode IDR). Only the resize blur animates; the trust blur snaps
-                // as before (its own overlay handles the transition).
+                // (its own overlay handles the transition).
                 .blur(radius: pendingFingerprint != nil ? 32 : (model.resizing ? 16 : 0))
                 .animation(.easeInOut(duration: 0.22), value: model.resizing)
                 .overlay {
@@ -1012,14 +1101,10 @@ struct ContentView: View {
                         Color.black.opacity(0.45).overFlatPicture()
                     }
                 }
-                // The resize spinner rides over the (blurred) stream; suppressed under the trust
-                // prompt, which owns the screen. It never hit-tests, so window-drag resizes keep
-                // steering and the next click still reaches the stream. Mounted ONLY while a
-                // resize is live: resident structure above the CAMetalLayer is what the stage-4
-                // direct-to-display hunt is eliminating — composited presents reach glass a full
-                // refresh later. The enter/exit fade rides the call-site transition + the
-                // .animation(value: resizing) below (the view's internal `if active` fade can't
-                // run when the whole view unmounts).
+                // The resize spinner rides over the blurred stream, never under the trust prompt,
+                // and never hit-tests, so window-drag resizes keep steering. Mounted ONLY while a
+                // resize is live, so no view stays above the CAMetalLayer. Its fade rides the
+                // call-site transition, not `if active`.
                 .overlay {
                     if pendingFingerprint == nil, model.resizing {
                         ResizeIndicatorView(active: true)
@@ -1028,23 +1113,26 @@ struct ContentView: View {
                     }
                 }
                 .animation(.easeInOut(duration: 0.22), value: model.resizing)
-            if let fp = pendingFingerprint {
-                TrustCardView(
-                    fingerprint: fp,
-                    hostName: model.activeHost?.displayName ?? "host",
-                    onCancel: { model.rejectTrust() },
-                    onTrust: {
-                        if let fp = model.confirmTrust(), let host = model.activeHost {
-                            store.pin(host.id, fingerprint: fp)
-                        }
-                    },
-                    onPairInstead: {
-                        let host = model.activeHost
-                        model.rejectTrust()
-                        pairingTarget = host
-                    })
-                    .overFlatPicture()
+            // Its own animation scope: the blur above must not animate.
+            Group {
+                if let fp = pendingFingerprint {
+                    TrustCardView(
+                        fingerprint: fp,
+                        onCancel: { model.rejectTrust() },
+                        onTrust: {
+                            if let fp = model.confirmTrust(), let host = model.activeHost {
+                                store.pin(host.id, fingerprint: fp)
+                            }
+                        },
+                        onPairInstead: {
+                            let host = model.activeHost
+                            model.rejectTrust()
+                            pairingTarget = host
+                        })
+                        .overFlatPicture()
+                }
             }
+            .animation(.easeOut(duration: 0.2), value: pendingFingerprint != nil)
         }
         #if os(macOS)
         .frame(minWidth: 640, minHeight: 360)
@@ -1062,13 +1150,10 @@ struct ContentView: View {
         #else
         .background(Color.black)
         .ignoresSafeArea()
-        // SWALLOW Menu/B during a session — a game controller's B button ALSO surfaces as this
-        // UIKit menu press, so the old instant-disconnect here ended the session on every B
-        // press in gameplay. The button still reaches the host via GamepadCapture; the
-        // DELIBERATE exits are holding the remote's Back ≥ 1 s (SiriRemotePointer) and holding
-        // L1+R1+Start+Select ≥ 1.5 s on a pad (GamepadCapture's escape chord), both surfaced by
-        // the start-of-stream banner. The empty handler is what keeps the press from bubbling
-        // out and suspending the app.
+        // Swallow Menu/B during a session: a pad's B is also this UIKit menu press, and unhandled
+        // it bubbles out and suspends the app. B still reaches the host via GamepadCapture. The
+        // exits are deliberate holds of 1 s: the remote's Back (SiriRemotePointer) and the pad's
+        // L1+R1+Start+Select (GamepadCapture), both named by the start-of-stream banner.
         .onExitCommand {}
         #endif
     }
@@ -1079,7 +1164,7 @@ struct ContentView: View {
     private var flow: ConnectFlow {
         ConnectFlow(
             model: model, store: store, presets: presets, discovery: discovery, waker: waker,
-            autoWake: $autoWakeEnabled, approvalChoice: $approvalChoice,
+            life: flowLife, autoWake: $autoWakeEnabled, approvalChoice: $approvalChoice,
             awaitingApproval: $awaitingApproval, profileAsk: $profileAsk, seatWait: $seatWait,
             unlockAsk: $unlockAsk)
     }
@@ -1123,15 +1208,6 @@ struct ContentView: View {
 
     // MARK: - First-run + dev hooks
 
-    /// PUNKTFUNK_AUTOCONNECT=host[:port] connects immediately (trust-on-first-use,
-    /// auto-confirmed — dev only) at the saved or PUNKTFUNK_MODE=WxHxHz mode, without
-    /// touching the saved host list. PUNKTFUNK_COMPOSITOR=kwin|gamescope|… overrides the
-    /// compositor preference and PUNKTFUNK_REMOTE_GAMEPAD=xbox360|dualsense the virtual
-    /// pad type (same names as the host env knobs). (IPv4/hostname only.)
-    ///
-    /// DEBUG-ONLY, and compiled out of a release build: it streams to whatever host an
-    /// environment variable names with the trust prompt auto-confirmed, which is a dev lever
-    /// (`swift run`, the shot harness), never something a shipped app should answer to.
     /// Open where the Start in setting says, once per process. Library shows the default host's
     /// shelf; Stream also dials its desktop, one attempt, with the shelf underneath to cancel
     /// onto. Never on foregrounding and never after a session ends — a policy that reconnected
@@ -1147,11 +1223,22 @@ struct ContentView: View {
         let start = StartScreen.resolve(
             startIn: startInRaw, defaultHost: defaultHostID, hosts: store.hosts)
         guard let host = start.host else { return }
-        libraryTarget = LibraryTarget(host: host)
-        // The connect overlay rides over home, so cancelling leaves the shelf underneath.
-        if case .stream = start { flow.connect(host) }
+        // The UI that takes the shelf connects: the console asks with its own profile picker.
+        var shelf = LibraryTarget(host: host)
+        if case .stream = start { shelf.stream = true }
+        libraryTarget = shelf
     }
 
+    /// PUNKTFUNK_AUTOCONNECT=host[:port] connects immediately (trust-on-first-use,
+    /// auto-confirmed — dev only) at the saved or PUNKTFUNK_MODE=WxHxHz mode, without
+    /// touching the saved host list (`demo` saves the demo host). PUNKTFUNK_COMPOSITOR=
+    /// kwin|gamescope|… overrides the compositor preference and PUNKTFUNK_REMOTE_GAMEPAD=
+    /// xbox360|dualsense the virtual pad type (same names as the host env knobs).
+    /// (IPv4/hostname only.)
+    ///
+    /// DEBUG-ONLY, and compiled out of a release build: it streams to whatever host an
+    /// environment variable names with the trust prompt auto-confirmed, which is a dev lever
+    /// (`swift run`, the shot harness), never something a shipped app should answer to.
     private func autoConnectIfAsked() {
         #if DEBUG
         guard let target = ProcessInfo.processInfo.environment["PUNKTFUNK_AUTOCONNECT"],

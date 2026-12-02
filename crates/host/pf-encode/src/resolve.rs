@@ -1,23 +1,29 @@
 //! Backend resolution: which encoder a session opens and what it can encode. The host calls
 //! [`resolve`] once per entry and asks the [`Resolved`] it returns; [`crate::open_video`] opens
 //! the backend that value names, so the open and the advertisement read the same answer.
-//! `linux.rs` and `windows.rs` answer per OS; any other target answers from the stub arm below.
-//! The rules: `docs/adr/0002-encode-backend-resolution.md`.
+//! `linux.rs`, `windows.rs` and `macos.rs` answer per OS; any other target answers from the stub
+//! arm below. The rules: `docs/adr/0002-encode-backend-resolution.md`.
 
 use crate::*;
 use anyhow::Result;
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, Mutex, OnceLock};
+#[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+use std::time::{Duration, Instant};
 
 // One module per OS, each answering the same `pub(crate)` questions; Linux's free public
 // functions re-export from here.
 #[cfg(target_os = "linux")]
 mod linux;
+#[cfg(target_os = "macos")]
+mod macos;
 #[cfg(target_os = "windows")]
 mod windows;
 
 #[cfg(target_os = "linux")]
 use linux as imp;
+#[cfg(target_os = "macos")]
+use macos as imp;
 #[cfg(target_os = "windows")]
 use windows as imp;
 
@@ -26,7 +32,7 @@ pub(crate) use imp::open;
 pub use imp::{anv_video_encode_flag, open_software_h264};
 
 /// No GPU encode backend on this target: nothing is probed and nothing opens.
-#[cfg(not(any(target_os = "linux", target_os = "windows")))]
+#[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
 mod imp {
     use super::*;
     use crate::env_knobs::Knobs;
@@ -56,20 +62,24 @@ mod imp {
         None
     }
 
-    pub(crate) fn hevc_444(_: &Resolved) -> bool {
-        false
+    pub(crate) fn hevc_444(_: &Resolved) -> Option<bool> {
+        Some(false)
     }
 
-    pub(crate) fn ten_bit(_: &Resolved, _codec: Codec) -> bool {
-        false
+    pub(crate) fn ten_bit(_: &Resolved, _codec: Codec) -> Option<bool> {
+        Some(false)
     }
 
     pub(crate) fn sdr10(_: &Resolved, _codec: Codec) -> bool {
         false
     }
 
-    pub(crate) fn rgb_full_range(_: &Resolved) -> bool {
-        true
+    pub(crate) fn rgb_full_range(_: &Resolved, _codec: Codec) -> RgbFullRange {
+        RgbFullRange::BOTH
+    }
+
+    pub(crate) fn vcn_firmware(_: &Resolved) -> Option<VcnFirmware> {
+        None
     }
 
     /// No resolver: only a software pin is a CPU path.
@@ -83,6 +93,29 @@ mod imp {
 
     fn is_software(pref: &str) -> bool {
         matches!(pref, "software" | "sw" | "openh264")
+    }
+}
+
+/// The colours a backend's own RGB→YUV conversion writes at full range when asked to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RgbFullRange {
+    pub sdr: bool,
+    pub hdr: bool,
+}
+
+impl RgbFullRange {
+    pub const BOTH: Self = RgbFullRange {
+        sdr: true,
+        hdr: true,
+    };
+
+    /// The answer for a session at `hdr`.
+    pub fn at(self, hdr: bool) -> bool {
+        if hdr {
+            self.hdr
+        } else {
+            self.sdr
+        }
     }
 }
 
@@ -116,11 +149,14 @@ pub(crate) struct ResolveInputs {
     pub(crate) vulkan_row: bool,
     /// NVIDIA's device nodes exist, which `auto` reads. Linux only.
     pub(crate) nvidia: bool,
+    /// The render node VAAPI encodes on is Intel's. Linux only.
+    pub(crate) intel: bool,
     pub(crate) features: Features,
 }
 
 impl ResolveInputs {
-    /// The inputs in force now. Probes nothing: `selection_key` already stats the NVIDIA nodes.
+    /// The inputs in force now. Probes nothing: `selection_key` already stats the NVIDIA nodes,
+    /// and the node's vendor is one sysfs read.
     fn current() -> ResolveInputs {
         ResolveInputs {
             pref: pf_host_config::config().encoder_pref.clone(),
@@ -131,6 +167,11 @@ impl ResolveInputs {
             nvidia: pf_gpu::nvidia_present(),
             #[cfg(not(target_os = "linux"))]
             nvidia: false,
+            #[cfg(target_os = "linux")]
+            intel: pf_libva::node_vendor_id(&pf_gpu::linux_render_node())
+                == Some(pf_gpu::VENDOR_INTEL),
+            #[cfg(not(target_os = "linux"))]
+            intel: false,
             features: Features::BUILT,
         }
     }
@@ -141,7 +182,10 @@ impl ResolveInputs {
 #[derive(Debug)]
 pub struct Resolved {
     inputs: ResolveInputs,
-    #[cfg_attr(not(any(target_os = "linux", target_os = "windows")), allow(dead_code))]
+    #[cfg_attr(
+        not(any(target_os = "linux", target_os = "windows", target_os = "macos")),
+        allow(dead_code)
+    )]
     probes: imp::Probes,
     /// [`Resolved::can_encode_444`]'s verdict, so its line logs once per inputs.
     hevc_444: OnceLock<bool>,
@@ -194,17 +238,28 @@ impl Resolved {
     }
 
     /// Whether the backend can emit 4:4:4 for `codec`, asked before Welcome. 4:4:4 is HEVC and
-    /// PyroWave only; VAAPI/AMF/QSV must be probed, never assumed.
+    /// PyroWave only; VAAPI/AMF/QSV/VideoToolbox are probed, never assumed. A verdict whose probe
+    /// could not ask is `false` for this call, and asked again once [`RETRY_AFTER`] has passed.
     pub fn can_encode_444(&self, codec: Codec) -> bool {
         match codec {
             // Own RGB→YCbCr CSC from a full-chroma source — no GPU encode probe.
             // See `design/pyrowave-444-hdr.md`.
             Codec::PyroWave => cfg!(any(target_os = "linux", target_os = "windows")),
-            Codec::H265 if cfg!(any(target_os = "linux", target_os = "windows")) => {
-                *self.hevc_444.get_or_init(|| {
-                    let supported = imp::hevc_444(self);
-                    tracing::info!(supported, "HEVC 4:4:4 encode capability probed");
-                    supported
+            Codec::H265
+                if cfg!(any(
+                    target_os = "linux",
+                    target_os = "windows",
+                    target_os = "macos"
+                )) =>
+            {
+                if let Some(v) = self.hevc_444.get() {
+                    return *v;
+                }
+                imp::hevc_444(self).is_some_and(|supported| {
+                    *self.hevc_444.get_or_init(|| {
+                        tracing::info!(supported, "HEVC 4:4:4 encode capability probed");
+                        supported
+                    })
                 })
             }
             _ => false,
@@ -213,24 +268,36 @@ impl Resolved {
 
     /// Whether the backend can emit 10-bit for `codec` (HEVC Main10 / AV1), asked before
     /// Welcome. Without this gate `PUNKTFUNK_10BIT` would negotiate 10-bit and then emit 8-bit
-    /// (label HDR / stream SDR).
+    /// (label HDR / stream SDR). A verdict whose probe could not ask is `false` for this call,
+    /// and asked again once [`RETRY_AFTER`] has passed.
     pub fn can_encode_10bit(&self, codec: Codec) -> bool {
-        if !codec.supports_10bit() || !cfg!(any(target_os = "linux", target_os = "windows")) {
+        if !codec.supports_10bit()
+            || !cfg!(any(
+                target_os = "linux",
+                target_os = "windows",
+                target_os = "macos"
+            ))
+        {
             return false;
         }
         if codec == Codec::PyroWave {
             // Wavelet is depth-agnostic; the CSC runs on the encoder's own Vulkan device, so
             // 10-bit needs no encode-profile probe — just the `pyrowave` backend existing on
             // this OS. See `design/pyrowave-444-hdr.md`.
-            return cfg!(target_os = "windows") || self.inputs.features.pyrowave;
+            return cfg!(target_os = "windows")
+                || (cfg!(target_os = "linux") && self.inputs.features.pyrowave);
         }
         let Some(slot) = codec_slot(codec) else {
             return false;
         };
-        *self.ten_bit[slot].get_or_init(|| {
-            let supported = imp::ten_bit(self, codec);
-            tracing::info!(codec = ?codec, supported, "10-bit encode capability probed");
-            supported
+        if let Some(v) = self.ten_bit[slot].get() {
+            return *v;
+        }
+        imp::ten_bit(self, codec).is_some_and(|supported| {
+            *self.ten_bit[slot].get_or_init(|| {
+                tracing::info!(codec = ?codec, supported, "10-bit encode capability probed");
+                supported
+            })
         })
     }
 
@@ -257,11 +324,19 @@ impl Resolved {
         imp::sdr10(self, codec)
     }
 
-    /// The backend's own RGB→YUV conversion writes the range it is asked for. `false` only on
-    /// Windows AMF where the GPU writes studio whatever is asked (RDNA4), measured once per
-    /// adapter; every other conversion is ours or follows the request.
-    pub fn rgb_full_range(&self) -> bool {
-        imp::rgb_full_range(self)
+    /// The colours the backend's own RGB→YUV conversion writes at full range for `codec`.
+    /// Short of both on Windows AMF where the GPU writes studio whatever is asked (RDNA4),
+    /// measured once per adapter, and on Linux where the VCN firmware converts BT.709 at
+    /// narrow range only ([`VcnFirmware::efc_two_pairs`]). Every other conversion is ours or
+    /// follows the request.
+    pub fn rgb_full_range(&self, codec: Codec) -> RgbFullRange {
+        imp::rgb_full_range(self, codec)
+    }
+
+    /// The firmware of the video chip Vulkan Video encodes on. `None` off AMD, and where
+    /// another backend encodes.
+    pub fn vcn_firmware(&self) -> Option<VcnFirmware> {
+        imp::vcn_firmware(self)
     }
 }
 
@@ -287,27 +362,92 @@ fn resolve_in(
     r
 }
 
-/// `probe` until it finds a codec. `None` leaves `cell` empty, so the next ask probes again,
-/// and warns once per `missed`; the caller advertises its superset meanwhile.
-#[cfg(any(target_os = "linux", target_os = "windows"))]
-fn probe_until_found(
-    cell: &OnceLock<CodecSupport>,
+/// How long a probe that could not ask stays unasked. A driver still starting is up within a
+/// few seconds; a box that never answers costs one probe per half minute, not one per handshake
+/// ask and `/serverinfo` poll.
+#[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+const RETRY_AFTER: Duration = Duration::from_secs(30);
+
+/// One probe's kept answer. A probe that could not ask (`None`) leaves the cell empty and is not
+/// run again for [`RETRY_AFTER`]: asks inside that window answer "unanswered" without probing,
+/// so asks made together get the same answer. The probe runs under the cell's lock, one at a
+/// time, and must not ask its own cell.
+#[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+#[derive(Debug)]
+pub(crate) struct Probed<T> {
+    answer: OnceLock<T>,
+    missed_at: Mutex<Option<Instant>>,
+}
+
+#[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+impl<T> Default for Probed<T> {
+    fn default() -> Self {
+        Probed {
+            answer: OnceLock::new(),
+            missed_at: Mutex::new(None),
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+impl<T: Copy> Probed<T> {
+    /// The kept answer; `None` until a probe has answered.
+    pub(crate) fn get(&self) -> Option<T> {
+        self.answer.get().copied()
+    }
+
+    /// The kept answer, else what `probe` finds, unless one missed inside [`RETRY_AFTER`]. A
+    /// `None` from `probe` starts the window.
+    pub(crate) fn ask(&self, probe: impl FnOnce() -> Option<T>) -> Option<T> {
+        self.ask_at(Instant::now(), probe)
+    }
+
+    /// [`Self::ask`] at `now`, so a test crosses the window without sleeping.
+    fn ask_at(&self, now: Instant, probe: impl FnOnce() -> Option<T>) -> Option<T> {
+        if let Some(v) = self.get() {
+            return Some(v);
+        }
+        let mut missed_at = self.missed_at.lock().unwrap_or_else(|e| e.into_inner());
+        // An ask that waited on the lock reads the answer, or the miss, the first one left.
+        if let Some(v) = self.get() {
+            return Some(v);
+        }
+        if missed_at.is_some_and(|at| now.saturating_duration_since(at) < RETRY_AFTER) {
+            return None;
+        }
+        match probe() {
+            Some(v) => Some(*self.answer.get_or_init(|| v)),
+            None => {
+                *missed_at = Some(now);
+                None
+            }
+        }
+    }
+
+    /// Hand-fill the cell, as a resolution-table row does.
+    #[cfg(test)]
+    pub(crate) fn fill(&self, v: T) {
+        assert!(self.answer.set(v).is_ok(), "a row fills each cell once");
+    }
+}
+
+/// `probe`'s codec set once it finds a codec; `None` while it finds none, warning once per
+/// `missed`. The caller advertises its superset meanwhile.
+#[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+fn codec_found(
     missed: &OnceLock<()>,
     what: &'static str,
     probe: impl FnOnce() -> CodecSupport,
 ) -> Option<CodecSupport> {
-    if let Some(caps) = cell.get() {
-        return Some(*caps);
-    }
     let caps = probe();
     if caps.h264 || caps.h265 || caps.av1 {
-        return Some(*cell.get_or_init(|| caps));
+        return Some(caps);
     }
     missed.get_or_init(|| {
         tracing::warn!(
             probe = what,
-            "encode probe found no codec — advertising the superset and probing again on the \
-             next ask"
+            retry_after_secs = RETRY_AFTER.as_secs(),
+            "encode probe found no codec — advertising the superset and probing again later"
         );
     });
     None
@@ -316,7 +456,7 @@ fn probe_until_found(
 /// `quic::CODEC_*` bits of a [`CodecSupport`] probe, or `None` when it found
 /// nothing — GPU unusable at probe time, not "zero codecs". Caller falls back
 /// to the static superset.
-#[cfg(any(target_os = "linux", target_os = "windows"))]
+#[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
 pub(crate) fn codec_support_wire_mask(caps: CodecSupport) -> Option<u8> {
     let mut m = 0u8;
     if caps.h264 {
@@ -343,7 +483,7 @@ pub enum WindowsBackend {
     Software,
 }
 
-/// PCI vendor a Windows hardware backend can open on (`None` for software).
+/// PCI vendor a Windows hardware backend can open on (`None` for software and Media Foundation).
 /// Capture, virtual display, and encoder share one adapter.
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 pub(crate) fn windows_backend_vendor_id(backend: WindowsBackend) -> Option<u32> {
@@ -447,6 +587,7 @@ mod tests {
             gpu: "card0".into(),
             vulkan_row: true,
             nvidia: false,
+            intel: false,
             features: Features::BUILT,
         };
         let auto = resolve_in(&cache, inputs("auto"));
@@ -459,7 +600,7 @@ mod tests {
         assert!(!Arc::ptr_eq(&auto, &resolve_in(&cache, other_gpu)));
     }
 
-    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
     #[test]
     fn codec_support_wire_mask_maps_the_probe_to_bits() {
         use punktfunk_core::quic::{CODEC_AV1, CODEC_H264, CODEC_HEVC};
@@ -487,12 +628,11 @@ mod tests {
         assert_eq!(codec_support_wire_mask(none), None);
     }
 
-    /// A codec set that found nothing is not kept: the next ask probes again, and the miss
-    /// warns once (sweep R5-03). A found set is kept and never probed again.
-    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    /// A codec set that found nothing is unanswered, and warns once; a found set is the answer.
+    #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
     #[test]
-    fn a_probe_that_found_nothing_runs_again() {
-        let (cell, missed) = (OnceLock::new(), OnceLock::new());
+    fn a_codec_set_that_found_nothing_is_unanswered() {
+        let missed = OnceLock::new();
         let nothing = CodecSupport {
             h264: false,
             h265: false,
@@ -503,11 +643,39 @@ mod tests {
             h265: true,
             av1: false,
         };
-        assert!(probe_until_found(&cell, &missed, "test", || nothing).is_none());
-        assert!(cell.get().is_none() && missed.get().is_some());
-        let found = probe_until_found(&cell, &missed, "test", || hevc).expect("found");
+        assert!(codec_found(&missed, "test", || nothing).is_none());
+        assert!(missed.get().is_some());
+        let found = codec_found(&missed, "test", || hevc).expect("found");
         assert!(found.h265 && !found.h264);
-        let kept = probe_until_found(&cell, &missed, "test", || panic!("a found set is kept"));
-        assert!(kept.is_some_and(|c| c.h265));
+    }
+
+    /// An unanswered probe is not run again inside the window, runs again once it has passed,
+    /// and an answer is kept for good.
+    #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+    #[test]
+    fn an_unanswered_probe_waits_out_the_window() {
+        let cell = Probed::<bool>::default();
+        let t0 = Instant::now();
+        let count = std::cell::Cell::new(0u32);
+        let runs = &count;
+        let counted = |v| {
+            move || {
+                runs.set(runs.get() + 1);
+                v
+            }
+        };
+        assert_eq!(cell.ask_at(t0, counted(None)), None);
+        let inside = t0 + RETRY_AFTER - Duration::from_secs(1);
+        assert_eq!(cell.ask_at(inside, counted(Some(true))), None);
+        assert_eq!(runs.get(), 1, "a held-off ask does not probe");
+        // A second miss opens a new window from where it missed.
+        assert_eq!(cell.ask_at(t0 + RETRY_AFTER, counted(None)), None);
+        assert_eq!(cell.ask_at(inside + RETRY_AFTER, counted(Some(true))), None);
+        assert_eq!(runs.get(), 2);
+        let after = t0 + RETRY_AFTER * 2;
+        assert_eq!(cell.ask_at(after, counted(Some(true))), Some(true));
+        assert_eq!(runs.get(), 3);
+        assert_eq!(cell.ask_at(t0, counted(Some(false))), Some(true));
+        assert_eq!(runs.get(), 3, "an answer is kept");
     }
 }

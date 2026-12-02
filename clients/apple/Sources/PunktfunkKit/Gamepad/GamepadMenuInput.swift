@@ -1,16 +1,10 @@
 // Left-stick/dpad menu navigation outside a stream: the console, and the trust card.
 //
-// Polls the active controller at 60 Hz rather than installing `valueChangedHandler`/
-// `pressedChangedHandler` callbacks — mirroring `ControllerTestView`'s "Input" card (see its own
-// comment: "Poll the live controller ... — no handlers installed"), the one thing in this codebase
-// already confirmed on real hardware to read a controller reliably outside a streaming session. Two
-// earlier versions of this class both installed handlers directly (first reading the dpad's combined
-// `.xAxis`/`.yAxis`, then its discrete `.isPressed` states, matching `GamepadCapture`'s pattern) and
-// neither one's callbacks fired on-device even though the SAME controller's input showed up correctly
-// in `ControllerTestView`'s poll-based readout — so polling isn't just a style choice here, it's the
-// only approach confirmed to actually work outside a stream. Being read-only, it also can't conflict
-// with `GamepadCapture` installing its own handlers once a stream starts — there's nothing to hand
-// off or race over.
+// Polls the active controller at 60 Hz while one is attached, instead of installing
+// `valueChangedHandler`/`pressedChangedHandler` callbacks: handlers installed here outside a
+// stream have not fired on-device, while a poll reads the same controller (as
+// `ControllerTestView`'s "Input" card does). Being read-only, it cannot conflict with the
+// handlers `GamepadCapture` installs once a stream starts.
 //
 // The button set mirrors a console launcher: A confirms, B backs out, Y is a screen's secondary
 // action, X a tertiary one, and the shoulders (L1/R1) are optional fast "jump" steps. Directional
@@ -18,9 +12,11 @@
 // (fires once per press).
 //
 // A poll reads whichever source has a pad — GameController first, else the Steam Controller 2
-// `Sc2MenuPad` reads directly on iOS, where GameController surfaces no such device. Both arrive
-// as a `Snapshot`, so the dead zone, hysteresis and repeat rules below are written once.
+// `Sc2MenuPad` reads directly on iOS, visionOS and tvOS, where GameController surfaces no such
+// device. Both arrive as a `Snapshot`, so the dead zone, hysteresis and repeat rules below are
+// written once.
 
+import Combine
 import Foundation
 import GameController
 
@@ -56,8 +52,8 @@ public final class GamepadMenuInput {
             rightShoulder = gamepad.rightShoulder.isPressed
             x = gamepad.leftThumbstick.xAxis.value
             y = gamepad.leftThumbstick.yAxis.value
-            // Discrete `.isPressed`, never the dpad's combined axis — the first version of this
-            // class read the axis and silently never registered a press on-device.
+            // Discrete `.isPressed`, not the dpad's combined axis: only the former is confirmed
+            // on-device.
             up = gamepad.dpad.up.isPressed
             down = gamepad.dpad.down.isPressed
             left = gamepad.dpad.left.isPressed
@@ -85,6 +81,8 @@ public final class GamepadMenuInput {
 
     private let manager: GamepadManager
     private var pollTimer: Timer?
+    /// Whether a pad the poll can read is attached: the two sources `livePad` reads.
+    private var padWatch: AnyCancellable?
     private var isActive = false
     /// Seed the pressed-state trackers from the LIVE controller on the first poll after a
     /// (re)start, firing nothing. Screens hand the controller off (a keyboard closes, a cover
@@ -117,7 +115,7 @@ public final class GamepadMenuInput {
     /// screen. Unset ⇒ the shoulders do nothing.
     public var onShoulder: ((Bool) -> Void)?
 
-    /// Stick magnitude below this reads as neutral (dead zone).
+    /// Dead zone, per stick axis: an axis at or below this in size reads as neutral.
     private let deadzone: Float = 0.5
     static let initialRepeatDelay: TimeInterval = 0.38
     static let repeatInterval: TimeInterval = 0.16
@@ -127,12 +125,32 @@ public final class GamepadMenuInput {
         self.manager = manager
     }
 
+    /// Reads the pad from now on. The poll runs only while a pad is attached, so with none
+    /// nothing wakes the main thread.
     public func start() {
         guard !isActive else { return }
         isActive = true
+        padWatch = manager.$active.combineLatest(manager.$sc2MenuAttached)
+            .map { active, sc2 in active != nil || sc2 }
+            .removeDuplicates()
+            .sink { [weak self] attached in
+                MainActor.assumeIsolated { self?.polls(attached) }
+            }
+    }
+
+    /// Starts the poll for an attached pad, with a fresh `needsSnapshot`, or stops it and lets
+    /// go of a held direction once none is attached.
+    private func polls(_ attached: Bool) {
+        guard attached else {
+            pollTimer?.invalidate()
+            pollTimer = nil
+            updateDirection(nil)
+            return
+        }
+        guard pollTimer == nil else { return }
         needsSnapshot = true
         let timer = Timer(timeInterval: pollInterval, repeats: true) { [weak self] _ in
-            Task { @MainActor in self?.poll() }
+            MainActor.assumeIsolated { self?.poll() }
         }
         RunLoop.main.add(timer, forMode: .common)
         pollTimer = timer
@@ -140,6 +158,7 @@ public final class GamepadMenuInput {
 
     public func stop() {
         isActive = false
+        padWatch = nil
         pollTimer?.invalidate()
         pollTimer = nil
         repeatTimer?.invalidate()

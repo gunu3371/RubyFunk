@@ -1,7 +1,6 @@
 //! Does the native encoder produce bytes a decoder accepts?
 //!
-//! Ignored: needs a VAAPI encode device. `.25` (AMD 780M) and `.50` (Intel UHD 750)
-//! both have one.
+//! Ignored: needs a VAAPI encode device.
 //!
 //! ```text
 //! cargo test -p pf-libva --test encode_h264 -- --ignored --nocapture
@@ -10,6 +9,8 @@
 //! `PF_ENC_OUT=/tmp/out.h264` writes the stream out so `ffmpeg -i` can be the second
 //! opinion — our own planner agreeing with our own encoder proves less than a decoder
 //! that shares no code with either.
+
+#![cfg(target_os = "linux")]
 
 mod common;
 

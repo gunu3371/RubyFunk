@@ -11,6 +11,7 @@
 //! exactly this, with its own confirmation) is the intended upgrade there.
 
 use adw::prelude::*;
+use pf_l10n::{client, common, desktop};
 use std::path::PathBuf;
 
 /// Create the shortcut, or — sandboxed — show the URL to place by hand. `Some` is the toast to
@@ -18,15 +19,15 @@ use std::path::PathBuf;
 pub fn create(parent: &impl IsA<gtk::Widget>, label: &str, url: &str) -> Option<String> {
     if sandboxed() {
         let dialog = adw::AlertDialog::new(
-            Some("Create Shortcut"),
-            Some(
-                "Punktfunk is sandboxed here, so it can't add the shortcut itself. Copy this \
-                 link and make a launcher for it \u{2014} it opens the same stream.",
-            ),
+            Some(desktop::desktop_shortcut_title()),
+            Some(desktop::desktop_shortcut_sandboxed_body()),
         );
         let entry = gtk::Entry::builder().text(url).editable(false).build();
         dialog.set_extra_child(Some(&entry));
-        dialog.add_responses(&[("close", "Close"), ("copy", "Copy link")]);
+        dialog.add_responses(&[
+            ("close", common::common_close()),
+            ("copy", client::hostcard_copy_link()),
+        ]);
         dialog.set_response_appearance("copy", adw::ResponseAppearance::Suggested);
         dialog.set_default_response(Some("copy"));
         dialog.set_close_response("close");
@@ -40,10 +41,10 @@ pub fn create(parent: &impl IsA<gtk::Widget>, label: &str, url: &str) -> Option<
         return None;
     }
     Some(match write_desktop_entry(label, url) {
-        Ok(_) => format!("Shortcut for \u{201c}{label}\u{201d} added to your applications"),
+        Ok(_) => desktop::desktop_shortcut_added_body(label),
         Err(e) => {
             tracing::warn!(error = %e, "shortcut not written");
-            format!("Couldn't create the shortcut \u{2014} {e}")
+            desktop::desktop_shortcut_failed(e)
         }
     })
 }
@@ -54,16 +55,15 @@ fn sandboxed() -> bool {
     std::path::Path::new("/.flatpak-info").exists()
 }
 
-/// Write `~/.local/share/applications/punktfunk-<slug>.desktop` for this URL and return the
-/// path. Best-effort `update-desktop-database` afterwards: an entry nothing indexes still
-/// works from a file manager, it just won't show up in search straight away.
+/// Write `~/.local/share/applications/punktfunk-<slug>-<tag>.desktop` for this URL and
+/// return the path. Best-effort `update-desktop-database` afterwards: an entry nothing indexes
+/// still works from a file manager, it just won't show up in search straight away.
 fn write_desktop_entry(label: &str, url: &str) -> Result<PathBuf, String> {
     let home = std::env::var("HOME").map_err(|_| "HOME isn't set".to_string())?;
     let dir = PathBuf::from(home).join(".local/share/applications");
     std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    // The URL, not just the label: two hosts can share a name, and the file name was the only
-    // thing telling their shortcuts apart — the second silently replaced the first. The same
-    // host always resolves to the same URL, so re-creating its shortcut still overwrites its own.
+    // The URL, not just the label, names the file: two hosts can share a name. The same host
+    // always resolves to the same URL, so re-creating its shortcut overwrites its own.
     let path = dir.join(format!(
         "punktfunk-{}-{:08x}.desktop",
         file_slug(label),
@@ -87,7 +87,8 @@ fn write_desktop_entry(label: &str, url: &str) -> Result<PathBuf, String> {
          StartupNotify=true\n"
     );
     std::fs::write(&path, entry).map_err(|e| format!("{}: {e}", path.display()))?;
-    // Some desktops only offer a `.desktop` as a launchable icon when it is executable.
+    // Some desktops (GNOME Files, KDE Frameworks 6.18) only offer a `.desktop` outside the
+    // applications dirs as a launchable icon when it is executable.
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;

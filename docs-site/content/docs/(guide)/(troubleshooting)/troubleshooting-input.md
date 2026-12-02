@@ -10,7 +10,7 @@ Fixes for keyboard, mouse, controller and clipboard problems.
 ### My mouse and keyboard are stuck in the stream
 
 The stream captures them on purpose. **Ctrl+Alt+Shift+Q** (**⌃⌥⇧Q** on a Mac) hands them back;
-every client's shortcut is in [Getting your input back](/docs/input#getting-your-input-back).
+every client's shortcut is in [Getting your input back](/docs/shortcuts#getting-your-input-back).
 
 ### My keyboard types the wrong characters (`#` comes out as `\`)
 
@@ -27,13 +27,28 @@ and the host's layout picks the character.
   Game Mode on an older `punktfunk-gamescope` still types US, and the host log warns
   `this build ignores XKB_DEFAULT_*`. [Update](/docs/updating) it.
 
+### The pointer is too fast or too slow
+
+In **Capture (games)** the host treats your mouse as one plugged into it, so the speed is the
+host's mouse setting; [Pointer speed](/docs/input#pointer-speed) lists where each host keeps it.
+In a game, change the game's sensitivity or your mouse's DPI: the game reads the mouse's counts
+and skips the pointer setting, on the host as well.
+
+On a Linux host the log line `asked the compositor whether it reads uinput devices` says
+whether the stream's mouse is in use. Two switches in [`host.env`](/docs/configuration), read
+when the host starts:
+
+- `PUNKTFUNK_MOUSE=0` moves the pointer one pixel a count again, with no acceleration.
+- `PUNKTFUNK_MOUSE=1` uses the mouse on a desktop that reads input devices and answered
+  `reads_uinput=false`. On a headless session it leaves the pointer dead.
+
 ## Controllers
 
 ### A controller is detected but games don't see it (Linux)
 
 The host can't open `/dev/uinput`, where it creates virtual pads. The console's
 **Troubleshooting** page flags it under **Virtual controller support**. Join the `input` group, then
-log out and back in:
+restart the computer:
 
 ```sh
 sudo usermod -aG input "$USER"    # Bazzite: ujust add-user-to-input-group
@@ -42,11 +57,11 @@ sudo usermod -aG input "$USER"    # Bazzite: ujust add-user-to-input-group
 ### The pad works, but arrives as an Xbox 360 controller instead of a Steam Deck
 
 The virtual Steam Deck pad attaches through `vhci_hcd`, and only members of the `punktfunk` group may
-attach it. The console's **Troubleshooting** page names what's missing under **Virtual Steam Deck
-controller**. Usually it's the group:
+attach it. The console's **Troubleshooting** page names what's missing under **USB/IP
+controllers**. Usually it's the group:
 
 ```sh
-sudo usermod -aG punktfunk "$USER"    # then log out and back in
+sudo usermod -aG punktfunk "$USER"    # then restart the computer
 sudo modprobe vhci-hcd                # only if the check says the module isn't loaded
 ```
 
@@ -72,8 +87,8 @@ On a layered or bootc host, install the drop-in yourself:
 Only Steam reads this pad, through its `hidraw` node, so the pad does nothing until Steam can open
 it.
 
-- Windows host: reinstall the gamepad driver from an elevated PowerShell:
-  `punktfunk-host driver install --gamepad`.
+- Windows host: run the Punktfunk installer again with **Controller drivers** on; it reinstalls
+  the gamepad driver.
 - Linux host: no `attached via usbip` in the host log means the pad never attached; fix
   [the Steam Deck pad](#the-pad-works-but-arrives-as-an-xbox-360-controller-instead-of-a-steam-deck)
   first. `attached via usbip` without a later `answering feature GET` means Steam can't open the
@@ -87,14 +102,32 @@ is older than the host gives it an Xbox 360 pad until the driver is reinstalled.
 needs Valve's Bluetooth firmware, which Steam installs over its cable; pair it in your device's
 Bluetooth settings by holding Y while you press the Steam button.
 
+### My controller stopped working at the PC
+
+It is given to a profile, and the PC's desktop doesn't see a controller a profile has. On
+**Profiles**, set **Used by** on its row of **Controllers on this PC** to **This PC**; it
+reconnects once. To play it on that profile's seat instead, start the seat.
+[Give a controller plugged into the PC to a profile](/docs/profiles#give-a-controller-plugged-into-the-pc-to-a-profile)
+has the rest.
+
+### A controller I gave to a profile doesn't work in its games
+
+Check these in order:
+
+- The profile's seat must be running. While it is stopped, nobody can use the controller. Start
+  the seat from the profile's card on **Profiles**.
+- A controller without a serial number is recognised by its USB port. Plug it back into the port
+  it was in when you gave it.
+- Only USB controllers can be given. Bluetooth controllers paired to the PC aren't covered.
+- On Linux, on an older install, reinstall the `punktfunk-seats` package so its udev rule is
+  current. `sudo punktfunk-seats doctor` says when it isn't.
+
 ### A controller plugged into the PC shows up on a seat (Windows)
 
-The PC's host marks every controller plugged into it for the console session, so seats don't
+Punktfunk marks every controller plugged into the PC for the console session, so seats don't
 list it. If a seat still does, the host isn't running on the PC: restart it from the console.
-Two things are Windows, not the mark: Windows.Gaming.Input on a seat lists a plugged-in Xbox
-controller without delivering its input, and a seat's own controller is player 2 in XInput games
-if an Xbox controller was plugged into the PC after the seat's controller appeared, until the
-seat's next connection.
+What Windows does past that mark is under
+[Seats](/docs/windows-seats#a-controller-plugged-into-the-pc-appears-on-a-seat).
 
 ## Clipboard
 

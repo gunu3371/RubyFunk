@@ -26,10 +26,9 @@ import PunktfunkCore
 import VideoToolbox
 
 public enum AV1 {
-    /// True when this device can hardware-decode AV1 (M3-class Macs, A17 Pro-class iPhones,
-    /// current iPads; false on every Apple TV to date). VideoToolbox has no software AV1
-    /// decoder, so this is the advertisement gate: a client must never invite a stream it
-    /// can't decode in real time.
+    /// True when this device can hardware-decode AV1. VideoToolbox has no software AV1 decoder
+    /// (checked on macOS 27), so this is the advertisement gate: a client must never invite a
+    /// stream it can't decode in real time.
     public static let hardwareDecodeSupported: Bool =
         VTIsHardwareDecodeSupported(kCMVideoCodecType_AV1)
 
@@ -283,8 +282,9 @@ public enum AV1 {
     }
 
     /// The temporal unit as the sample, where it lies in its pool slot: only the leading
-    /// temporal delimiter is left out, by offset. Needs every OBU to carry its size field and
-    /// no padding OBU (dropping one would move bytes). nil = repack.
+    /// temporal delimiter is left out, by offset. Needs every OBU to carry its size field, no
+    /// padding OBU (dropping one would move bytes) and the walk to end at the AU's last byte, as
+    /// the repack keeps no torn tail. nil = repack.
     private static func sampleInPlace(
         au: AccessUnit, placed: AccessUnit.InPlace, pool: AccessUnitSlotPool,
         format: CMVideoFormatDescription
@@ -295,7 +295,9 @@ public enum AV1 {
         var skip = 0
         var fits = true
         var kept = 0
+        var end = 0
         forEachOBU(in: au.data) { base, header, payload, type in
+            end = payload.upperBound
             guard base[header.lowerBound] & 0x02 != 0, type != OBUType.padding else {
                 fits = false
                 return false
@@ -311,7 +313,7 @@ public enum AV1 {
             }
             return true
         }
-        guard fits, kept > 0 else { return nil }
+        guard fits, kept > 0, end == placed.count else { return nil }
         return SamplePack.sample(
             in: pool, token: placed.token, offset: placed.offset + skip,
             length: placed.count - skip, ptsNs: au.ptsNs, format: format)
@@ -320,7 +322,7 @@ public enum AV1 {
 
 extension VideoCodec {
     /// Codec-dispatching format-description refresh: the AV1 path keys on an in-band sequence
-    /// header, the NAL codecs on in-band parameter sets — one call site in each pump. PyroWave
+    /// header, the NAL codecs on in-band parameter sets — called from `AUIntake`. PyroWave
     /// has no CoreMedia representation at all (its pump feeds the Metal wavelet decoder raw).
     public func formatDescription(fromKeyframe au: Data) -> CMVideoFormatDescription? {
         switch self {

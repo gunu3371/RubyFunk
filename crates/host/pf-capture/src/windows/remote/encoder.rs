@@ -8,7 +8,8 @@
 //! [`super::au_assembly`].
 
 use std::mem::offset_of;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
@@ -75,7 +76,15 @@ fn hdr_meta_bytes(meta: Option<pf_frame::HdrMeta>) -> [u8; 28] {
     meta.map_or([0; 28], bytemuck::cast)
 }
 
-fn caps_from_wire(w: &encode::EncoderCapsWire) -> EncoderCaps {
+/// Confirmations as a ctl's `(arg0, arg1)`: the newest wire index, then the sixteen before it
+/// shifted over a present bit. `None` is `(0, 0)`. [`au::ack_cell`] packs the same pair.
+fn acked_args(acked: Option<pf_encode_core::Acked>) -> (u32, u32) {
+    acked.map_or((0, 0), |a| (a.last as u32, u32::from(a.mask) << 1 | 1))
+}
+
+/// `frames` is the header's `frames_input`: only a driver that stamps it scaled what it was
+/// asked to. A v9 driver and a capture worker encode the surface at its own size.
+fn caps_from_wire(w: &encode::EncoderCapsWire, frames: bool) -> EncoderCaps {
     EncoderCaps {
         supports_rfi: w.supports_rfi != 0,
         chroma_444: w.chroma_444 != 0,
@@ -83,9 +92,8 @@ fn caps_from_wire(w: &encode::EncoderCapsWire) -> EncoderCaps {
         intra_refresh_recovery: w.intra_refresh_recovery != 0,
         intra_refresh_period: w.intra_refresh_period,
         blends_cursor: w.blends_cursor != 0,
-        // The driver encodes what DWM composes at the monitor's own size.
-        downscales_input: false,
-        crops_input: false,
+        downscales_input: frames,
+        crops_input: frames,
     }
 }
 
@@ -126,32 +134,57 @@ fn au_dump(_target_id: u32) -> Option<AuDump> {
 }
 
 /// NVIDIA's clocks, held up while the proxy lives. Opt-in: without it the card sits in its
-/// idle clocks under a stream.
+/// idle clocks under a stream. The knob is read first, so an open with it off enumerates no
+/// adapter.
 #[cfg(target_os = "windows")]
 fn clock_hold(backend_opened: u32) -> Option<super::clock_boost::ClockBoost> {
-    (backend_opened == encode::backend::NVENC)
+    (backend_opened == encode::backend::NVENC && crate::knobs::Knobs::from_env().nvenc_clock_boost)
         .then(pf_gpu::selected_gpu)
         .flatten()
-        .filter(|_| crate::knobs::Knobs::from_env().nvenc_clock_boost)
         .and_then(|gpu| super::clock_boost::ClockBoost::hold(gpu.info.luid()))
+}
+
+/// A source's poke for the proxy it opened last: the flag that proxy's
+/// [`Encoder::ready_aus`] takes, and the signal of its AU event.
+#[derive(Default)]
+pub(crate) struct Poke {
+    flag: Arc<AtomicBool>,
+    signal: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
+}
+
+impl Poke {
+    /// Raise the flag, then wake the proxy's wait.
+    pub(crate) fn fire(&self) {
+        self.flag.store(true, Ordering::Relaxed);
+        let signal = self.signal.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(signal) = signal.as_ref() {
+            signal();
+        }
+    }
 }
 
 /// Open the far side's encoder for `params` and hand back the stream loop's [`Encoder`]: plant
 /// a section in its process, stamp the header, send `SET_ENCODE`. Structured failure:
 /// [`DriverEncodeOpenError`] when the far side walked the list and none opened, else the
-/// delivery error. There is no fallback.
+/// delivery error. There is no fallback. An open that succeeds takes `poke` over.
+///
+/// The heap holds the session's peak rate, so an IDR after a climb still fits. The framing
+/// rides the request's v10 tail, after the surface size a far side that reads no framing
+/// opens at; caps say whether it framed ([`caps_from_wire`]).
 pub(crate) fn open(
     t: &dyn Transport,
     params: &DriverEncodeParams,
     clocks: Clocks,
+    poke: &Poke,
 ) -> Result<Box<dyn Encoder>> {
     let target_id = t.endpoint().target_id;
-    let heap = au::heap_bytes_for(params.bitrate_kbps, params.fps);
+    let heap = au::heap_bytes_for(params.peak_kbps.max(params.bitrate_kbps), params.fps);
     let Planted {
         memory,
         section: section_v,
         event: event_v,
     } = t.handles().plant(au::section_bytes(heap) as usize)?;
+    let signal = memory.signal();
     // SAFETY: the reader built over this view lives in the proxy beside `memory`, declared
     // ahead of it, so it drops first; every earlier return drops `memory` after the view's
     // last use.
@@ -188,6 +221,9 @@ pub(crate) fn open(
         // The host process carries `host.env`, so its environment is the knob source; the
         // driver reads these instead of WUDFHost's own (machine) environment.
         knobs: pf_encode_core::knobs::dev_override::from_env(),
+        encode_width: params.encode_width,
+        encode_height: params.encode_height,
+        src_rect: params.src_rect,
     };
     let reply = match t.set_encode(&req) {
         Ok(r) => r,
@@ -225,10 +261,17 @@ pub(crate) fn open(
         });
         bail!("AU section header failed its layout gate after SET_ENCODE: {header:?}");
     }
-    let caps = caps_from_wire(&reply.caps);
+    let caps = caps_from_wire(&reply.caps, header.frames_input != 0);
+    let crop = match params.src_rect {
+        [0, 0, 0, 0] => [0, 0, params.width, params.height],
+        rect => rect,
+    };
     tracing::info!(
         target_id = target_id,
         backend = backend_name(reply.backend_opened),
+        size = ?(params.width, params.height),
+        ?crop,
+        encode = ?(params.encode_width, params.encode_height),
         ?caps,
         applied_kbps = reply.applied_bitrate_kbps,
         sdr_fp16 = params.sdr_fp16,
@@ -238,7 +281,9 @@ pub(crate) fn open(
         wire_seq_base = params.wire_seq_base,
         "driver encode: encoder open, AU section adopted"
     );
+    *poke.signal.lock().unwrap_or_else(|e| e.into_inner()) = Some(signal);
     Ok(Box::new(EncoderProxy {
+        poked: poke.flag.clone(),
         au: AuAssembly::new(
             AuReader::new(view, params.wire_seq_base),
             clocks,
@@ -248,12 +293,17 @@ pub(crate) fn open(
         target_id,
         ctl,
         caps,
+        crop,
         applied_bps: u64::from(reply.applied_bitrate_kbps) * 1000,
         retarget_after: 0,
         hdr_meta: params.hdr_meta,
         hdr_meta_retry: None,
         reference_floor: None,
         floor_refused: false,
+        confirmed: None,
+        wave_heals: Some(true),
+        confirmed_refused: false,
+        ack_cells: false,
         wire_chunk: params.wire_chunk_bytes as usize,
         wire_chunk_warned: false,
         opened_at: (clocks.now)(),
@@ -270,14 +320,19 @@ const HDR_META_RETRY: Duration = Duration::from_secs(1);
 /// The stream loop's [`Encoder`] for a driver-encoded session. Nothing is submitted: the
 /// driver encodes what DWM composes, and [`Encoder::ready_aus`] tells the loop how many
 /// access units it owes wire indexes for. Every control call is one synchronous
-/// `ENCODE_CTL`; `set_hdr_meta` only on a change, since the loop repeats it every tick, and
-/// after a refusal no sooner than [`HDR_META_RETRY`].
+/// `ENCODE_CTL`, except the floor and the confirmations once the far side reads them from the
+/// header; `set_hdr_meta` only on a change, since the loop repeats it every tick, and after a
+/// refusal no sooner than [`HDR_META_RETRY`].
 pub struct EncoderProxy {
     au: AuAssembly<'static>,
     section: Box<dyn AuMemory>,
+    /// The source's [`Poke`] flag: set, it ends a [`Encoder::ready_aus`] wait with nothing owed.
+    poked: Arc<AtomicBool>,
     target_id: u32,
     ctl: EncodeCtlSender,
     caps: EncoderCaps,
+    /// The rectangle of each surface `SET_ENCODE` asked for.
+    crop: [u32; 4],
     /// The rate this side last asked for. It stands until the driver has published past
     /// [`Self::retarget_after`], because its stamp until then describes the rate before the ask.
     applied_bps: u64,
@@ -290,6 +345,16 @@ pub struct EncoderProxy {
     reference_floor: Option<pf_encode_core::Acked>,
     /// The driver refused the floor op once: it predates it, and the chain stays.
     floor_refused: bool,
+    /// The confirmations the driver holds; sent only when they change.
+    confirmed: Option<pf_encode_core::Acked>,
+    /// Whether the driver's backend still starts waves; sent only when it changes. `None`
+    /// once the driver refused the op: it predates it, and the wave stays.
+    wave_heals: Option<bool>,
+    /// The driver refused the confirmations op once: it predates it and keeps no anchor.
+    confirmed_refused: bool,
+    /// The far side stamped [`au::AuHeader::reads_ack_cells`]: the floor and the confirmations
+    /// go in the header, with no round trip. Read until it is seen.
+    ack_cells: bool,
     /// Decided at `SET_ENCODE`; a later `set_wire_chunking` that differs is logged once.
     wire_chunk: usize,
     wire_chunk_warned: bool,
@@ -350,8 +415,19 @@ impl EncoderProxy {
         self.au.reader.view().header()
     }
 
+    /// Store `acked` in the header cell at `field` when the far side reads the cells, instead
+    /// of a synchronous ctl on the stream thread. `false` for a far side that predates them.
+    fn store_ack_cell(&mut self, field: usize, acked: Option<pf_encode_core::Acked>) -> bool {
+        let view = self.au.reader.view();
+        self.ack_cells = self.ack_cells || view.reads_ack_cells();
+        if self.ack_cells {
+            view.store_ack_cell(field, au::ack_cell(acked.map(|a| (a.last as u32, a.mask))));
+        }
+        self.ack_cells
+    }
+
     /// `(wire_seq, source_seq)` of the last chunk taken: AU progress against the header's
-    /// `source_seq`, the "encoder wedged" signal (§2.5) the supervisor reads from Phase 4 on.
+    /// `source_seq`.
     #[allow(dead_code)]
     pub fn progress(&self) -> (u32, u32) {
         (self.au.last_wire_seq, self.au.last_source_seq)
@@ -418,7 +494,11 @@ impl Encoder for EncoderProxy {
         if self.floor_refused || acked == self.reference_floor {
             return;
         }
-        let (last, bits) = acked.map_or((0, 0), |a| (a.last as u32, u32::from(a.mask) << 1 | 1));
+        if self.store_ack_cell(offset_of!(au::AuHeader, reference_floor), acked) {
+            self.reference_floor = acked;
+            return;
+        }
+        let (last, bits) = acked_args(acked);
         match self.ctl(encode::ENCODE_CTL_SET_REFERENCE_FLOOR, last, bits, [0; 28]) {
             Ok(()) => self.reference_floor = acked,
             Err(e) => {
@@ -427,6 +507,55 @@ impl Encoder for EncoderProxy {
                     target_id = self.target_id,
                     error = %format!("{e:#}"),
                     "driver encode: this driver takes no reference floor — the chain stays"
+                );
+            }
+        }
+    }
+
+    fn set_wave_heals(&mut self, heals: bool) {
+        if self.wave_heals.is_none_or(|held| held == heals) {
+            return;
+        }
+        let sent = self.ctl(
+            encode::ENCODE_CTL_SET_WAVE_HEALS,
+            u32::from(heals),
+            0,
+            [0; 28],
+        );
+        self.wave_heals = sent.is_ok().then_some(heals);
+        if let Err(e) = sent {
+            tracing::info!(
+                target_id = self.target_id,
+                error = %format!("{e:#}"),
+                "driver encode: this driver keeps its waves — the client asks for its keyframe"
+            );
+        }
+    }
+
+    fn note_confirmed(&mut self, acked: Option<pf_encode_core::Acked>) {
+        // One update per four frames of progress, so the encoder sees the same confirmations
+        // whichever way they travel. The snapshot still holds the kept candidate inside its
+        // sixteen-frame window.
+        let due = match (acked, self.confirmed) {
+            (Some(a), Some(b)) => !(0..4).contains(&(a.last - b.last)),
+            (a, b) => a.is_some() != b.is_some(),
+        };
+        if self.confirmed_refused || !due {
+            return;
+        }
+        if self.store_ack_cell(offset_of!(au::AuHeader, confirmed), acked) {
+            self.confirmed = acked;
+            return;
+        }
+        let (last, bits) = acked_args(acked);
+        match self.ctl(encode::ENCODE_CTL_NOTE_CONFIRMED, last, bits, [0; 28]) {
+            Ok(()) => self.confirmed = acked,
+            Err(e) => {
+                self.confirmed_refused = true;
+                tracing::info!(
+                    target_id = self.target_id,
+                    error = %format!("{e:#}"),
+                    "driver encode: this driver takes no confirmations — a late loss finds no kept anchor"
                 );
             }
         }
@@ -448,6 +577,10 @@ impl Encoder for EncoderProxy {
     fn set_pipelined(&mut self, _on: bool) -> bool {
         // The driver's encode thread retrieves: there is no host-side wait to pipeline.
         false
+    }
+
+    fn set_au_wake(&mut self, _wake: Option<Arc<dyn Fn() + Send + Sync>>) {
+        // `ready_aus` waits on the section's own event.
     }
 
     fn ready_event(&self) -> Option<isize> {
@@ -492,10 +625,13 @@ impl Encoder for EncoderProxy {
         })
     }
 
+    /// Owed access units, waited for until `deadline`. A poke ends the wait with `Some(0)` and
+    /// is taken, so the loop's next tick carries a recovery ask; one that finds AUs waiting
+    /// stays for the wait after them.
     fn ready_aus(&mut self, deadline: Instant) -> Option<usize> {
         loop {
             let n = self.au.reader.ready_aus();
-            if n > 0 {
+            if n > 0 || self.poked.swap(false, Ordering::Relaxed) {
                 return Some(n);
             }
             let left = deadline.saturating_duration_since(Instant::now());
@@ -512,6 +648,8 @@ impl Encoder for EncoderProxy {
             return false;
         }
         self.au.reader.rebase(base);
+        // The fresh encoder starts waves again until told.
+        self.wave_heals = self.wave_heals.map(|_| true);
         true
     }
 
@@ -544,7 +682,7 @@ impl Encoder for EncoderProxy {
     /// The ctl is queued for the driver's encode thread and has no reply, so the ask stands
     /// until that thread has published an access unit past it — only then does the header
     /// stamp describe the new rate. `0` is a driver that predates the stamp, whose declines
-    /// stay invisible as they always were.
+    /// stay invisible.
     fn applied_bitrate_bps(&self) -> Option<u64> {
         let h = self.snapshot();
         if h.applied_bitrate_kbps == 0 || h.published_total <= self.retarget_after {
@@ -573,8 +711,15 @@ impl Encoder for EncoderProxy {
         // The driver owns its input ring.
     }
 
-    fn set_input_crop(&mut self, _rect: [u32; 4]) -> Result<()> {
-        // `crops_input` is false: the host never asks the driver to crop.
+    /// The far side framed at `SET_ENCODE`, so this only checks that `rect` is what the open
+    /// sent. Any other, or a far side that frames nothing, is refused.
+    fn set_input_crop(&mut self, rect: [u32; 4]) -> Result<()> {
+        if !self.caps.crops_input || rect != self.crop {
+            bail!(
+                "driver encode: frame {rect:?}: the encoder frames only {:?}, fixed at open",
+                self.crop
+            );
+        }
         Ok(())
     }
 
@@ -603,7 +748,7 @@ mod tests {
             let (t, far) = fake::transport(EncoderSite::Driver);
             far.lock().unwrap().refuse = Some(refusal);
             let params = fake::params(1920, 1080, false, 0);
-            let err = open(&t, &params, fake::clock::CLOCKS)
+            let err = open(&t, &params, fake::clock::CLOCKS, &Poke::default())
                 .err()
                 .expect("a refused open");
             let far = far.lock().unwrap();
@@ -621,6 +766,44 @@ mod tests {
         }
     }
 
+    /// A framed open keeps the surface's size where a v9 driver reads it and sends the framing
+    /// in the v10 tail. Only a far side that stamps `frames_input` reports that it frames, and
+    /// it takes no crop but the one the open sent.
+    #[test]
+    fn only_a_framing_driver_reports_that_it_frames() {
+        let crop = [0, 120, 3840, 1920];
+        for frames in [false, true] {
+            let (t, far) = fake::transport(EncoderSite::Driver);
+            far.lock().unwrap().frames_input = frames;
+            let params = DriverEncodeParams {
+                encode_width: 1920,
+                encode_height: 960,
+                src_rect: crop,
+                ..fake::params(3840, 2160, false, 0)
+            };
+            let mut enc =
+                open(&t, &params, fake::clock::CLOCKS, &Poke::default()).expect("an encoder");
+            let req = far.lock().unwrap().set_encodes[0];
+            assert_eq!((req.width, req.height), (3840, 2160));
+            assert_eq!((req.encode_width, req.encode_height), (1920, 960));
+            assert_eq!(req.src_rect, crop);
+            let caps = enc.caps();
+            assert_eq!((caps.downscales_input, caps.crops_input), (frames, frames));
+            assert_eq!(enc.set_input_crop(crop).is_ok(), frames);
+            assert!(enc.set_input_crop([0, 0, 3840, 2160]).is_err());
+        }
+        // Unframed, the tail is zero: the request a v9 host sent.
+        let (t, far) = fake::transport(EncoderSite::Driver);
+        let params = fake::params(1920, 1080, false, 0);
+        let _enc = open(&t, &params, fake::clock::CLOCKS, &Poke::default()).expect("an encoder");
+        let req = far.lock().unwrap().set_encodes[0];
+        assert_eq!((req.width, req.height), (1920, 1080));
+        assert_eq!(
+            (req.encode_width, req.encode_height, req.src_rect),
+            (0, 0, [0; 4])
+        );
+    }
+
     /// Every `Encoder` method is written here: this is a proxy, so an inherited default
     /// would mean the driver never hears the call.
     #[test]
@@ -629,5 +812,63 @@ mod tests {
             include_str!("encoder.rs"),
             "impl Encoder for EncoderProxy {",
         );
+    }
+
+    /// The section's heap holds the session's peak rate, not the rate it opens at.
+    #[test]
+    fn the_heap_is_sized_for_the_peak_rate() {
+        let (t, far) = fake::transport(EncoderSite::Driver);
+        let params = DriverEncodeParams {
+            peak_kbps: 200_000,
+            ..fake::params(1920, 1080, false, 0)
+        };
+        let _enc = open(&t, &params, fake::clock::CLOCKS, &Poke::default()).expect("an encoder");
+        let heap = au::heap_bytes_for(200_000, 60);
+        assert!(heap > au::heap_bytes_for(20_000, 60));
+        let req = far.lock().unwrap().set_encodes[0];
+        assert_eq!(req.section_bytes, au::section_bytes(heap));
+    }
+
+    /// A poke ends the loop's access-unit wait at once with nothing owed, and is taken; with
+    /// none the wait runs to its deadline. One that finds an AU waiting stays for the next wait.
+    #[test]
+    fn a_poke_ends_the_access_unit_wait() {
+        let (t, far) = fake::transport(EncoderSite::Driver);
+        let poke = Poke::default();
+        let params = fake::params(1920, 1080, false, 0);
+        let mut enc = open(&t, &params, fake::clock::CLOCKS, &poke).expect("an encoder");
+        let quiet = Duration::from_millis(50);
+        let t0 = Instant::now();
+        assert_eq!(enc.ready_aus(t0 + quiet), Some(0));
+        let unpoked = t0.elapsed();
+        assert!(unpoked >= quiet, "{unpoked:?}");
+        let t0 = Instant::now();
+        let (woke, poked) = std::thread::scope(|s| {
+            let fired = s.spawn(|| {
+                std::thread::sleep(Duration::from_millis(20));
+                let at = Instant::now();
+                poke.fire();
+                at
+            });
+            let woke = enc.ready_aus(t0 + Duration::from_secs(2));
+            let back = Instant::now();
+            (woke, back - fired.join().unwrap())
+        });
+        assert_eq!(woke, Some(0));
+        assert!(poked < Duration::from_millis(500), "{poked:?}");
+        let t0 = Instant::now();
+        assert_eq!(enc.ready_aus(t0 + quiet), Some(0));
+        assert!(t0.elapsed() >= quiet, "the poke was taken");
+        far.lock().unwrap().frame(true);
+        poke.fire();
+        assert_eq!(enc.ready_aus(Instant::now()), Some(1), "the AU first");
+        assert!(enc.poll_chunk().unwrap().is_some());
+        let t0 = Instant::now();
+        assert_eq!(enc.ready_aus(t0 + Duration::from_secs(2)), Some(0));
+        assert!(
+            t0.elapsed() < Duration::from_secs(1),
+            "the poke ended the next wait"
+        );
+        println!("ready_aus: {unpoked:?} unpoked, to its deadline; {poked:?} from a poke");
     }
 }

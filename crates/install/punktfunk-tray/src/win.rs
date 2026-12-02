@@ -16,12 +16,18 @@ use std::os::windows::ffi::OsStrExt;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU8, Ordering};
 use std::sync::{Mutex, OnceLock};
 
+use pf_l10n::tools;
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{
-    CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HWND, LPARAM, LRESULT, WPARAM,
+    CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, HWND, LPARAM, LRESULT,
+    WPARAM,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::Threading::{CreateMutexW, OpenMutexW, SYNCHRONIZATION_ACCESS_RIGHTS};
+use windows::Win32::System::Pipes::WaitNamedPipeW;
+use windows::Win32::System::RemoteDesktop::ProcessIdToSessionId;
+use windows::Win32::System::Threading::{
+    CreateMutexW, OpenMutexW, CREATE_NO_WINDOW, SYNCHRONIZATION_ACCESS_RIGHTS,
+};
 use windows::Win32::UI::HiDpi::GetSystemMetricsForDpi;
 use windows::Win32::UI::Shell::{
     SetCurrentProcessExplicitAppUserModelID, ShellExecuteW, Shell_NotifyIconW, NIF_ICON, NIF_INFO,
@@ -42,7 +48,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use crate::status::{Poller, TrayStatus};
 use crate::win_theme;
 
-/// Enter/Space on the icon: `NIN_SELECT | NINF_KEY`. The windows crate exports only `NIN_SELECT`.
+/// Enter/Space on the icon: `NIN_SELECT | NINF_KEY`. windows 0.62 has no `NIN_KEYSELECT`.
 const NIN_KEYSELECT: u32 = NIN_SELECT | 0x1;
 
 /// Poller thread posts this when status changes. Do not touch UI TLS from that thread.
@@ -62,6 +68,7 @@ const IDM_LOGS: usize = 0x0105;
 const IDM_EXIT: usize = 0x0106;
 const IDM_PAIRING: usize = 0x0107;
 const IDM_DISPLAYS: usize = 0x0108;
+const IDM_UPDATE: usize = 0x0109;
 
 /// Resource ordinals from `build.rs`.
 fn icon_ordinal(status: &TrayStatus) -> u16 {
@@ -134,7 +141,7 @@ fn log(msg: &str) {
 ///
 /// The name being taken is the answer, however it is taken. `CreateMutexW` asks for full access,
 /// which a mutex created at a higher integrity level (or by another user in this session) refuses
-/// with `ERROR_ACCESS_DENIED` — reading that as "no tray" is what put two icons in one session.
+/// with `ERROR_ACCESS_DENIED` — reading that as "no tray" would put two icons in one session.
 /// `SYNCHRONIZE` is allowed up, so the open below still sees it. The handle is deliberately
 /// leaked: it holds the name for this process's life. `punktfunk-host`'s `windows/tray.rs`
 /// opens the same name — keep the two literals in step.
@@ -354,8 +361,8 @@ fn update_icon(hwnd: HWND, add: bool) -> bool {
     }
 }
 
-/// Toast on the idle → streaming edge. Windows 11 renders `NIF_INFO` as a native toast
-/// under the AUMID; a plain exe does not need WinRT. UI thread, on `WMAPP_STATUS`.
+/// Toast on the idle → streaming edge. Windows 11 shows `NIF_INFO` as a banner notification;
+/// a plain exe needs no WinRT. UI thread, on `WMAPP_STATUS`.
 fn notify_on_connect(hwnd: HWND) {
     let status = app().status().clone();
     let now: u8 = if status.is_streaming() { 2 } else { 1 };
@@ -367,15 +374,12 @@ fn notify_on_connect(hwnd: HWND) {
         TrayStatus::Running(s) => (
             // Trust-store name, else the client's Hello name; missing → generic title.
             match &s.client_name {
-                Some(name) => format!("{name} connected"),
-                None => "Client connected".to_string(),
+                Some(name) => tools::tray_toast_connected(name),
+                None => tools::tray_toast_client_connected().to_string(),
             },
             match &s.session {
-                Some(sess) => format!(
-                    "Streaming {}×{} @ {} fps",
-                    sess.width, sess.height, sess.fps
-                ),
-                None => "A client is streaming from this host".to_string(),
+                Some(sess) => tools::tray_toast_streaming_mode(sess.width, sess.height, sess.fps),
+                None => tools::tray_toast_streaming().to_string(),
             },
         ),
         _ => return, // is_streaming() implies Running
@@ -457,7 +461,7 @@ fn show_menu(hwnd: HWND) {
         if status.pairing_attention() {
             add(
                 IDM_PAIRING,
-                "Approve pairing request…",
+                tools::tray_approve_pairing(),
                 false,
                 Some(win_theme::GLYPH_APPROVE),
             );
@@ -465,24 +469,32 @@ fn show_menu(hwnd: HWND) {
         if let Some(label) = status.release_label() {
             add(IDM_DISPLAYS, &label, false, Some(win_theme::GLYPH_DISPLAY));
         }
+        if let Some(label) = status.update_label() {
+            add(IDM_UPDATE, &label, false, Some(win_theme::GLYPH_DOWNLOAD));
+        }
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
         // Shield = this item opens a UAC prompt (`punktfunk-host.exe service …`).
         if can_control {
             if status.can_start() {
                 add(
                     IDM_START,
-                    "Start host",
+                    tools::tray_start_host(),
                     false,
                     Some(win_theme::GLYPH_SHIELD),
                 );
             }
             if running {
-                add(IDM_STOP, "Stop host", false, Some(win_theme::GLYPH_SHIELD));
+                add(
+                    IDM_STOP,
+                    tools::tray_stop_host(),
+                    false,
+                    Some(win_theme::GLYPH_SHIELD),
+                );
             }
             if status.can_restart() {
                 add(
                     IDM_RESTART,
-                    crate::status::RESTART_LABEL,
+                    crate::status::restart_label(),
                     false,
                     Some(win_theme::GLYPH_SHIELD),
                 );
@@ -490,7 +502,7 @@ fn show_menu(hwnd: HWND) {
         }
         add(
             IDM_LOGS,
-            "Open logs folder",
+            tools::tray_open_logs(),
             false,
             Some(win_theme::GLYPH_FOLDER),
         );
@@ -499,12 +511,17 @@ fn show_menu(hwnd: HWND) {
         if can_control && running {
             add(
                 IDM_EXIT,
-                "Stop host and exit tray",
+                tools::tray_stop_and_exit(),
                 false,
                 Some(win_theme::GLYPH_SHIELD),
             );
         } else {
-            add(IDM_EXIT, "Exit tray", false, Some(win_theme::GLYPH_POWER));
+            add(
+                IDM_EXIT,
+                tools::tray_exit(),
+                false,
+                Some(win_theme::GLYPH_POWER),
+            );
         }
 
         let mut pt = Default::default();
@@ -574,6 +591,40 @@ fn start_host_if_down(hwnd: HWND) {
     }
 }
 
+/// Whether this desktop is a seat's: its host serves this session's person pipe
+/// (`punktfunk-host`'s `windows/person_pipe.rs`). A busy pipe still exists.
+fn on_seat() -> bool {
+    let mut session = 0u32;
+    // SAFETY: this process's own id and a live out-param.
+    if unsafe { ProcessIdToSessionId(std::process::id(), &mut session) }.is_err() {
+        return false;
+    }
+    let name = to_wide(&format!(r"\\.\pipe\punktfunk-person-{session}"));
+    // SAFETY: a NUL-terminated name that outlives the call.
+    if unsafe { WaitNamedPipeW(PCWSTR(name.as_ptr()), 1) }.as_bool() {
+        return true;
+    }
+    // SAFETY: read on this thread right after the call that set it.
+    let why = unsafe { GetLastError() };
+    why != ERROR_FILE_NOT_FOUND
+}
+
+/// The console; on a seat the person's own Punktfunk, which `ctl console-url --open` opens.
+fn open_console(hwnd: HWND) {
+    if let Some(exe) = app().host_exe.as_ref().filter(|_| on_seat()) {
+        use std::os::windows::process::CommandExt;
+        let spawned = std::process::Command::new(exe)
+            .args(["ctl", "console-url", "--open"])
+            .creation_flags(CREATE_NO_WINDOW.0)
+            .spawn();
+        match spawned {
+            Ok(_) => return,
+            Err(e) => log(&format!("person console did not start: {e}")),
+        }
+    }
+    open_web_console(hwnd, "");
+}
+
 /// Open the web console at `path` (`""` = dashboard).
 fn open_web_console(hwnd: HWND, path: &str) {
     // `127.0.0.1`, not `localhost`: the console binds IPv4 only (`PUNKTFUNK_UI_BIND`) and Windows
@@ -627,7 +678,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                 WM_CONTEXTMENU => show_menu(hwnd),
                 x if x == NIN_SELECT || x == NIN_KEYSELECT => {
                     if app.web_console.load(Ordering::SeqCst) {
-                        open_web_console(hwnd, "");
+                        open_console(hwnd);
                     } else {
                         show_menu(hwnd);
                     }
@@ -638,9 +689,10 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
         }
         WM_COMMAND => {
             match (wparam.0) & 0xffff {
-                IDM_OPEN_WEB => open_web_console(hwnd, ""),
+                IDM_OPEN_WEB => open_console(hwnd),
                 IDM_PAIRING => open_web_console(hwnd, "pairing"),
                 IDM_DISPLAYS => open_web_console(hwnd, "displays"),
+                IDM_UPDATE => open_web_console(hwnd, crate::status::UPDATE_PAGE),
                 IDM_START => {
                     let _ = elevate_service(hwnd, "start");
                 }

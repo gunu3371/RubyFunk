@@ -1,23 +1,28 @@
 import Section from "@unom/ui/section";
 import { toast } from "@unom/ui/toast";
 import { Globe, Languages, LogOut, PanelLeft, UserRound } from "lucide-react";
+import { motion } from "motion/react";
 import type { FC } from "react";
 import { pluginIcon, uiPlugins, usePlugins } from "@/api/plugins";
 import { useUiConfig } from "@/api/uiConfig";
+import { ROW, ROW_GAP, staggerProps } from "@/components/stagger";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Label } from "@/components/ui/label";
 import { changeLocale, type Locale, locales, useLocale } from "@/lib/i18n";
+import { languageName } from "@/lib/language-name";
 import { pluginPin, togglePin, usePins } from "@/lib/nav";
+import { usePerson } from "@/lib/person";
 import { m } from "@/paraglide/messages";
 import { AppearanceCard } from "./Appearance";
 
 // Settings owns the console's own preferences — the locale, the sidebar pins, and the way
 // out. Everything here is per browser (design/web-console-overhaul.md D8); nothing reaches
-// the host.
+// the host. A person's own console keeps the language and the look: its way out is in the frame.
 export const SectionSettings: FC = () => {
 	const current = useLocale();
+	const person = usePerson();
 
 	const onLogout = async () => {
 		try {
@@ -35,7 +40,9 @@ export const SectionSettings: FC = () => {
 	return (
 		<Section maxWidth={false}>
 			<div className="flex flex-col gap-card">
-				<h1 className="text-2xl font-semibold">{m.settings_title()}</h1>
+				<motion.h1 variants={ROW} className="text-2xl font-semibold">
+					{m.settings_title()}
+				</motion.h1>
 
 				<Card className="max-w-lg">
 					<CardHeader>
@@ -44,16 +51,16 @@ export const SectionSettings: FC = () => {
 							{m.settings_language()}
 						</CardTitle>
 					</CardHeader>
-					<CardContent className="flex gap-2">
+					<CardContent className="flex flex-wrap gap-2">
 						{locales.map((l: Locale) => (
 							<Button
 								key={l}
 								variant={l === current ? "default" : "outline"}
 								size="sm"
-								className="uppercase"
+								lang={l}
 								onClick={() => changeLocale(l)}
 							>
-								{l}
+								{languageName(l)}
 							</Button>
 						))}
 					</CardContent>
@@ -61,24 +68,26 @@ export const SectionSettings: FC = () => {
 
 				<AppearanceCard />
 
-				<ReachCard />
+				{!person && <ReachCard />}
 
-				<NavigationCard />
+				{!person && <NavigationCard />}
 
-				<Card className="max-w-lg">
-					<CardHeader>
-						<CardTitle className="flex items-center gap-2">
-							<UserRound className="size-4" />
-							{m.settings_account()}
-						</CardTitle>
-					</CardHeader>
-					<CardContent>
-						<Button variant="outline" onClick={onLogout}>
-							<LogOut className="size-4" />
-							{m.action_logout()}
-						</Button>
-					</CardContent>
-				</Card>
+				{!person && (
+					<Card className="max-w-lg">
+						<CardHeader>
+							<CardTitle className="flex items-center gap-2">
+								<UserRound className="size-4" />
+								{m.settings_account()}
+							</CardTitle>
+						</CardHeader>
+						<CardContent>
+							<Button variant="outline" onClick={onLogout}>
+								<LogOut className="size-4" />
+								{m.action_logout()}
+							</Button>
+						</CardContent>
+					</Card>
+				)}
 			</div>
 		</Section>
 	);
@@ -125,7 +134,11 @@ const NavigationCard: FC = () => {
 	const plugins = uiPlugins(data);
 	if (plugins.length === 0) return null;
 	const row = (id: string, title: string, Icon: typeof LogOut) => (
-		<li key={id} className="flex items-center gap-3 py-1.5">
+		<motion.li
+			key={id}
+			variants={ROW}
+			className="flex items-center gap-3 py-1.5"
+		>
 			<Checkbox
 				id={`pin-${id}`}
 				checked={pins.includes(id)}
@@ -135,7 +148,7 @@ const NavigationCard: FC = () => {
 			<Label htmlFor={`pin-${id}`} className="font-normal">
 				{title}
 			</Label>
-		</li>
+		</motion.li>
 	);
 	return (
 		<Card className="max-w-lg">
@@ -149,11 +162,11 @@ const NavigationCard: FC = () => {
 				<p className="text-sm text-muted-foreground">
 					{m.settings_navigation_help()}
 				</p>
-				<ul>
+				<motion.ul {...staggerProps(ROW_GAP)}>
 					{plugins.map((p) =>
 						row(pluginPin(p.id), p.title, pluginIcon(p.ui?.icon)),
 					)}
-				</ul>
+				</motion.ul>
 			</CardContent>
 		</Card>
 	);

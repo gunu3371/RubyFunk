@@ -9,6 +9,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
+import org.json.JSONArray
 import org.json.JSONObject
 
 /**
@@ -48,27 +49,32 @@ internal class ConsoleState {
     /** "Save launcher file" (title, url): the activity owns the save dialog. */
     var onSaveLauncherFile: ((String, String) -> Unit)? = null
 
+    /** "Save launcher files" (file name, link) for a whole shelf: the activity owns the folder picker. */
+    var onSaveLauncherFiles: ((List<Pair<String, String>>) -> Unit)? = null
+
     /** The connect in flight, if any — cancelable through `OverlayAction::CancelConnect`. */
     var dial: HostServices.Ticket? = null
 
     /**
      * The connected session the console's launch hold is still standing in front of.
      *
-     * Handed to the app on `ShowStream`, dropped on a cancel. Null whenever the console is not
-     * holding one — a desktop-session connect, or a launch the shell decided not to hold (a
-     * launcher tile, which the host never tracks).
+     * Handed to the app on `ShowStream`, dropped on a cancel. Null whenever the shell holds no
+     * launch — a desktop-session connect or a launcher tile.
      */
     var pendingSession: ActiveSession? = null
-
-    /** Whether the launch just dialled is one the shell will hold: a game, not a launcher. */
-    var holdsLaunch = false
 
     /** The driving pad's reading while the console's input test is on (`ConsoleCmd::PadTest`). */
     var padTest: PadTestReading? = null
 
-    /** A link that arrived before the first identity load ended; replayed once it has. */
-    var parkedLink: String? = null
+    /** The link [SkiaConsole.ensure] routed: [SkiaConsole.handleDeepLink] skips it once. */
+    var entryLink: String? = null
 
     /** The last `FetchLibrary`'s host and `req`. A refetch this shell starts answers under it. */
     var libraryReq: Pair<String, JSONObject>? = null
+
+    /** Command batches the console raised before the first identity load ended; null once it has. */
+    var heldCmds: MutableList<JSONArray>? = mutableListOf()
+
+    /** This device's code has reached the console. */
+    var codeSent = false
 }

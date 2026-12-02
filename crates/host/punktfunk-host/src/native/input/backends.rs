@@ -14,9 +14,12 @@ mod os;
 #[cfg(target_os = "windows")]
 #[path = "windows.rs"]
 mod os;
-#[cfg(not(any(target_os = "linux", target_os = "windows")))]
+#[cfg(target_os = "macos")]
+#[path = "macos.rs"]
+mod os;
+#[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
 mod os {
-    /// Off Linux and Windows a pad is Xbox360 or nothing.
+    /// Elsewhere a pad is Xbox360 or nothing.
     pub(super) const MANAGERS: &[super::ManagerRow] = &[];
 }
 
@@ -31,6 +34,8 @@ trait PadManager {
         hidout: &mut dyn FnMut(HidOutput),
     );
     fn heartbeat(&mut self, max_gap: std::time::Duration);
+    /// A refresh of OS-slot pad `pad` that changed nothing: proof its client is alive.
+    fn heard(&mut self, _pad: usize) {}
 }
 
 impl<B: PadProto> PadManager for UhidManager<B> {
@@ -49,6 +54,9 @@ impl<B: PadProto> PadManager for UhidManager<B> {
     }
     fn heartbeat(&mut self, max_gap: std::time::Duration) {
         UhidManager::heartbeat(self, max_gap);
+    }
+    fn heard(&mut self, pad: usize) {
+        UhidManager::heard(self, pad);
     }
 }
 
@@ -69,15 +77,26 @@ impl PadManager for crate::inject::gamepad::GamepadManager {
     fn heartbeat(&mut self, _max_gap: std::time::Duration) {}
 }
 
-/// A manager's constructor. `None` = this host builds no device of that kind, and the caller's
-/// Xbox360 default takes it.
-type Build = fn() -> Option<Box<dyn PadManager>>;
+/// A manager's constructor, given whether the session may not move the pointer. `None` = this
+/// host builds no device of that kind, and the caller's Xbox360 default takes it.
+type Build = fn(bool) -> Option<Box<dyn PadManager>>;
+
+/// Kinds whose Linux device has a touchpad libinput takes as a pointer unless the pad is marked
+/// gamepad-only.
+const POINTER_KINDS: [GamepadPref; 3] = [
+    GamepadPref::DualSense,
+    GamepadPref::DualSenseEdge,
+    GamepadPref::DualShock4,
+];
 
 /// One row of an OS's manager table: the kind, and its manager's constructor.
 type ManagerRow = (GamepadPref, Build);
 
 /// A table constructor's manager.
-#[cfg_attr(not(any(target_os = "linux", target_os = "windows")), allow(dead_code))]
+#[cfg_attr(
+    not(any(target_os = "linux", target_os = "windows", target_os = "macos")),
+    allow(dead_code)
+)]
 fn boxed<M: PadManager + 'static>(m: M) -> Option<Box<dyn PadManager>> {
     Some(Box::new(m))
 }
@@ -85,17 +104,36 @@ fn boxed<M: PadManager + 'static>(m: M) -> Option<Box<dyn PadManager>> {
 /// The managers of [`os::MANAGERS`], in its order; `None` until the kind's first event.
 pub(super) struct PadBackends {
     built: Vec<Option<Box<dyn PadManager>>>,
+    /// The session may not move the pointer: managers built now mark their pads.
+    gamepad_only: bool,
 }
 
 impl Default for PadBackends {
     fn default() -> PadBackends {
         PadBackends {
             built: os::MANAGERS.iter().map(|_| None).collect(),
+            gamepad_only: false,
         }
     }
 }
 
 impl PadBackends {
+    /// Follows whether the session may move the pointer: its pointer grant, and whose desk it
+    /// is. On Linux, each [`POINTER_KINDS`] manager built under the other answer is dropped, and
+    /// its pads come back on their next frame: marked once the pointer goes, plain once it
+    /// returns, so the touchpad moves the pointer again. No other OS marks a pad, and none
+    /// loses one here.
+    pub(super) fn set_gamepad_only(&mut self, gamepad_only: bool) {
+        if cfg!(target_os = "linux") && gamepad_only != self.gamepad_only {
+            for (built, (kind, _)) in self.built.iter_mut().zip(os::MANAGERS) {
+                if POINTER_KINDS.contains(kind) {
+                    *built = None;
+                }
+            }
+        }
+        self.gamepad_only = gamepad_only;
+    }
+
     /// The manager `kind` routes to, `None` until built, and its constructor. `None` = no
     /// backend of this kind here.
     fn manager_for(
@@ -106,14 +144,16 @@ impl PadBackends {
         Some((&mut self.built[i], os::MANAGERS[i].1))
     }
 
-    /// Route a pad event to the manager for `kind`, building it on first use. `false` = no
-    /// backend of this kind here; the caller's Xbox360 default takes it.
+    /// Route a pad event to the manager for `kind`, building it on first use, marked when the
+    /// session may not move the pointer. `false` = no backend of this kind here; the caller's
+    /// Xbox360 default takes it.
     pub(super) fn route_handle(&mut self, kind: GamepadPref, ev: &GamepadEvent) -> bool {
+        let gamepad_only = self.gamepad_only;
         let Some((slot, build)) = self.manager_for(kind) else {
             return false;
         };
         if slot.is_none() {
-            *slot = build();
+            *slot = build(gamepad_only);
         }
         let Some(m) = slot else {
             return false;
@@ -132,6 +172,14 @@ impl PadBackends {
         }
         if let Some((Some(m), _)) = self.manager_for(kind) {
             m.apply_rich(rich);
+        }
+    }
+
+    /// An unchanged refresh of OS-slot pad `slot`, for the manager of `kind`. No device yet or
+    /// no backend of this kind: nothing to keep alive.
+    pub(super) fn heard(&mut self, kind: GamepadPref, slot: u8) {
+        if let Some((Some(m), _)) = self.manager_for(kind) {
+            m.heard(usize::from(slot));
         }
     }
 

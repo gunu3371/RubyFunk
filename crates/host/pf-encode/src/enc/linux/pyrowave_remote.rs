@@ -27,7 +27,6 @@ use std::collections::{HashSet, VecDeque};
 use std::fs::File;
 use std::io;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
-use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::process::Child;
 use std::time::Duration;
@@ -53,14 +52,17 @@ struct Params {
     hdr: bool,
     /// The knobs the session opened with; a respawn and the fallback reuse them.
     knobs: Knobs,
+    /// The host's crop ([`Encoder::set_input_crop`]) once taken; a respawn and the fallback
+    /// replay it.
+    crop: Option<[u32; 4]>,
 }
 
 enum Fail {
     /// Transport broke. Surfaces as `submit` `Err` so the host rebuild path runs;
     /// [`RemotePyroWave::reset`] is the one respawn.
     Dead(anyhow::Error),
-    /// Worker alive, this frame refused. Pin in-process: the raw-dmabuf degrade latch is a host
-    /// process-wide static, and an import failure noted inside the worker dies with it.
+    /// Worker alive, this frame refused: pin in-process. A refusal marked `capture_rebuild` has
+    /// already fed the capture's raw-dmabuf latch here in the host.
     Encode(String),
 }
 
@@ -216,8 +218,7 @@ impl Link {
                         "AU length {len} outside the return buffer ({cap} bytes)"
                     )));
                 }
-                let mut data = vec![0u8; len];
-                au_buf.read_exact_at(&mut data, 0).map_err(|e| {
+                let data = read_au(au_buf, len).map_err(|e| {
                     Fail::Dead(anyhow::Error::from(e).context("read the AU return buffer"))
                 })?;
                 tracing::trace!(len, encode_us, "pyrowave: AU from the encode worker");
@@ -247,15 +248,34 @@ impl Link {
     }
 }
 
-/// Dmabuf identity across frames: its inode, the key the zerocopy importer uses too.
 /// Whether an AU length the worker reports can be read out of its return buffer. An honest
 /// worker never returns an empty AU.
 fn au_len_in_buffer(len: usize, buffer: u64) -> bool {
     len != 0 && len as u64 <= buffer
 }
 
+/// Dmabuf identity across frames: its inode, the key the zerocopy importer uses too.
 fn dmabuf_key(fd: BorrowedFd) -> io::Result<u64> {
     Ok(pf_zerocopy::fd_identity(fd)?.1)
+}
+
+/// The first `len` bytes of `file`, in a buffer from [`crate::au_pool`]: a reused buffer is
+/// zero-filled only where it grows. The read is positioned: the worker holds the same open
+/// file, so a cursor read would move its offset too. A file shorter than `len` is an
+/// `UnexpectedEof`.
+fn read_au(file: &File, len: usize) -> io::Result<Vec<u8>> {
+    let mut data = crate::au_pool::take();
+    data.resize(len, 0);
+    let mut filled = 0;
+    while filled < len {
+        match rustix::io::pread(file, &mut data[filled..], filled as u64) {
+            Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
+            Ok(n) => filled += n,
+            Err(rustix::io::Errno::INTR) => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(data)
 }
 
 #[derive(Debug)]
@@ -350,6 +370,9 @@ fn handshake(mut link: Link, p: &Params, bitrate_bps: u64) -> Result<Handshake> 
                     // 4:4:4 open and fires a spurious "chroma disagrees with Welcome" warn.
                     blends_cursor,
                     chroma_444: chroma444,
+                    // A worker of this protocol takes `SetInputCrop`; the fallback replays it.
+                    downscales_input: true,
+                    crops_input: true,
                     ..EncoderCaps::default()
                 },
                 priority,
@@ -386,6 +409,7 @@ pub(crate) fn open_preferring_worker(
         bit_depth,
         hdr,
         knobs: knobs.clone(),
+        crop: None,
     };
     let inline = || -> Result<Box<dyn Encoder>> {
         super::pyrowave::PyroWaveEncoder::open(
@@ -421,9 +445,15 @@ pub(crate) fn open_preferring_worker(
     let hs = match spawn_link(&path, &params, bitrate_bps) {
         Ok(hs) => hs,
         Err(e) => {
+            // A group the account joined while logged in counts only from its next login.
+            let denied = e.chain().any(|c| {
+                c.downcast_ref::<std::io::Error>()
+                    .is_some_and(|io| io.kind() == std::io::ErrorKind::PermissionDenied)
+            });
             tracing::warn!(
                 worker = %path.display(),
                 error = %format!("{e:#}"),
+                next_login_may_fix = denied,
                 "pyrowave: the encode worker did not come up — encoding in-process at default \
                  GPU priority"
             );
@@ -442,10 +472,8 @@ pub(crate) fn open_preferring_worker(
             device = %hs.device,
             worker = %path.display(),
             "pyrowave: every global queue priority class was refused — encoding at default \
-             priority. The GPU-preemption lever is INERT without CAP_SYS_NICE on the encode \
-             WORKER binary (never on punktfunk-host — a capability there makes the host \
-             unidentifiable to KWin and kills desktop streaming); PYROWAVE_QUEUE_PRIORITY=off \
-             silences this"
+             priority; the encode worker needs CAP_SYS_NICE, and punktfunk-host must not carry \
+             it (KWin stops identifying the host); PYROWAVE_QUEUE_PRIORITY=off silences this"
         ),
         PriorityOutcome::NotRequested => tracing::info!(
             device = %hs.device,
@@ -487,7 +515,7 @@ pub(crate) struct RemotePyroWave {
     /// leftovers from the fallback, which [`Self::poll_whole`] drains first.
     pending: VecDeque<EncodedFrame>,
     /// One respawn per session. After that, in-process: a worker that dies twice will keep dying,
-    /// and burning the host's five-reset budget on it costs the session.
+    /// and burning the host's reset budget (`MAX_ENCODER_RESETS`) on it costs the session.
     respawn_used: bool,
 }
 
@@ -524,6 +552,10 @@ impl RemotePyroWave {
             // parameter above.)
             if let Some(shard) = self.stream.wire_chunk {
                 e.set_wire_chunking(shard);
+            }
+            // The crop decides which picture a capture-sized frame becomes.
+            if let Some(rect) = self.params.crop {
+                e.set_input_crop(rect)?;
             }
             self.inline = Some(e);
         }
@@ -582,8 +614,8 @@ impl Encoder for RemotePyroWave {
                     return Err(e.context("pyrowave encode worker"));
                 }
                 Err(Fail::Encode(message)) => {
-                    // Worker alive but refused this frame. Re-run in-process: the recovery
-                    // machinery (raw-dmabuf degrade latch is a host-process static) lives here.
+                    // Worker alive but refused this frame. Re-run it in-process; an import
+                    // refusal already fed the capture's latch through `capture_rebuild`.
                     self.pin_inline(&format!("the worker failed a frame: {message}"));
                 }
             }
@@ -630,9 +662,21 @@ impl Encoder for RemotePyroWave {
         // Intra-only: no frame references another.
     }
 
+    fn note_confirmed(&mut self, _acked: Option<crate::Acked>) {
+        // Intra-only: no reference to keep.
+    }
+
+    fn set_wave_heals(&mut self, _heals: bool) {
+        // Intra-only: every frame is a whole picture, so no wave ever starts.
+    }
+
     fn set_pipelined(&mut self, _on: bool) -> bool {
         // Encode is synchronous; no pipelined-retrieve mode.
         false
+    }
+
+    fn set_au_wake(&mut self, _wake: Option<std::sync::Arc<dyn Fn() + Send + Sync>>) {
+        // Synchronous: no AU finishes off the loop.
     }
 
     fn poll(&mut self) -> Result<Option<EncodedFrame>> {
@@ -696,12 +740,20 @@ impl Encoder for RemotePyroWave {
                         // Same replay the in-process fallback does: the boundary changes AU bytes.
                         self.set_wire_chunking(shard);
                     }
-                    tracing::info!(
-                        worker = %self.worker_path.display(),
-                        priority = ?hs.priority,
-                        "pyrowave: respawned the encode worker after a mid-session death"
-                    );
-                    return true;
+                    // A worker without the crop would refuse every capture-sized frame.
+                    match self.params.crop.map(|r| self.set_input_crop(r)) {
+                        Some(Err(e)) => self.pin_inline(&format!(
+                            "the respawned worker did not take the crop: {e:#}"
+                        )),
+                        _ => {
+                            tracing::info!(
+                                worker = %self.worker_path.display(),
+                                priority = ?hs.priority,
+                                "pyrowave: respawned the encode worker after a mid-session death"
+                            );
+                            return true;
+                        }
+                    }
                 }
                 Err(e) => tracing::warn!(
                     worker = %self.worker_path.display(),
@@ -819,8 +871,28 @@ impl Encoder for RemotePyroWave {
         // capturer's ring depth constrains nothing here.
     }
 
-    fn set_input_crop(&mut self, _rect: [u32; 4]) -> Result<()> {
-        // `crops_input` is false: the host never asks a worker to crop.
+    fn set_input_crop(&mut self, rect: [u32; 4]) -> Result<()> {
+        if let Some(link) = self.link.as_mut() {
+            match link.request(&ToWorker::SetInputCrop { rect }, &[]) {
+                Ok(FromWorker::Ack { ok: true }) => {}
+                Ok(FromWorker::EncodeErr { message, .. }) => {
+                    bail!("pyrowave encode worker: {message}")
+                }
+                // One request, one reply: a link out of step would answer the next frame.
+                Ok(other) => {
+                    self.link = None;
+                    bail!("unexpected encode worker reply to the crop: {other:?}")
+                }
+                Err(e) => {
+                    self.link = None;
+                    return Err(e.context("pyrowave encode worker"));
+                }
+            }
+        }
+        if let Some(e) = self.inline.as_mut() {
+            e.set_input_crop(rect)?;
+        }
+        self.params.crop = Some(rect);
         Ok(())
     }
 
@@ -847,8 +919,26 @@ mod tests {
         assert!(!au_len_in_buffer(0, 1 << 20));
         assert!(!au_len_in_buffer((1 << 20) + 1, 1 << 20));
     }
+    use std::io::Seek;
     use std::os::fd::AsFd;
+    use std::os::unix::fs::FileExt;
     use std::sync::Arc;
+
+    /// The AU is the file's first `len` bytes, read without moving the shared cursor: a longer
+    /// file (the last AU was bigger) loses its tail, and a shorter one is an error, never a
+    /// zero-padded AU.
+    #[test]
+    fn read_au_returns_the_prefix_and_refuses_a_short_file() {
+        let mut f = File::from(memfd());
+        let au: Vec<u8> = (0..1_500_000u32).map(|i| (i * 7 + i / 251) as u8).collect();
+        f.write_all_at(&au, 0).unwrap();
+        assert_eq!(read_au(&f, au.len()).unwrap(), au);
+        assert_eq!(read_au(&f, 1000).unwrap(), au[..1000]);
+        assert_eq!(read_au(&f, 1).unwrap(), au[..1]);
+        let err = read_au(&f, au.len() + 1).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+        assert_eq!(f.stream_position().unwrap(), 0);
+    }
 
     fn params() -> Params {
         Params {
@@ -859,6 +949,7 @@ mod tests {
             bit_depth: 8,
             hdr: false,
             knobs: Knobs::from_env(),
+            crop: None,
         }
     }
 
@@ -993,7 +1084,7 @@ mod tests {
 
     /// Ladder rung: a dead worker gets one respawn from `reset`, then the session is in-process.
     /// Driven with a dead socket and `/bin/false` so the respawn attempt is real and fails. A
-    /// proxy that retried every `reset` would burn the host's five-reset recovery budget.
+    /// proxy that retried every `reset` would burn the host's reset budget (`MAX_ENCODER_RESETS`).
     #[test]
     fn reset_respawns_the_worker_at_most_once() {
         let (host, peer) = ipc::socketpair_seqpacket().unwrap();
@@ -1039,6 +1130,7 @@ mod tests {
                 bit_depth: 8,
                 hdr: false,
                 knobs: Knobs::from_env(),
+                crop: None,
             },
             bitrate_bps: 5_000_000,
             worker_path: PathBuf::from("/usr/bin/punktfunk-encode-worker"),
@@ -1292,6 +1384,57 @@ mod tests {
         }
         assert!(rebuild.load(std::sync::atomic::Ordering::Relaxed));
         server.join().unwrap();
+    }
+
+    /// The crop crosses to the worker and is kept for a respawn and the fallback. A worker that
+    /// declines one fails the call, so the host reopens at the source's size.
+    #[test]
+    fn the_crop_crosses_to_the_worker_and_a_refusal_fails_the_call() {
+        let (host, peer) = ipc::socketpair_seqpacket().unwrap();
+        let server = std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let mut asked = Vec::new();
+            for reply in [
+                FromWorker::Ack { ok: true },
+                FromWorker::EncodeErr {
+                    message: "a 64x64 crop would upscale".into(),
+                    capture_rebuild: false,
+                },
+            ] {
+                let (msg, _) =
+                    worker::recv_eintr::<ToWorker>(peer.as_fd(), &mut buf, None).unwrap();
+                asked.push(msg);
+                worker::send_eintr(peer.as_fd(), &reply, &[]).unwrap();
+            }
+            asked
+        });
+        let mut proxy = RemotePyroWave {
+            link: Some(mock_link(host, File::from(memfd()))),
+            inline: None,
+            params: params(),
+            bitrate_bps: 40_000_000,
+            worker_path: PathBuf::from("/usr/bin/punktfunk-encode-worker"),
+            caps: EncoderCaps::default(),
+            stream: AuStream::default(),
+            pending: VecDeque::new(),
+            respawn_used: false,
+        };
+        let (taken, refused) = ([0, 0, 3840, 2160], [0, 0, 64, 64]);
+        proxy
+            .set_input_crop(taken)
+            .expect("the worker took the crop");
+        let err = proxy.set_input_crop(refused).unwrap_err();
+        assert!(format!("{err:#}").contains("upscale"), "{err:#}");
+        assert_eq!(
+            proxy.params.crop,
+            Some(taken),
+            "only a taken crop is replayed"
+        );
+        assert!(proxy.link.is_some(), "a refusal is an answer, not a death");
+        assert_eq!(
+            server.join().unwrap(),
+            [taken, refused].map(|rect| ToWorker::SetInputCrop { rect })
+        );
     }
 
     /// Every `Encoder` trait method must be written here. The proxy has two backends, so an

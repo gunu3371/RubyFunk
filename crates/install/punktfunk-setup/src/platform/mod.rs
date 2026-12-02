@@ -3,7 +3,7 @@
 //! A winget backend produces the same `Step`s and every UI renders them unchanged
 //! (`design/installer-v2.md` D3). Nothing above this module knows apt or pacman.
 //!
-//! Install commands are generated from the embedded `data/platforms.json`, so the D6
+//! Install commands are generated from the embedded `packaging/platforms.json`, so the D6
 //! "verbatim" promise holds by construction. What can still drift is the split — which
 //! entry is the repo block and which is the install — so `shape` tests pin every family.
 
@@ -17,7 +17,7 @@ use crate::plan::{switch_pkgs, Level, Step, StepAction};
 use crate::seam::{BasePaths, CommandRunner};
 
 /// The single source for every install line (`design/installer-v2.md` D6).
-const PLATFORMS_JSON: &str = include_str!("../../../../../data/platforms.json");
+const PLATFORMS_JSON: &str = include_str!("../../../../../packaging/platforms.json");
 
 /// Removes the stable section, the canary section, or both.
 const PACMAN_RM_REPO: &str =
@@ -26,7 +26,7 @@ const PACMAN_RM_REPO: &str =
 fn platforms() -> &'static serde_json::Value {
     static PARSED: OnceLock<serde_json::Value> = OnceLock::new();
     PARSED.get_or_init(|| {
-        serde_json::from_str(PLATFORMS_JSON).expect("data/platforms.json is not valid JSON")
+        serde_json::from_str(PLATFORMS_JSON).expect("packaging/platforms.json is not valid JSON")
     })
 }
 
@@ -97,8 +97,8 @@ fn compose_install(base_line: &str, choices: &Choices) -> String {
     }
 }
 
-/// Reuse the family's flags; a hand-written `pacman -S` dropped `-Syu` and failed
-/// "target not found" against a never-fetched repo.
+/// Reuse the family's flags: a bare `pacman -S` without the line's `-Syu` fails "target not
+/// found" against a never-fetched repo.
 fn client_only(base_line: &str) -> String {
     let head: Vec<&str> = base_line
         .split_whitespace()
@@ -447,10 +447,9 @@ impl PkgBackend for Sysext {
 }
 
 /// SteamOS ships no package: `/usr` is read-only, so the host is compiled on the device inside
-/// a Debian distrobox ABI-matched to the running OS, which is what keeps it working across OS
-/// updates. `scripts/steamdeck/install.sh` is that build, and it also does the groups, linger,
-/// tuning and unit start every other family gets from the phases below — so this is a hand-off
-/// like Omarchy's, and it ends the run.
+/// a Debian trixie distrobox and the binary runs natively. `scripts/steamdeck/install.sh` is
+/// that build, and it also does the groups, linger, tuning and unit start every other family
+/// gets from the phases below — so this is a hand-off like Omarchy's, and it ends the run.
 struct Steamos;
 
 impl PkgBackend for Steamos {
@@ -507,7 +506,9 @@ impl PkgBackend for Steamos {
             Step::run("systemctl --user disable --now punktfunk-rebuild-check 2>/dev/null || true"),
             Step::note(
                 Level::Warn,
-                format!("the on-device build has no uninstall script — the build container, the files under your home and the root-owned tuning come off by hand: {DOCS}/uninstall#steamos--steam-deck-host-on-device-build"),
+                pf_l10n::tools::setup_steamos_no_uninstall(format!(
+                    "{DOCS}/uninstall#steamos--steam-deck-host-on-device-build"
+                )),
             ),
         ]
     }
@@ -543,7 +544,7 @@ fn steamos_build(build: &str, choices: &Choices) -> Vec<Step> {
     // frozen for its whole run.
     let mut steps = vec![Step::note(
         Level::Warn,
-        "the build runs on this device — it asks for your sudo password first, then takes about 20 minutes on a first run (about a minute on a re-run) and prints nothing until it finishes",
+        pf_l10n::tools::setup_steamos_build_slow(),
     )];
     let mut line = build.to_string();
     if choices.gamestream {

@@ -1,16 +1,22 @@
-//! A seat's systemd unit: its environment file, its bind-mount drop-in and its state.
+//! Everything systemd reads for a seat: its environment file, its drop-ins and the unit's state.
 //!
-//! `punktfunk-seat@<user>.service` runs the seat's user in a logind session. The supervisor
-//! writes its files under `/run` before each start: `punktfunk/seats/<user>.env`, the seat
-//! contract the host reads plus its management token; a drop-in that binds the seat's private
-//! `compatdata`, `shadercache` and `downloading` over the shared games folder's, shows it the
-//! owner's libraries, hides the box's mounted drives and binds the supervisor's uinput proxy
-//! over `/dev/uinput`; and one that
-//! binds [`NO_UPDATE`] over Steam's OS and firmware update helpers. The seat user's own
-//! `user@<uid>.service` gets the same binds ([`render_manager`]). All are rewritten from the
-//! ledger on a start, so a reboot that empties `/run` loses nothing.
+//! `punktfunk-seat@<user>.service` runs the seat's user in a logind session. Before each start
+//! the supervisor writes these files under `/run`:
+//!
+//! - `punktfunk/seats/<user>.env`: the environment that makes the host a seat host (the seat
+//!   contract), plus its management token.
+//! - A drop-in with the seat's bind mounts. It puts the seat's private `compatdata`,
+//!   `shadercache` and `downloading` over those of the shared games folder, shows the owner's
+//!   libraries, hides the box's mounted drives, and puts the supervisor's uinput stand-in over
+//!   `/dev/uinput`.
+//! - A drop-in that puts [`NO_UPDATE`] over Steam's OS and firmware update helpers.
+//!
+//! The seat user's own systemd manager, `user@<uid>.service`, gets the same bind mounts
+//! ([`render_manager`]). Every file is written again from the ledger at each start, so a reboot
+//! that empties `/run` loses nothing.
 
-use super::{err, libraries, run, shared};
+use super::accounts::Passwd;
+use super::{acl, err, layout, libraries, run, SeatAccount};
 use crate::backend::BackendError;
 use crate::model::{RuntimeState, RuntimeStatus, Seat, SeatId};
 use std::io::Write as _;
@@ -25,8 +31,8 @@ pub(super) const DROPIN_ROOT: &str = "/run/systemd/system";
 pub(super) const PRIVATE_DIRS: [&str; 3] = ["compatdata", "shadercache", "downloading"];
 
 /// What a seat's Steam runs in place of [`UPDATE_HELPERS`]. They escalate through pkexec, which
-/// a seat's session is refused, and Steam's first-run setup stops on that failure. A seat never
-/// updates the box, so each answers "nothing to do": 7 from `steamos-update`, else 0.
+/// fails (exit 127) in a seat's session, and Steam's first-run setup stops on that failure. A seat
+/// never updates the box, so each answers "nothing to do": 7 from `steamos-update`, else 0.
 pub(super) const NO_UPDATE: &str = "/run/punktfunk/seat-no-update";
 const NO_UPDATE_SCRIPT: &str = "#!/bin/sh\n\
 # A punktfunk seat never updates the box's OS or firmware.\n\
@@ -66,9 +72,12 @@ pub(super) fn dropin_dir(account: &str) -> PathBuf {
 }
 
 /// `KEY="value"`, the form `EnvironmentFile=` parses without word splitting. Inside double quotes
-/// only `\` and `"` need an escape; `$` and `%` are not expanded in an environment file.
+/// only `\` and `"` need an escape; `$` and `%` are not expanded in an environment file. A
+/// control character is dropped: some values come from the door's files, and a newline in one
+/// would start a line of its own for every reader that takes the file line by line.
 fn quoted(key: &str, value: &str) -> String {
-    let escaped = value.replace('\\', "\\\\").replace('"', "\\\"");
+    let plain: String = value.chars().filter(|c| !c.is_control()).collect();
+    let escaped = plain.replace('\\', "\\\\").replace('"', "\\\"");
     format!("{key}=\"{escaped}\"\n")
 }
 
@@ -80,8 +89,8 @@ pub(super) fn token_line(token: &str) -> String {
     format!("{TOKEN_KEY}{token}\n")
 }
 
-/// The token `account`'s environment file holds. The owner can edit that file, so only a token
-/// [`mint_token`] could have made counts.
+/// The token `account`'s environment file holds. Only a token [`mint_token`] could have made
+/// counts: a file an owner once owned may hold anything.
 pub(super) fn env_token(account: &str) -> Option<String> {
     token_in(&std::fs::read_to_string(env_path(account)).ok()?).map(str::to_owned)
 }
@@ -100,8 +109,9 @@ pub(super) fn mint_token() -> String {
     hex::encode(bytes)
 }
 
-/// The seat contract the host reads (`multi-seat-contract.md`), one `KEY="value"` per line, then
-/// the management token the box's client presents. Only the door advertises, so no seat does.
+/// The seat contract the host reads (`multi-seat-contract.md`) for a row of `kind`, one
+/// `KEY="value"` per line, then the management token the box's client presents. Only the door
+/// advertises, so no seat does.
 ///
 /// The owner's row keeps the owner's own config directory, library, host name and GameStream
 /// setting: it is the owner's host, behind the door. `PUNKTFUNK_SEAT_OWNER` tells the runner and
@@ -110,27 +120,32 @@ pub(super) fn mint_token() -> String {
 /// alone, and its host keeps its identity in the row's directory, not in their home.
 pub(super) fn render_env(
     seat: &Seat,
+    kind: SeatAccount,
     home: &Path,
     state: &Path,
     token: &str,
     browser: &Browser,
 ) -> String {
-    let trust = shared::trust_dir(state, &seat.id)
+    let trust = layout::trust_dir(state, &seat.id)
         .to_string_lossy()
         .into_owned();
     let mut rows = vec![
         ("PUNKTFUNK_SEAT_SESSION", "1".to_owned()),
         ("PUNKTFUNK_SEAT_ID", seat.id.to_string()),
     ];
-    if seat.owner {
-        rows.push(("PUNKTFUNK_SEAT_OWNER", "1".to_owned()));
-    } else {
-        let config = if seat.adopted_uid.is_some() {
+    let owner = kind == SeatAccount::Owner;
+    let config = match kind {
+        SeatAccount::Owner => {
+            rows.push(("PUNKTFUNK_SEAT_OWNER", "1".to_owned()));
+            None
+        }
+        SeatAccount::Person => {
             rows.push(("PUNKTFUNK_SEAT_OWN_ACCOUNT", "1".to_owned()));
-            shared::person_config_dir(state, &seat.id)
-        } else {
-            home.join(".config/punktfunk")
-        };
+            Some(layout::person_config_dir(state, &seat.id))
+        }
+        SeatAccount::Made => Some(home.join(".config/punktfunk")),
+    };
+    if let Some(config) = config {
         rows.push((
             "PUNKTFUNK_CONFIG_DIR",
             config.to_string_lossy().into_owned(),
@@ -140,7 +155,7 @@ pub(super) fn render_env(
         ("PUNKTFUNK_TRUST_DIR", trust.clone()),
         ("PUNKTFUNK_PAIRING", "refused".to_owned()),
     ]);
-    if !seat.owner {
+    if !owner {
         rows.push(("PUNKTFUNK_LIBRARY_DIR", trust));
     }
     rows.extend([
@@ -150,7 +165,7 @@ pub(super) fn render_env(
             format!("127.0.0.1:{}", seat.mgmt_port),
         ),
     ]);
-    if !seat.owner {
+    if !owner {
         rows.push(("PUNKTFUNK_HOST_NAME", seat.name.clone()));
         rows.push(("PUNKTFUNK_GAMESTREAM", "0".to_owned()));
     }
@@ -173,26 +188,39 @@ pub(super) fn render_env(
     out
 }
 
-/// The drop-in that gives the unit its private prefix directories, the owner's libraries and
-/// granted roots ([`libraries`]), an empty `/run/media` and the supervisor's uinput proxy as
-/// `/dev/uinput`.
-/// A SteamOS-mode Steam adopts every mounted drive holding a `steamapps` as a library, and the
-/// drive as mounted is the owner's alone. Without the proxy the unit starts all the same.
+/// Renders the drop-in with a made seat's bind mounts. It gives the unit an empty `/run/media`
+/// that holds:
+///
+/// - the shared games folder, at [`libraries::games_view`],
+/// - the seat's private prefix directories, over both paths of that folder,
+/// - the owner's libraries and granted roots ([`libraries`]).
+///
+/// It also puts the supervisor's uinput proxy at `/dev/uinput`. Without the proxy the unit
+/// starts all the same.
+///
+/// `/run/media` starts empty because a Steam in SteamOS mode adopts every mounted drive that
+/// holds a `steamapps` folder as a library, and a drive as mounted belongs to the owner alone.
 pub(super) fn render_binds(
     state: &Path,
     id: &SeatId,
     account: &str,
     shares: Option<&libraries::Shares>,
 ) -> String {
-    let seat = shared::seat_dir(state, id);
-    let shared_steamapps = shared::games_dir(state).join("steamapps");
-    let mut out = String::from("[Service]\nTemporaryFileSystem=/run/media:ro\n");
-    for name in PRIVATE_DIRS {
-        out.push_str(&format!(
-            "BindPaths={}:{}\n",
-            seat.join(name).display(),
-            shared_steamapps.join(name).display()
-        ));
+    let seat = layout::seat_dir(state, id);
+    let (games, view) = (layout::games_dir(state), libraries::games_view());
+    let mut out = format!(
+        "[Service]\nTemporaryFileSystem=/run/media:ro\nBindPaths={}:{}\n",
+        games.display(),
+        view.display()
+    );
+    for steamapps in [games.join("steamapps"), view.join("steamapps")] {
+        for name in PRIVATE_DIRS {
+            out.push_str(&format!(
+                "BindPaths={}:{}\n",
+                seat.join(name).display(),
+                steamapps.join(name).display()
+            ));
+        }
     }
     if let Some(shares) = shares {
         out.push_str(&libraries::unit_lines(state, id, shares));
@@ -240,8 +268,9 @@ pub(super) fn render_manager(dropins: &[&str]) -> String {
 }
 
 /// The drop-in of the owner's row: a `background` session, so the owner's login at the monitor
-/// stays the one logind and polkit treat as the owner's display. Another person's row keeps the
-/// unit's `user` class: a shutdown at the machine counts it as another user's session.
+/// stays the one logind and polkit treat as the owner's display (systemd 259). Another person's
+/// row keeps the unit's `user` class: a shutdown at the machine counts it as another user's
+/// session.
 pub(super) fn render_class() -> &'static str {
     "[Service]\nEnvironment=XDG_SESSION_CLASS=background\n"
 }
@@ -249,9 +278,9 @@ pub(super) fn render_class() -> &'static str {
 /// The drop-in of a start through the login helper (`super::login`): the unit's main process is
 /// `helper login <account>`, run as root by `!`, which skips only the switch to `User=`. So
 /// systemd opens no PAM session of its own, the runtime directory stays the person's and a stop
-/// runs as today's. In SELinux `context` when there is one; a helper that ends ends the start,
-/// and the journal keeps the seat's own tag. `None` for a path a unit file can't hold verbatim;
-/// `context` is the caller's to check.
+/// runs as it does for the plain unit. In SELinux `context` when there is one; a helper that
+/// ends ends the start, and the journal keeps the seat's own tag. `None` for a path a unit file
+/// can't hold verbatim; `context` is the caller's to check.
 pub(super) fn render_login(helper: &Path, context: Option<&str>) -> Option<String> {
     let path = helper.to_str()?;
     let plain = path.starts_with('/')
@@ -286,11 +315,24 @@ pub(super) fn set_login(account: &str, dropin: Option<&str>) -> Result<(), Backe
     Ok(())
 }
 
-/// Writes `contents` at `path` with `mode` unless it already holds exactly that. `true` when it
+/// Writes `contents` at `path` with `mode` unless it is already this process's file holding
+/// exactly that. One another uid owns is replaced: root reads these files. `true` when it
 /// changed.
-pub(super) fn write_if_changed(path: &Path, contents: &str, mode: u32) -> std::io::Result<bool> {
-    use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
-    if std::fs::read_to_string(path).is_ok_and(|current| current == contents) {
+pub(super) fn write_if_changed(
+    path: &Path,
+    contents: impl AsRef<[u8]>,
+    mode: u32,
+) -> std::io::Result<bool> {
+    use std::io::Read as _;
+    use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
+    let contents = contents.as_ref();
+    let unchanged = std::fs::File::open(path).and_then(|mut file| {
+        let mut current = Vec::new();
+        file.read_to_end(&mut current)?;
+        let ours = file.metadata()?.uid() == rustix::process::geteuid().as_raw();
+        Ok(ours && current == contents)
+    });
+    if unchanged.unwrap_or(false) {
         return Ok(false);
     }
     if let Some(parent) = path.parent() {
@@ -303,7 +345,7 @@ pub(super) fn write_if_changed(path: &Path, contents: &str, mode: u32) -> std::i
         .create_new(true)
         .mode(mode)
         .open(&temp)?;
-    file.write_all(contents.as_bytes())?;
+    file.write_all(contents)?;
     file.set_permissions(std::fs::Permissions::from_mode(mode))?;
     file.sync_all()?;
     std::fs::rename(temp, path)?;
@@ -322,7 +364,7 @@ pub(super) struct Browser {
 pub(super) fn browser(box_dir: &Path) -> Browser {
     let read = || -> std::io::Result<Option<Browser>> {
         let path = box_dir.join("seat-defaults.json");
-        let Some((bytes, _)) = super::safe_open::read(&path, super::shared::MAX_TRUST_BYTES)?
+        let Some((bytes, _)) = super::safe_open::read(&path, super::trust_copy::MAX_TRUST_BYTES)?
         else {
             return Ok(None);
         };
@@ -340,49 +382,69 @@ pub(super) fn browser(box_dir: &Path) -> Browser {
     read().ok().flatten().unwrap_or_default()
 }
 
-/// Writes the environment file for `seat`. It holds a secret: root reads it before the unit drops
-/// privileges, nobody else. The owner's user unit reads it too, so it is the owner's, `0600`.
-/// `true` when the file changed.
+/// The box's seat limit from its Seat defaults in `box_dir`. The default when the box wrote
+/// none, none that names the limit, or one that can't be read. [`crate::Ledger::room`] bounds it.
+pub(super) fn seat_limit(box_dir: &Path) -> usize {
+    let read = || -> std::io::Result<Option<u64>> {
+        let path = box_dir.join("seat-defaults.json");
+        let Some((bytes, _)) = super::safe_open::read(&path, super::trust_copy::MAX_TRUST_BYTES)?
+        else {
+            return Ok(None);
+        };
+        let v: serde_json::Value = serde_json::from_slice(&bytes)?;
+        Ok(v["seat_limit"].as_u64())
+    };
+    read()
+        .ok()
+        .flatten()
+        .map_or(pf_paths::seat::DEFAULT_SEAT_LIMIT, |limit| limit as usize)
+}
+
+/// Writes the environment file for `seat`, a row of `kind` on `passwd`'s account, root's `0600`:
+/// it holds a secret, and the unit's root commands take their environment from it. The owner's
+/// own user unit reads theirs too, through [`acl::reader_acl`] for their uid. `true` when the
+/// file changed.
 pub(super) fn write_env(
     seat: &Seat,
-    home: &Path,
+    kind: SeatAccount,
+    passwd: &Passwd,
     state: &Path,
     token: &str,
-    owner: Option<(u32, u32)>,
     browser: &Browser,
 ) -> Result<bool, BackendError> {
     let io = |what: &str, error: std::io::Error| err("session_files", format!("{what}: {error}"));
     let path = env_path(&seat.account);
-    let written = write_if_changed(&path, &render_env(seat, home, state, token, browser), 0o600)
+    let text = render_env(seat, kind, &passwd.home, state, token, browser);
+    let written = write_if_changed(&path, &text, 0o600)
         .map_err(|e| io("write the seat environment file", e))?;
-    if let Some((uid, gid)) = owner {
-        std::os::unix::fs::chown(&path, Some(uid), Some(gid))
-            .map_err(|e| io("hand the environment file to its owner", e))?;
+    if kind == SeatAccount::Owner {
+        let acl = acl::reader_acl(passwd.uid, false);
+        let flags = rustix::fs::XattrFlags::empty();
+        rustix::fs::lsetxattr(&path, acl::ACL_ACCESS, &acl, flags)
+            .map_err(|e| io("let the owner read the environment file", e.into()))?;
     }
     Ok(written)
 }
 
-/// Writes the environment file and the drop-ins for `seat`, then reloads systemd when a drop-in
-/// changed. Every seat gets the update helpers' binds. The owner's row gets the `background`
-/// class, a made seat its private directories and `shares`, and another person's row neither. A
-/// drop-in the row doesn't get is removed: its account may have been another kind of row before.
-/// `user` is the seat user's uid and gid: the owner's row hands its environment file to them,
-/// and a made seat's user gets the seat's binds in its own systemd manager too. A person's
-/// manager is theirs and gets nothing.
+/// Writes the environment file and the drop-ins for `seat`, a row of `kind` on `passwd`'s
+/// account, then reloads systemd when a drop-in changed. Every seat gets the update helpers'
+/// binds. The owner's row gets the `background` class, a made seat its private directories and
+/// `shares`, and another person's row neither. A drop-in the row doesn't get is removed: its
+/// account may have been another kind of row before. A made seat's user gets the seat's binds in
+/// its own systemd manager too; a person's manager, the owner's included, is theirs.
 pub(super) fn write_unit_files(
     seat: &Seat,
-    home: &Path,
+    kind: SeatAccount,
+    passwd: &Passwd,
     state: &Path,
     token: &str,
-    user: Option<(u32, u32)>,
     shares: Option<&libraries::Shares>,
     browser: &Browser,
 ) -> Result<(), BackendError> {
     let io = |what: &str, error: std::io::Error| err("session_files", format!("{what}: {error}"));
-    let owner = user.filter(|_| seat.owner);
-    write_env(seat, home, state, token, owner, browser)?;
+    write_env(seat, kind, passwd, state, token, browser)?;
     let mut changed = false;
-    let dropins = kind_dropins(seat, state, shares);
+    let dropins = kind_dropins(kind, seat, state, shares);
     for (name, contents) in &dropins {
         let dropin = dropin_dir(&seat.account).join(name);
         changed |= match contents {
@@ -402,8 +464,9 @@ pub(super) fn write_unit_files(
         }
         None => changed |= std::fs::remove_file(&updates).is_ok(),
     }
-    if let Some((uid, parts)) = manager_parts(user, &dropins, update_binds.as_deref()) {
-        changed |= write_if_changed(&manager_dropin(uid), &render_manager(&parts), 0o644)
+    if let Some(parts) = manager_parts(&dropins, update_binds.as_deref()) {
+        let manager = manager_dropin(passwd.uid);
+        changed |= write_if_changed(&manager, render_manager(&parts), 0o644)
             .map_err(|e| io("write the seat user's manager drop-in", e))?;
     }
     if changed {
@@ -412,16 +475,16 @@ pub(super) fn write_unit_files(
     Ok(())
 }
 
-/// The class and binds drop-ins by file name, each with what `seat` gets in it or `None` for one
-/// it must not have.
+/// The class and binds drop-ins by file name, each with what a row of `kind` gets in it or `None`
+/// for one it must not have.
 fn kind_dropins(
+    kind: SeatAccount,
     seat: &Seat,
     state: &Path,
     shares: Option<&libraries::Shares>,
 ) -> [(&'static str, Option<String>); 2] {
-    let made = !seat.owner && seat.adopted_uid.is_none();
-    let class = seat.owner.then(|| render_class().to_owned());
-    let binds = made.then(|| render_binds(state, &seat.id, &seat.account, shares));
+    let class = (kind == SeatAccount::Owner).then(|| render_class().to_owned());
+    let binds = (kind.made()).then(|| render_binds(state, &seat.id, &seat.account, shares));
     [("class.conf", class), ("binds.conf", binds)]
 }
 
@@ -429,18 +492,16 @@ fn kind_dropins(
 /// of a made seat. `None` for a row with no binds, the owner's or a person's: their manager is
 /// theirs.
 fn manager_parts<'a>(
-    user: Option<(u32, u32)>,
     dropins: &'a [(&'static str, Option<String>); 2],
     update_binds: Option<&'a str>,
-) -> Option<(u32, Vec<&'a str>)> {
-    let (uid, _) = user?;
+) -> Option<Vec<&'a str>> {
     let binds = dropins
         .iter()
         .find(|(name, _)| *name == "binds.conf")
         .and_then(|(_, contents)| contents.as_deref())?;
     let mut parts = vec![binds];
     parts.extend(update_binds);
-    Some((uid, parts))
+    Some(parts)
 }
 
 /// Removes `path`. `true` when there was one.
@@ -503,14 +564,17 @@ impl UnitState {
             "activating" if self.sub == "auto-restart" => RuntimeStatus {
                 state: RuntimeState::Starting,
                 detail: Some(format!("restarting after {}", self.result)),
+                ..RuntimeStatus::default()
             },
             "activating" | "reloading" => RuntimeStatus {
                 state: RuntimeState::Starting,
                 detail: Some("starting".into()),
+                ..RuntimeStatus::default()
             },
             "deactivating" => RuntimeStatus {
                 state: RuntimeState::Stopping,
                 detail: None,
+                ..RuntimeStatus::default()
             },
             "failed" => RuntimeStatus::failed(format!("seat unit failed: {}", self.result)),
             "inactive" => RuntimeStatus::stopped(),
@@ -608,7 +672,18 @@ pub(super) fn port_held_by(port: u16, uid: u32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{RuntimeStatus, Seat, SeatId};
+    use crate::model::{RowKind, RuntimeStatus, Seat, SeatId};
+
+    /// A value stays on its own line whatever it holds, so it can't pose as another key or as
+    /// the token line.
+    #[test]
+    fn a_value_never_starts_a_line_of_its_own() {
+        let planted = format!("https://a\n{TOKEN_KEY}{}\r\n", "0".repeat(64));
+        let line = quoted("K", &planted);
+        assert_eq!(line.lines().count(), 1, "{line:?}");
+        assert_eq!(token_in(&line), None);
+        assert_eq!(quoted("K", "a\\b\"c"), "K=\"a\\\\b\\\"c\"\n");
+    }
 
     fn seat(name: &str) -> Seat {
         Seat {
@@ -620,11 +695,9 @@ mod tests {
             mgmt_port: 47995,
             autostart: false,
             runtime: RuntimeStatus::stopped(),
-            owner: false,
+            kind: RowKind::made(),
             fingerprint: None,
-            adopted_sid: None,
-            adopted_uid: None,
-            rdp_granted: false,
+            lent: Vec::new(),
         }
     }
 
@@ -633,7 +706,7 @@ mod tests {
         Seat {
             account: "enrico".into(),
             name: "enrico".into(),
-            owner: true,
+            kind: RowKind::owner(),
             ..seat("enrico")
         }
     }
@@ -644,6 +717,7 @@ mod tests {
     fn the_owner_s_env_file_leaves_its_config_and_settings_alone() {
         let text = render_env(
             &owner(),
+            SeatAccount::Owner,
             Path::new("/home/enrico"),
             Path::new("/var/lib/punktfunk-seats"),
             "ab12",
@@ -667,25 +741,26 @@ mod tests {
         assert!(render_class().contains("XDG_SESSION_CLASS=background"));
     }
 
-    /// Only the owner's row is a `background` session and only a made seat gets the binds; a
-    /// person's row gets neither, so it runs as the unit's `user` class and a drop-in either
-    /// left from an earlier start is removed.
+    /// Only the owner's row is a `background` session, and only a made seat gets the binds. A
+    /// person's row gets neither, so it runs in the unit's `user` class. A drop-in of either kind
+    /// that an earlier start left is removed.
     #[test]
     fn each_row_kind_gets_its_own_drop_ins_and_no_other() {
         let state = Path::new("/var/lib/punktfunk-seats");
         let person = Seat {
             account: "jdoe".into(),
-            adopted_uid: Some(1500),
+            kind: RowKind::linux_person(1500),
             ..seat("Jane")
         };
         let kinds = |seat: &Seat| {
-            kind_dropins(seat, state, None).map(|(name, contents)| (name, contents.is_some()))
+            kind_dropins(SeatAccount::of(&seat.kind), seat, state, None)
+                .map(|(name, contents)| (name, contents.is_some()))
         };
         let gets = |class, binds| [("class.conf", class), ("binds.conf", binds)];
         assert_eq!(kinds(&owner()), gets(true, false));
         assert_eq!(kinds(&seat("Desk")), gets(false, true));
         assert_eq!(kinds(&person), gets(false, false));
-        let [(_, class), _] = kind_dropins(&owner(), state, None);
+        let [(_, class), _] = kind_dropins(SeatAccount::Owner, &owner(), state, None);
         assert_eq!(class.as_deref(), Some(render_class()));
         let dir = tempfile::tempdir().unwrap();
         let stale = dir.path().join("class.conf");
@@ -698,40 +773,38 @@ mod tests {
     }
 
     /// Only a made seat's user gets the seat's binds in its own systemd manager. The owner's and
-    /// a person's manager get nothing, even when their uid is known.
+    /// a person's manager get nothing.
     #[test]
     fn only_a_made_seat_s_user_manager_gets_the_seat_s_binds() {
         let state = Path::new("/var/lib/punktfunk-seats");
         let person = Seat {
             account: "jdoe".into(),
-            adopted_uid: Some(1500),
+            kind: RowKind::linux_person(1500),
             ..seat("Jane")
         };
-        let user = Some((1500, 1500));
         let updates = Some("[Service]\nBindReadOnlyPaths=/a:/b\n");
         for row in [owner(), person] {
-            let dropins = kind_dropins(&row, state, None);
-            assert!(manager_parts(user, &dropins, updates).is_none());
+            let dropins = kind_dropins(SeatAccount::of(&row.kind), &row, state, None);
+            assert!(manager_parts(&dropins, updates).is_none());
         }
-        let dropins = kind_dropins(&seat("Desk"), state, None);
-        let (uid, parts) = manager_parts(user, &dropins, updates).unwrap();
-        assert_eq!((uid, parts.len()), (1500, 2));
-        assert!(manager_parts(None, &dropins, updates).is_none());
+        let dropins = kind_dropins(SeatAccount::Made, &seat("Desk"), state, None);
+        assert_eq!(manager_parts(&dropins, updates).unwrap().len(), 2);
     }
 
-    /// A person's row is a contract seat on their own account: the box's library and the row's
-    /// name, a host identity under the row's directory and nothing under their home, and the
-    /// runner's marker without the owner's.
+    /// A person's row is a contract seat on the person's own account. It gets the box's library and
+    /// the row's name. Its host identity is under the row's directory, and nothing is under the
+    /// person's home. It has the runner's marker and not the owner's.
     #[test]
     fn a_person_s_env_file_keeps_their_home_clear() {
         let person = Seat {
             account: "jdoe".into(),
-            adopted_uid: Some(1500),
+            kind: RowKind::linux_person(1500),
             ..seat("Jane")
         };
         let id = "0123456789abcdef0123456789abcdef";
         let text = render_env(
             &person,
+            SeatAccount::Person,
             Path::new("/home/jdoe"),
             Path::new("/var/lib/punktfunk-seats"),
             "ab12",
@@ -759,11 +832,12 @@ mod tests {
         assert!(!text.contains("/home/jdoe") && !text.contains("SEAT_OWNER"));
     }
 
-    /// The whole seat contract, in the order the doc lists it, with each path under its seat.
+    /// The whole seat contract, with each path under its seat.
     #[test]
     fn the_env_file_carries_the_seat_contract() {
         let text = render_env(
             &seat("Mara"),
+            SeatAccount::Made,
             Path::new("/var/lib/punktfunk-seats/seats/0123456789abcdef0123456789abcdef/home"),
             Path::new("/var/lib/punktfunk-seats"),
             "ab12",
@@ -797,6 +871,7 @@ mod tests {
         };
         let text = render_env(
             &seat("Mara"),
+            SeatAccount::Made,
             Path::new("/h"),
             Path::new("/b"),
             "ab12",
@@ -809,6 +884,7 @@ mod tests {
         ));
         let off = render_env(
             &seat("Mara"),
+            SeatAccount::Made,
             Path::new("/h"),
             Path::new("/b"),
             "ab12",
@@ -824,6 +900,7 @@ mod tests {
         let token = mint_token();
         let text = render_env(
             &seat("Mara"),
+            SeatAccount::Made,
             Path::new("/h"),
             Path::new("/b"),
             &token,
@@ -836,11 +913,13 @@ mod tests {
         assert_eq!(token_in("PUNKTFUNK_SEAT_ID=\"x\"\n"), None);
     }
 
-    /// The box's Seat defaults name its browser plane; a box that wrote none streams to none.
+    /// The box's Seat defaults name its browser plane and its seat limit. A box that wrote none,
+    /// or none that names the limit, streams to no browser and keeps the default limit.
     #[test]
-    fn the_box_s_browser_plane_reads_from_its_seat_defaults() {
+    fn the_box_s_browser_plane_and_seat_limit_read_from_its_seat_defaults() {
         let dir = tempfile::tempdir().unwrap();
         assert_eq!(browser(dir.path()), Browser::default());
+        assert_eq!(seat_limit(dir.path()), pf_paths::seat::DEFAULT_SEAT_LIMIT);
         let defaults = pf_host_config::seat_defaults::SeatDefaults {
             end_on_game_exit: true,
             max_mode: None,
@@ -849,12 +928,12 @@ mod tests {
             browser: true,
             browser_origins: vec!["https://box:47992".into()],
             background_input: false,
+            ipv6: false,
+            ipv6_public: false,
+            seat_limit: 7,
         };
-        std::fs::write(
-            dir.path().join(pf_host_config::seat_defaults::FILE),
-            defaults.to_json().to_string(),
-        )
-        .unwrap();
+        let file = dir.path().join(pf_host_config::seat_defaults::FILE);
+        std::fs::write(&file, defaults.to_json().to_string()).unwrap();
         assert_eq!(
             browser(dir.path()),
             Browser {
@@ -862,6 +941,9 @@ mod tests {
                 origins: vec!["https://box:47992".into()],
             }
         );
+        assert_eq!(seat_limit(dir.path()), 7);
+        std::fs::write(&file, "{}").unwrap();
+        assert_eq!(seat_limit(dir.path()), pf_paths::seat::DEFAULT_SEAT_LIMIT);
     }
 
     /// A seat name is free text: quotes and backslashes are escaped so it can't end the value or
@@ -870,6 +952,7 @@ mod tests {
     fn a_seat_name_cannot_break_out_of_its_value() {
         let text = render_env(
             &seat(r#"A "B" \ $HOME 100%"#),
+            SeatAccount::Made,
             Path::new("/h"),
             Path::new("/b"),
             "ab12",
@@ -900,9 +983,13 @@ mod tests {
             render_binds(Path::new("/var/lib/punktfunk-seats"), &id, "pf-seat-1", None),
             "[Service]\n\
              TemporaryFileSystem=/run/media:ro\n\
+             BindPaths=/var/lib/punktfunk-seats/games:/run/media/punktfunk/games\n\
              BindPaths=/var/lib/punktfunk-seats/seats/0123456789abcdef0123456789abcdef/compatdata:/var/lib/punktfunk-seats/games/steamapps/compatdata\n\
              BindPaths=/var/lib/punktfunk-seats/seats/0123456789abcdef0123456789abcdef/shadercache:/var/lib/punktfunk-seats/games/steamapps/shadercache\n\
              BindPaths=/var/lib/punktfunk-seats/seats/0123456789abcdef0123456789abcdef/downloading:/var/lib/punktfunk-seats/games/steamapps/downloading\n\
+             BindPaths=/var/lib/punktfunk-seats/seats/0123456789abcdef0123456789abcdef/compatdata:/run/media/punktfunk/games/steamapps/compatdata\n\
+             BindPaths=/var/lib/punktfunk-seats/seats/0123456789abcdef0123456789abcdef/shadercache:/run/media/punktfunk/games/steamapps/shadercache\n\
+             BindPaths=/var/lib/punktfunk-seats/seats/0123456789abcdef0123456789abcdef/downloading:/run/media/punktfunk/games/steamapps/downloading\n\
              BindPaths=-/dev/punktfunk/uinput-pf-seat-1:/dev/uinput\n"
         );
     }
@@ -1049,5 +1136,60 @@ mod tests {
             std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
             0o640
         );
+    }
+
+    /// The owner reads the environment file and only root writes it: the owner's entry and the
+    /// mask are `r--`, the group and others get nothing.
+    #[test]
+    fn the_owner_may_read_the_env_file_and_never_write_it() {
+        let entry = |tag: u16, perm: u16, id: u32| {
+            [
+                &tag.to_le_bytes()[..],
+                &perm.to_le_bytes(),
+                &id.to_le_bytes(),
+            ]
+            .concat()
+        };
+        let none = u32::MAX;
+        assert_eq!(
+            acl::reader_acl(1000, false),
+            [
+                2u32.to_le_bytes().to_vec(),
+                entry(0x01, 6, none),
+                entry(0x02, 4, 1000),
+                entry(0x04, 0, none),
+                entry(0x10, 4, none),
+                entry(0x20, 0, none),
+            ]
+            .concat()
+        );
+    }
+
+    /// A file another uid owns is replaced even when it holds the same text, and the kernel takes
+    /// the owner's read entry on the replacement. Giving a file away needs root, so elsewhere this
+    /// checks nothing.
+    #[test]
+    fn a_file_another_uid_owns_is_replaced() {
+        use std::os::unix::fs::MetadataExt as _;
+        if !rustix::process::geteuid().is_root() {
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("owner.env");
+        assert!(write_if_changed(&path, "X=\"1\"\n", 0o600).unwrap());
+        std::os::unix::fs::chown(&path, Some(1000), Some(1000)).unwrap();
+        assert!(write_if_changed(&path, "X=\"1\"\n", 0o600).unwrap());
+        let meta = std::fs::metadata(&path).unwrap();
+        assert_eq!((meta.uid(), meta.gid()), (0, 0));
+        assert!(!write_if_changed(&path, "X=\"1\"\n", 0o600).unwrap());
+        let acl = acl::reader_acl(1000, false);
+        let flags = rustix::fs::XattrFlags::empty();
+        match rustix::fs::lsetxattr(&path, acl::ACL_ACCESS, &acl, flags) {
+            Err(rustix::io::Errno::NOTSUP) => {}
+            set => {
+                set.unwrap();
+                assert_eq!(std::fs::metadata(&path).unwrap().mode() & 0o777, 0o640);
+            }
+        }
     }
 }

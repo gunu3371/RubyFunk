@@ -1,72 +1,104 @@
-//! The Linux seat backend: a user, a logind session and a systemd unit per seat.
+//! The Linux platform: one user, one logind session and one systemd unit per seat.
 //!
-//! The root daemon `punktfunk-seats` runs [`LinuxBackend`] behind [`socket`]. A seat is a
-//! system-range user with its home under the box directory. Starting it writes the seat contract
-//! and a fresh management token, then starts `punktfunk-seat@<user>.service`: that unit logs the
-//! user in through PAM and runs `seat-session`, which brings up a headless compositor and a stock
-//! `punktfunk-host serve`. Everything a seat runs descends from the unit, so the private
-//! `compatdata` bind mounts reach it. A restart reads each unit's state back from systemd.
+//! The root daemon `punktfunk-seats` runs [`LinuxBackend`] behind [`socket`]. A seat is the unit
+//! `punktfunk-seat@<user>.service`: it logs the user in through PAM and runs `seat-session`, a
+//! headless compositor and an ordinary `punktfunk-host serve`. Everything the seat runs is a
+//! child of the unit, so the unit's bind mounts reach it.
 //!
-//! The owner's row is the box owner's own account, adopted. Its unit runs the owner's host in a
-//! headless `background` session, and never while the owner sits at the machine: a login of theirs
-//! on a seat ends the unit, and the owner's own user host serves the row from then on. That
-//! host writes the box's library: the daemon copies it for the door and every other seat.
+//! What the daemon may do to a seat's account depends on whose account it is ([`SeatAccount`]).
+//! It made a made seat's account and deletes it with the seat. The owner's account and a
+//! person's account belong to someone who may be logged in at the machine: there the daemon
+//! starts and stops the seat's unit and changes nothing else. A person's seat starts only after
+//! [`pam`] accepts their password.
 //!
-//! Another person's row adopts their account the same way, once [`pam`] accepts their password
-//! in a child process: a headless `user` session, never while they sit at the machine, whose
-//! host admits only the devices the row's list does ([`devices`]). The daemon changes nothing on
-//! the account and ends nothing but its unit.
+//! What must be up while a unit runs (copied files, lent pads, the uinput stand-in, the pad
+//! broker, present devices) is started and stopped in one function, [`Inner::apply_change`], from
+//! the table in [`resources`]. Every writer of a seat's copied files takes
+//! [`copy_lock::CopyLock`]. [`node_owner`] tells udev which user owns each pad's device nodes.
 //!
-//! A seat's pads are the daemon's too: its host asks the pad broker in the `punktfunk-seats`
-//! binary for them ([`LinuxBackend::running_account`] is its gate), and [`fence`] gives udev the
-//! user each one belongs to. The binary's uinput proxy, the seat's `/dev/uinput`, comes and goes
-//! with the unit ([`LinuxBackend::on_unit`]).
+//! The rest is in [`start`], [`sync`], [`checks`], [`presence`] and [`owner_host`]: a row's
+//! start and stop, the sync thread, the prerequisites, a person's device list, the owner's host.
 
 mod accounts;
+mod acl;
+mod checks;
+mod copy_lock;
 mod devices;
+pub mod door_switch;
+pub mod emulators;
 #[cfg(test)]
 mod fake;
-pub mod fence;
+mod firefox;
 mod flatpak;
-pub mod handover;
+mod layout;
+pub mod lent;
 mod libraries;
+mod library_copy;
 pub mod login;
+pub mod login_password;
 mod logind;
+pub mod loopback;
+pub mod mount_share;
+pub mod node_owner;
+mod owner_host;
 mod pam;
 #[cfg(test)]
 mod person_tests;
+mod presence;
+mod reach;
+mod resources;
 mod safe_open;
 mod session;
-mod shared;
+mod shortcuts;
 pub mod socket;
+mod start;
+#[cfg(test)]
+mod start_tests;
+mod steam_home;
+mod sync;
+mod trust_copy;
 #[cfg(test)]
 mod unlock_tests;
 
+pub use layout::ledger_root;
+pub use owner_host::owner_at_desk;
 pub use pam::{run_check as pam_check, CHECK_VERB as PAM_CHECK_VERB};
-pub use shared::ledger_root;
 pub use socket::SOCKET_PATH;
 
-use crate::backend::{BackendError, PlatformBackend};
+use crate::backend::{Adopted, BackendError, PlatformBackend, PresentPad};
 use crate::ipc::{Diagnostic, DiagnosticLevel, SeatingStatus};
-use crate::model::{Ledger, RuntimeState, RuntimeStatus, Seat, SeatId};
+use crate::model::{Ledger, RowKind, RuntimeState, RuntimeStatus, Seat, SeatId};
 use crate::persistence::{LedgerStore, StoreError};
 use crate::secret::Secret;
 use crate::service::SeatService;
 use crate::unlock::DeviceList;
-use std::collections::{HashMap, HashSet};
+use checks::cached;
+use copy_lock::{CopyGuard, CopyLock};
+use owner_host::refresh_box_library;
+use presence::{edit_devices, end_presence, person_trust, with_devices};
+use resources::{Action, Order, Resource, UnitChange};
+use start::{rewrite_env, stop_unit};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
+use sync::sync_loop;
 
 /// The supervisor's own state: the ledger, every seat's home and trust copy, the shared games
-/// folder. Root's alone; the box directory beside it is the door's, which reads its files only.
+/// folder. Only root can change it. The door has its own directory, `/var/lib/punktfunk`, and
+/// only reads files here.
 pub const STATE_DIR: &str = "/var/lib/punktfunk-seats";
 
 /// A seat's save exchange: `out` holds what its host exported for the owner's plugins, `in`
 /// what the owner's host hands back. The same path inside the seat's unit.
 pub fn saves_dir(id: &SeatId) -> PathBuf {
-    shared::seat_dir(Path::new(STATE_DIR), id).join("saves")
+    layout::seat_dir(Path::new(STATE_DIR), id).join("saves")
+}
+
+/// The systemd unit that runs `account`'s seat. `*` names every seat's.
+pub fn seat_unit(account: &str) -> String {
+    session::unit(account)
 }
 
 /// The box owner `door-helper` recorded under [`STATE_DIR`]: the account the door is on for.
@@ -75,22 +107,31 @@ pub fn recorded_owner() -> Option<String> {
     accounts::recorded_owner(Path::new(STATE_DIR))
 }
 
-/// What `door-helper` may switch the door for `account` to: `on` or off. `<uid> <home>` for the
-/// account, `gone` for an owner switched off whose account no longer exists. The error's code
-/// says which rule refused it.
-pub fn check_owner(account: &str, on: bool) -> Result<String, BackendError> {
-    Ok(match accounts::switchable(account, on)? {
-        accounts::Switchable::Account(p) => format!("{} {}", p.uid, p.home.display()),
-        accounts::Switchable::Gone => "gone".into(),
-    })
+/// Whether an off's hold stands under [`STATE_DIR`]: an off that began and didn't finish. The
+/// hold an on sets while it copies doesn't count ([`door_switch::off_held`]).
+pub fn off_held() -> bool {
+    door_switch::off_held(Path::new(STATE_DIR))
+}
+
+/// Whether `account` may switch the door `on` or off now, by the record root keeps
+/// ([`door_switch::admit`]). The owner's host asks before it starts a switch; the error's code says
+/// which rule refused it.
+pub fn check_owner(account: &str, on: bool) -> Result<(), BackendError> {
+    let recorded = recorded_owner();
+    door_switch::admit(on, account, recorded.as_deref(), accounts::switchable).map(drop)
 }
 
 /// A seat has this long to bring up its compositor and open the host's management port.
 const START_TIMEOUT: Duration = Duration::from_secs(90);
 /// How often a running seat's trust copy is compared with the box's.
 const TRUST_TICK: Duration = Duration::from_secs(2);
+/// How long a request to sync the box's library now waits for the copy lock. The door gives up
+/// on its request after two seconds (`socket.rs`), and a longer wait holds a socket connection.
+const LIBRARY_SYNC_WAIT: Duration = Duration::from_millis(1500);
 /// How often the games folder's ACL mask is repaired while a seat runs.
 const ACL_EVERY: Duration = Duration::from_secs(600);
+/// How often a made seat's Steam log is read for library folders Steam couldn't open.
+const REACH_EVERY: Duration = Duration::from_secs(10);
 /// How long `Seating` reuses the prerequisite checks it ran.
 const CHECKS_FRESH: Duration = Duration::from_secs(10);
 
@@ -98,8 +139,8 @@ fn err(code: &str, message: impl Into<String>) -> BackendError {
     BackendError::new(code, message)
 }
 
-/// Runs `program` to its end with no stdin. A test installs [`fake`], which records the call and
-/// answers without running anything.
+/// Runs `program` to its end with no stdin. A test installs the stand-in in `fake.rs`, which
+/// records the call and answers without running anything.
 fn output(program: &str, args: &[&str]) -> std::io::Result<std::process::Output> {
     #[cfg(test)]
     if let Some(answer) = fake::answer(program, args) {
@@ -146,50 +187,33 @@ struct Inner {
     /// The box owner's account, once their row is known: whose home the box's library comes
     /// from and whose Steam a seat clones.
     owner: Mutex<Option<accounts::Passwd>>,
-    /// The `punktfunk` group's gid, once looked up: the door reads the box's library through it.
+    /// The door group's gid ([`socket::DOOR_GROUP`]), once looked up: the door reads the box's
+    /// library through it.
     door_gid: OnceLock<u32>,
     /// A seat stopped since the ACL mask was last repaired.
     acl_dirty: AtomicBool,
-    /// Stops asked of any seat so far. A start that sees it move gives up.
-    stops: AtomicU64,
-    /// What the binary runs beside a seat's unit ([`LinuxBackend::on_unit`]).
+    /// Stops asked of each seat so far. A start that sees its seat's count move gives up.
+    stops: Mutex<HashMap<SeatId, u64>>,
+    /// The hook the daemon binary set for its uinput stand-in ([`LinuxBackend::on_unit`]).
     hook: OnceLock<UnitHook>,
     /// The prerequisite checks `Seating` last answered with, and when they ran.
     checks: Mutex<Option<(Instant, Vec<Diagnostic>)>>,
-    /// Held by a removal throughout and by [`keep_level`] for each seat it refreshes, so a
-    /// refresh never writes a removed seat's trust copy or environment file back.
-    level: Mutex<()>,
-    /// Each person's row's device list, loaded on first use. Held across each change, its save
-    /// and the trust copy it rewrites, so two writers never cross. Taken after `level`.
-    devices: Mutex<HashMap<SeatId, devices::Held>>,
+    /// The lock every writer of a seat's copied files takes, and the device lists it guards.
+    copy_lock: CopyLock,
     /// The password of a start through the login helper, while it waits for the helper.
-    handover: handover::Handover,
-    /// Set once a login helper tripped ([`LOGIN_TRIPPED`]): no helper until the supervisor
+    login_passwords: login_password::LoginPasswords,
+    /// Set once a login helper tripped ([`start::LOGIN_TRIPPED`]): no helper until the supervisor
     /// restarts.
     helper_off: AtomicBool,
     /// What the login socket carries, once the binary bound it ([`LinuxBackend::login_socket`]).
-    login_label: OnceLock<handover::Label>,
+    login_label: OnceLock<login_password::Label>,
+    /// The desk pads lent to rows, and the hardware they name.
+    lent: lent::Lent,
 }
 
-/// `slot`'s checks when they ran less than [`CHECKS_FRESH`] before `now`, else what `run`
-/// answers, kept in `slot`.
-fn cached(
-    slot: &mut Option<(Instant, Vec<Diagnostic>)>,
-    now: Instant,
-    run: impl FnOnce() -> Vec<Diagnostic>,
-) -> Vec<Diagnostic> {
-    if let Some((at, checks)) = slot.as_ref()
-        && now.duration_since(*at) < CHECKS_FRESH
-    {
-        return checks.clone();
-    }
-    let checks = run();
-    *slot = Some((now, checks.clone()));
-    checks
-}
-
-/// Runs beside a seat's unit: `Some(uid)` before the unit starts and for a seat found running,
-/// `None` once it stopped; neither for the owner's row. Every call must be idempotent.
+/// Called around a made seat's unit, for the daemon binary's uinput stand-in: with `Some(uid)`
+/// before the unit starts and for a seat found running, with `None` once it stopped. Never called
+/// for the owner's row or a person's row. Every call must be idempotent.
 pub type UnitHook = Box<dyn Fn(&str, Option<u32>) + Send + Sync>;
 
 fn unit_hook(inner: &Inner, account: &str, uid: Option<u32>) {
@@ -198,245 +222,214 @@ fn unit_hook(inner: &Inner, account: &str, uid: Option<u32>) {
     }
 }
 
-/// Whose account a row runs on, which decides what the supervisor may do to it. A made seat's
-/// account is the supervisor's and ends with the row. The box owner's and another person's
-/// belong to someone who may be logged in at the machine: the row is a guest there, and its
-/// unit is all that is ever stopped.
+/// Whose account a seat runs on, which decides what the supervisor may do to that account. The
+/// supervisor made a made seat's account and deletes it with the seat. The owner's account and a
+/// person's account belong to someone who may be logged in at the machine: there the supervisor
+/// stops the seat's unit and nothing else.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Own {
-    Seat,
+enum SeatAccount {
+    Made,
     Owner,
     Person,
 }
 
-impl Own {
-    fn of(seat: &Seat) -> Self {
-        if seat.owner {
+impl SeatAccount {
+    /// The account kind of a ledger row. A Windows person's row counts as a person's here;
+    /// [`accounts::require_person`] refuses it by name.
+    fn of(kind: &RowKind) -> Self {
+        if kind.is_owner() {
             Self::Owner
-        } else if seat.adopted_uid.is_some() {
+        } else if kind.is_person() {
             Self::Person
         } else {
-            Self::Seat
+            Self::Made
         }
     }
 
-    /// Whether the account is the supervisor's to make, close, delete and clear of every
-    /// process it runs. Only a made seat's is.
-    fn ours(self) -> bool {
-        self == Self::Seat
-    }
-
-    /// Whether the row's unit ends when its user sits down at the machine.
-    fn yields_to_the_desk(self) -> bool {
-        self != Self::Seat
+    /// Whether the supervisor made the account, and so may close it, delete it and end every
+    /// process it runs.
+    fn made(self) -> bool {
+        self == Self::Made
     }
 }
 
-/// What the keep-level thread and the pad broker need of a running seat.
+/// What the sync thread and the pad broker need to know about a running seat.
 #[derive(Clone, Debug)]
 struct Tracked {
-    /// Who reads its trust copy.
-    reader: shared::Reader,
-    /// The row and account, for a row on a person's own account: its physical login ends the
-    /// unit, and its environment file follows the box's Seat defaults.
-    guest: Option<(Seat, accounts::Passwd)>,
-    /// The seat's user: what the pad broker admits, and what its pads are stamped with.
+    kind: SeatAccount,
+    /// Who reads the seat's trust copy.
+    reader: trust_copy::Reader,
+    /// The row and the account, for a seat on the owner's or a person's own account. The sync
+    /// thread stops such a seat's unit when its user logs in at the machine, and keeps its
+    /// environment file in step with the box's Seat defaults.
+    own_account: Option<(Seat, accounts::Passwd)>,
+    /// The seat's user: whom the pad broker serves, and whose name its pads are stamped with.
     uid: u32,
     account: String,
 }
 
 impl Tracked {
     fn of(seat: &Seat, passwd: &accounts::Passwd) -> Self {
-        let (reader, guest) = if Own::of(seat).ours() {
-            (shared::Reader::group(passwd.gid), None)
+        let kind = SeatAccount::of(&seat.kind);
+        let (reader, own_account) = if kind.made() {
+            (trust_copy::Reader::group(passwd.gid), None)
         } else {
             (
-                shared::Reader::person(passwd.uid, passwd.gid),
+                trust_copy::Reader::person(passwd.uid, passwd.gid),
                 Some((seat.clone(), passwd.clone())),
             )
         };
         Self {
+            kind,
             reader,
-            guest,
+            own_account,
             uid: passwd.uid,
             account: seat.account.clone(),
         }
     }
 }
 
-/// The wall clock in unix seconds, as presence is kept.
-/// Whether an account no ledger row names is what a stopped create left under `state`: its seat
-/// directory is here and its seat never started. A create makes that directory before the
-/// account, so an account without one belongs to a state directory that isn't mounted or was
-/// emptied, where every seat would look abandoned; it is kept, the last pointer to that seat's
-/// files. The token directory exists once a seat has started, and one that can't be read counts.
+/// Whether an account that no ledger row names was left by a create that stopped halfway: the
+/// account's seat directory exists under `state`, and its seat never started.
+///
+/// A create makes the seat directory before the account. So an account with no seat directory
+/// belongs to a state directory that isn't mounted, or was emptied, where every seat would look
+/// abandoned. Such an account is kept: it is the last pointer to that seat's files.
+///
+/// A seat that has started has a token directory. One that can't be read counts as there.
 fn reapable(state: &Path, id: &SeatId) -> bool {
-    let here = matches!(shared::seat_dir(state, id).try_exists(), Ok(true));
-    let started = !matches!(shared::host_dir(state, id).try_exists(), Ok(false));
+    let here = matches!(layout::seat_dir(state, id).try_exists(), Ok(true));
+    let started = !matches!(layout::host_dir(state, id).try_exists(), Ok(false));
     here && !started
 }
 
-fn unix_now() -> i64 {
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
-    now.map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
-}
-
-/// `f` over `id`'s held device list, loaded on first use, with the devices lock held throughout.
-fn with_devices<T>(
-    inner: &Inner,
-    id: &SeatId,
-    f: impl FnOnce(&mut devices::Held, i64) -> Result<T, BackendError>,
-) -> Result<T, BackendError> {
-    let now = unix_now();
-    let mut all = inner.devices.lock().unwrap_or_else(|e| e.into_inner());
-    let held = all
-        .entry(id.clone())
-        .or_insert_with(|| devices::load(&inner.state, id, now));
-    f(held, now)
-}
-
-/// `id`'s list after `edit`, from the list with its expired presence dropped. A change is saved,
-/// then the trust copy's pairing list follows who is admitted.
-fn edit_devices(
-    inner: &Inner,
-    id: &SeatId,
-    edit: &mut dyn FnMut(&mut DeviceList, i64),
-) -> Result<DeviceList, BackendError> {
-    with_devices(inner, id, |held, now| {
-        let mut next = held.list.clone();
-        next.expire(now);
-        edit(&mut next, now);
-        if next != held.list {
-            held.commit(&inner.state, id, next.clone())?;
-            shared::rewrite_admitted(&inner.box_dir, &inner.state, id, &next.admitted())?;
+impl Inner {
+    /// Starts or stops the resources of one `order` around `seat`'s unit, as `change` asks
+    /// ([`resources::actions`]). This is the only place such a resource starts or stops. `user` is
+    /// the seat's account, which every start needs. An action that needs the copy lock runs under
+    /// `held`, or takes the lock itself. Returns `true` when the owner's environment file changed.
+    fn apply_change(
+        &self,
+        seat: &Seat,
+        user: Option<&accounts::Passwd>,
+        change: UnitChange,
+        order: Order,
+        mut held: Option<&mut CopyGuard<'_>>,
+    ) -> Result<bool, BackendError> {
+        let kind = SeatAccount::of(&seat.kind);
+        let user = || {
+            user.ok_or_else(|| err("account_missing", format!("change {}'s unit", seat.account)))
+        };
+        let mut fresh = false;
+        for (resource, action) in resources::actions(kind, order, change) {
+            match (resource, action) {
+                (Resource::Copies, Action::Start) => {
+                    fresh |= self.copies(seat, kind, user()?, held.as_deref_mut())?;
+                }
+                (Resource::LentPads, Action::SetPadsLive(live)) => {
+                    self.lent
+                        .set_live(seat, live, change == UnitChange::Starting);
+                }
+                (Resource::LentPads, Action::Stop) => self.lent.release(seat),
+                (Resource::UinputProxy, Action::Start) => {
+                    unit_hook(self, &seat.account, Some(user()?.uid))
+                }
+                (Resource::UinputProxy, Action::Stop) => unit_hook(self, &seat.account, None),
+                (Resource::PadBroker, Action::Start) => {
+                    let tracked = Tracked::of(seat, user()?);
+                    let mut running = self.running.lock().unwrap_or_else(|e| e.into_inner());
+                    running.insert(seat.id.clone(), tracked);
+                }
+                (Resource::PadBroker, Action::Stop) => {
+                    let mut running = self.running.lock().unwrap_or_else(|e| e.into_inner());
+                    running.remove(&seat.id);
+                }
+                (Resource::Presence, Action::Stop) => {
+                    self.copy_lock.with(held.as_deref_mut(), |guard| {
+                        end_presence(self, guard, &seat.id);
+                    });
+                }
+                // The test `the_action_table` holds that the table asks for no other pair.
+                _ => {}
+            }
         }
-        Ok(next)
-    })
-}
-
-/// A person's session ended: so has every presence on its row.
-fn end_presence(inner: &Inner, id: &SeatId) {
-    if let Err(error) = edit_devices(inner, id, &mut |list, _| list.end_presence()) {
-        tracing::warn!(seat = %id, %error, "presence not ended");
+        Ok(fresh)
     }
-}
 
-/// A person's trust copy for `reader`, its pairing list holding only the devices admitted now.
-fn person_trust(inner: &Inner, id: &SeatId, reader: shared::Reader) -> Result<bool, BackendError> {
-    with_devices(inner, id, |held, now| {
-        let mut next = held.list.clone();
-        if next.expire(now) {
-            held.commit(&inner.state, id, next.clone())?;
+    /// Writes `seat`'s copies for the reader of `passwd`, under the copy lock. Returns `true` when
+    /// the owner's environment file changed.
+    ///
+    /// The owner's row is written only for the recorded owner account. It gets its trust copy, the
+    /// box's library copied from the owner's home, and its environment file. An environment file
+    /// with no token gets a fresh one. A host that is up keeps the token it started with.
+    fn copies(
+        &self,
+        seat: &Seat,
+        kind: SeatAccount,
+        passwd: &accounts::Passwd,
+        held: Option<&mut CopyGuard<'_>>,
+    ) -> Result<bool, BackendError> {
+        let (box_dir, state, id) = (&self.box_dir, &self.state, &seat.id);
+        let reader = Tracked::of(seat, passwd).reader;
+        if kind == SeatAccount::Owner {
+            accounts::require_recorded(state, &seat.account)?;
         }
-        let admitted = next.admitted();
-        shared::refresh_person_trust(&inner.box_dir, &inner.state, id, reader, &admitted)
-    })
-}
+        self.copy_lock.with(held, |guard| match kind {
+            SeatAccount::Made => {
+                trust_copy::refresh_trust(box_dir, state, id, reader)?;
+                library_copy::refresh_seat_library(box_dir, state, id, reader)?;
+                Ok(false)
+            }
+            SeatAccount::Person => {
+                person_trust(self, guard, id, reader)?;
+                library_copy::refresh_seat_library(box_dir, state, id, reader)?;
+                Ok(false)
+            }
+            SeatAccount::Owner => {
+                trust_copy::refresh_owner_trust(box_dir, state, id, reader)?;
+                *self.owner.lock().unwrap_or_else(|e| e.into_inner()) = Some(passwd.clone());
+                if let Err(error) = refresh_box_library(self) {
+                    tracing::warn!(account = %seat.account, %error, "box library not copied");
+                }
+                if let Some(changed) = rewrite_env(self, seat, SeatAccount::Owner, passwd)? {
+                    return Ok(changed);
+                }
+                self.write_owner_files(seat, passwd, &session::mint_token())?;
+                Ok(true)
+            }
+        })
+    }
 
-/// Stops `seat`'s unit if it is up. A made seat's user ends with it, so nothing it started under
-/// its own manager survives, and then the hook takes back what runs beside it. A row on a
-/// person's own account ends nothing else, signals none of their processes and leaves the hook
-/// alone: their own login may hold pads; every presence on it ends. The owner's row stays
-/// tracked, since their own host reads its trust copy; a person's stops being served. A unit
-/// that was never started is fine.
-fn stop_unit(inner: &Inner, seat: &Seat) -> Result<(), BackendError> {
-    let (id, account) = (&seat.id, &seat.account);
-    let unit = session::unit(account);
-    if session::state(account)?.active != "inactive" {
-        run("systemctl_failed", "systemctl", &["stop", &unit])?;
+    fn write_owner_files(
+        &self,
+        seat: &Seat,
+        passwd: &accounts::Passwd,
+        token: &str,
+    ) -> Result<(), BackendError> {
+        self.write_token(seat, token)?;
+        let browser = session::browser(&self.box_dir);
+        session::write_unit_files(
+            seat,
+            SeatAccount::Owner,
+            passwd,
+            &self.state,
+            token,
+            None,
+            &browser,
+        )
     }
-    // A failed unit keeps its state until reset, and would read as failed after a stop.
-    let _ = run("systemctl_failed", "systemctl", &["reset-failed", &unit]);
-    inner.acl_dirty.store(true, Ordering::SeqCst);
-    let kind = Own::of(seat);
-    if kind == Own::Owner {
-        return Ok(());
-    }
-    // Untracked first, so the pad broker refuses the user while it ends.
-    inner
-        .running
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(id);
-    if kind == Own::Person {
-        end_presence(inner, id);
-    }
-    if !kind.ours() {
-        return Ok(());
-    }
-    // Only the seat's own user is ended; a stranger of the same name keeps its sessions.
-    let ended = accounts::refuse_foreign(account, id).and_then(|()| accounts::quiesce(account));
-    unit_hook(inner, account, None);
-    ended
-}
 
-/// Runs `systemctl --user <verb>` on the owner's own `punktfunk-host`. The owner's user units
-/// stand down while the row's unit runs, so `start` is what brings them back: the host, and the
-/// headless KDE session when the owner enabled it. A user with no manager has no login to host,
-/// and nothing runs. `setpriv` becomes the user without a PAM session.
-fn user_host(account: &str, verb: &str) {
-    const KDE_SESSION: &str = "punktfunk-kde-session.service";
-    let Ok(Some(user)) = accounts::lookup(account) else {
-        return;
-    };
-    let (uid, gid) = (user.uid.to_string(), user.gid.to_string());
-    let runtime = format!("XDG_RUNTIME_DIR=/run/user/{uid}");
-    let systemctl = |args: &[&str]| {
-        let mut all = vec![
-            "--reuid",
-            uid.as_str(),
-            "--regid",
-            gid.as_str(),
-            "--init-groups",
-            "env",
-            runtime.as_str(),
-            "systemctl",
-            "--user",
-        ];
-        all.extend_from_slice(args);
-        run("systemctl_failed", "setpriv", &all)
-    };
-    let mut units = vec![verb, "punktfunk-host.service"];
-    if verb == "start" && systemctl(&["is-enabled", "--quiet", KDE_SESSION]).is_ok() {
-        units.push(KDE_SESSION);
+    /// Writes `token` as the seat's token file, for the box's client to present: the `punktfunk`
+    /// user's when there is one.
+    fn write_token(&self, seat: &Seat, token: &str) -> Result<(), BackendError> {
+        let door = accounts::lookup("punktfunk")?;
+        layout::write_host_token(
+            &self.state,
+            &seat.id,
+            &session::token_line(token),
+            layout::token_owner(door.as_ref()),
+        )
     }
-    if let Err(error) = systemctl(&units) {
-        tracing::debug!(%account, verb, %error, "owner's own host not reached");
-    }
-}
-
-/// The door's group, which reads the box's library. `None` while there is no such group.
-fn door_reader(inner: &Inner) -> Option<shared::Reader> {
-    let gid = match inner.door_gid.get() {
-        Some(gid) => *gid,
-        None => {
-            let gid = accounts::group_gid(socket::DOOR_GROUP).ok().flatten()?;
-            *inner.door_gid.get_or_init(|| gid)
-        }
-    };
-    Some(shared::Reader::group(gid))
-}
-
-/// Brings the box's library level with the owner's, once the owner's row is known. Returns
-/// whether anything changed.
-fn refresh_box_library(inner: &Inner) -> Result<bool, BackendError> {
-    let home = inner
-        .owner
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_ref()
-        .map(|owner| owner.home.clone());
-    let Some(home) = home else { return Ok(false) };
-    match door_reader(inner) {
-        Some(reader) => shared::refresh_box_library(&home, &inner.state, reader),
-        None => Ok(false),
-    }
-}
-
-/// Whether the owner has a session at the machine. A `loginctl` that doesn't answer reads as no.
-pub fn owner_at_desk(account: &str) -> bool {
-    let own = logind::own_session(account);
-    logind::sessions().is_ok_and(|all| logind::at_the_desk(&all, account, own.as_deref()))
 }
 
 impl LinuxBackend {
@@ -448,7 +441,7 @@ impl LinuxBackend {
         state: PathBuf,
         steam_source: Option<PathBuf>,
     ) -> Result<Self, BackendError> {
-        shared::ensure_layout(&state)
+        layout::ensure_layout(&state)
             .map_err(|e| err("state_dir", format!("prepare {}: {e}", state.display())))?;
         std::fs::create_dir_all(session::ENV_DIR)
             .map_err(|e| err("run_dir", format!("create {}: {e}", session::ENV_DIR)))?;
@@ -460,24 +453,25 @@ impl LinuxBackend {
             owner: Mutex::new(None),
             door_gid: OnceLock::new(),
             acl_dirty: AtomicBool::new(false),
-            stops: AtomicU64::new(0),
+            stops: Mutex::default(),
             hook: OnceLock::new(),
             checks: Mutex::new(None),
-            level: Mutex::new(()),
-            devices: Mutex::new(HashMap::new()),
-            handover: handover::Handover::default(),
+            copy_lock: CopyLock::default(),
+            login_passwords: login_password::LoginPasswords::default(),
             helper_off: AtomicBool::new(false),
             login_label: OnceLock::new(),
+            lent: lent::Lent::under(Path::new("/")),
         });
         let weak = Arc::downgrade(&inner);
         std::thread::Builder::new()
-            .name("seats-level".into())
-            .spawn(move || keep_level(weak))
+            .name("seats-sync".into())
+            .spawn(move || sync_loop(weak))
             .map_err(|e| err("thread", format!("start the trust thread: {e}")))?;
         Ok(Self { inner })
     }
 
-    /// A backend over `box_dir` and `state`, with no thread keeping it level.
+    /// A backend over `box_dir` and `state`, with no sync thread. Its sysfs, udev
+    /// database and lend records lie under `state`.
     #[cfg(test)]
     fn detached(box_dir: &Path, state: &Path) -> Self {
         Self {
@@ -489,25 +483,26 @@ impl LinuxBackend {
                 owner: Mutex::new(None),
                 door_gid: OnceLock::new(),
                 acl_dirty: AtomicBool::new(false),
-                stops: AtomicU64::new(0),
+                stops: Mutex::default(),
                 hook: OnceLock::new(),
                 checks: Mutex::new(None),
-                level: Mutex::new(()),
-                devices: Mutex::new(HashMap::new()),
-                handover: handover::Handover::default(),
+                copy_lock: CopyLock::default(),
+                login_passwords: login_password::LoginPasswords::default(),
                 helper_off: AtomicBool::new(false),
                 login_label: OnceLock::new(),
+                lent: lent::Lent::under(state),
             }),
         }
     }
 
-    /// Records what the login socket the binary bound carries ([`handover::bind`]), which
+    /// Records what the login socket the binary bound carries ([`login_password::bind`]), which
     /// decides whether a start may go through the login helper. The first call wins.
-    pub fn login_socket(&self, label: handover::Label) {
+    pub fn login_socket(&self, label: login_password::Label) {
         let _ = self.inner.login_label.set(label);
     }
 
-    /// Sets what runs beside each seat's unit: the binary's uinput proxy. The first call wins.
+    /// Sets the hook that drives the daemon binary's uinput stand-in around each made seat's
+    /// unit. The first call wins.
     pub fn on_unit(self, hook: UnitHook) -> Self {
         let _ = self.inner.hook.set(hook);
         self
@@ -520,30 +515,11 @@ impl LinuxBackend {
     pub fn open_service(self) -> Result<SeatService<Self>, StoreError> {
         let root = ledger_root(&self.inner.state);
         let store = LedgerStore::open(&root)?;
-        shared::make_dir(&root, 0o711)?;
+        layout::make_dir(&root, 0o711)?;
         let service = SeatService::with_store(store, self)?;
         service.backend().reap_orphans(&service.ledger());
         service.backend().load_devices(&service.ledger());
         Ok(service)
-    }
-
-    /// Loads each person's row's device list and writes its trust copy's pairing list from it,
-    /// so a presence that ran out while the supervisor was down admits nobody.
-    fn load_devices(&self, ledger: &Ledger) {
-        for seat in ledger.seats.iter().filter(|s| Own::of(s) == Own::Person) {
-            let written = with_devices(&self.inner, &seat.id, |held, _| {
-                let admitted = held.list.admitted();
-                shared::rewrite_admitted(
-                    &self.inner.box_dir,
-                    &self.inner.state,
-                    &seat.id,
-                    &admitted,
-                )
-            });
-            if let Err(error) = written {
-                tracing::warn!(seat = %seat.id, %error, "pairing list not written");
-            }
-        }
     }
 
     /// Removes the seat accounts no ledger row names, with their directories: what a create that
@@ -575,20 +551,6 @@ impl LinuxBackend {
         }
     }
 
-    /// The box owner's uid once their row is prepared, for the account `door-helper` recorded:
-    /// the one peer besides root and the door the socket serves, for Flatpak changes only.
-    pub fn owner_uid(&self) -> Option<u32> {
-        self.owner().map(|owner| owner.uid)
-    }
-
-    fn owner(&self) -> Option<accounts::Passwd> {
-        self.inner
-            .owner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
-    }
-
     /// The account of the running seat whose user is `uid`: whom the pad broker serves.
     pub fn running_account(&self, uid: u32) -> Option<String> {
         self.inner
@@ -600,300 +562,16 @@ impl LinuxBackend {
             .map(|tracked| tracked.account.clone())
     }
 
-    fn track(&self, id: &SeatId, tracked: Tracked) {
-        self.inner
-            .running
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(id.clone(), tracked);
-    }
-
-    fn untrack(&self, id: &SeatId) {
-        self.inner
-            .running
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(id);
-    }
-
     /// The Steam a seat clones and shows: `--steam-source` when given, else the box owner's, as
     /// their row records them. Only a box with no owner row looks for the lowest-uid user's.
-    fn steam_source(&self) -> Option<shared::SteamSource> {
+    fn steam_source(&self) -> Option<steam_home::SteamSource> {
         if let Some(root) = &self.inner.steam_source {
-            return shared::SteamSource::owned(root.clone());
+            return steam_home::SteamSource::owned(root.clone());
         }
         match self.owner() {
-            Some(owner) => shared::steam_source_of(&owner),
-            None => shared::find_steam_source(&accounts::all().ok()?),
+            Some(owner) => steam_home::steam_source_of(&owner),
+            None => steam_home::find_steam_source(&accounts::all().ok()?),
         }
-    }
-
-    fn stop_unit(&self, seat: &Seat) -> Result<(), BackendError> {
-        stop_unit(&self.inner, seat)
-    }
-
-    /// The owner's account and what its host reads, in place: the trust copy and the environment
-    /// file, with a fresh token when the file holds none. A host that is up keeps the token it
-    /// started with. The box's library follows their home from here on. `true` when the
-    /// environment file changed. Only the account `door-helper` recorded gets any of it: a row
-    /// left behind for another account writes nothing and never starts.
-    fn prepare_owner(&self, seat: &Seat, passwd: &accounts::Passwd) -> Result<bool, BackendError> {
-        accounts::require_recorded(&self.inner.state, &seat.account)?;
-        let reader = Tracked::of(seat, passwd).reader;
-        shared::refresh_trust(&self.inner.box_dir, &self.inner.state, &seat.id, reader)?;
-        *self.inner.owner.lock().unwrap_or_else(|e| e.into_inner()) = Some(passwd.clone());
-        if let Err(error) = refresh_box_library(&self.inner) {
-            tracing::warn!(account = %seat.account, %error, "box library not copied");
-        }
-        if let Some(changed) = rewrite_env(&self.inner, seat, passwd)? {
-            return Ok(changed);
-        }
-        self.write_owner_files(seat, passwd, &session::mint_token())?;
-        Ok(true)
-    }
-
-    fn write_owner_files(
-        &self,
-        seat: &Seat,
-        passwd: &accounts::Passwd,
-        token: &str,
-    ) -> Result<(), BackendError> {
-        let state = &self.inner.state;
-        let door = accounts::lookup("punktfunk")?;
-        shared::write_host_token(
-            state,
-            &seat.id,
-            &session::token_line(token),
-            shared::token_owner(door.as_ref()),
-        )?;
-        let owner = Some((passwd.uid, passwd.gid));
-        let browser = session::browser(&self.inner.box_dir);
-        session::write_unit_files(seat, &passwd.home, state, token, owner, None, &browser)
-    }
-
-    /// Writes the owner's files again at supervisor start: `/run` is empty after a boot, and the
-    /// owner's own host would otherwise start on the box's ports, in the door's way. A host
-    /// already up restarts onto files that changed; at boot none is up yet. The row is tracked, as
-    /// [`PlatformBackend::adopt`] tracks it, for as long as it exists.
-    pub fn prepare_owners(&self, ledger: &Ledger) {
-        for seat in ledger.seats.iter().filter(|s| s.owner) {
-            let prepared = accounts::require_owner(&seat.account).and_then(|passwd| {
-                let fresh = self.prepare_owner(seat, &passwd)?;
-                self.track(&seat.id, Tracked::of(seat, &passwd));
-                Ok(fresh)
-            });
-            match prepared {
-                Ok(true) => user_host(&seat.account, "try-restart"),
-                Ok(false) => {}
-                Err(error) => {
-                    tracing::warn!(account = %seat.account, %error, "owner's host files not written")
-                }
-            }
-        }
-    }
-
-    /// Whether the seat's user, and nobody else, listens on the row's management port: its host,
-    /// not a squatter on the loopback.
-    fn serving(&self, seat: &Seat) -> bool {
-        let user = accounts::lookup(&seat.account).ok().flatten();
-        user.is_some_and(|user| session::port_held_by(seat.mgmt_port, user.uid))
-    }
-
-    /// Whether the seat's host answers: the unit is active and the host's management port is up,
-    /// and for the owner's row the runner has marked the headless host as its own.
-    fn is_ready(&self, seat: &Seat) -> bool {
-        self.serving(seat) && (!seat.owner || session::ready_path(&seat.account).exists())
-    }
-
-    /// Fails when a stop has been asked since `asked`, the count a start began at.
-    fn stopped_since(&self, asked: u64) -> Result<(), BackendError> {
-        if self.inner.stops.load(Ordering::SeqCst) == asked {
-            return Ok(());
-        }
-        Err(err("seat_stopped", "the seat was stopped while it started"))
-    }
-
-    /// Waits for the unit to be active and the host's management port to answer. A unit that
-    /// ends first, a stop or a timeout stops the seat and fails the start. `login`: the unit runs
-    /// the login helper, whose end says why ([`unit_ended`]).
-    fn wait_ready(&self, seat: &Seat, asked: u64, login: bool) -> Result<(), BackendError> {
-        let deadline = Instant::now() + START_TIMEOUT;
-        let failure = loop {
-            if let Err(stopped) = self.stopped_since(asked) {
-                break stopped;
-            }
-            let state = session::state(&seat.account)?;
-            match state.active.as_str() {
-                "active" if self.is_ready(seat) => return Ok(()),
-                "failed" | "inactive" => break unit_ended(seat, &state, login),
-                _ => {}
-            }
-            if Instant::now() >= deadline {
-                break err(
-                    "start_timeout",
-                    "seat did not open its management port within 90 seconds",
-                );
-            }
-            std::thread::sleep(Duration::from_millis(500));
-        };
-        let _ = self.stop_unit(seat);
-        Err(failure)
-    }
-
-    /// Removes what a row made under the state directory and `/run`. `delete_account`: the
-    /// account is a made seat's and goes with its home and its folders on the owner's library
-    /// drives, its user manager's drop-in first, while its uid can still be read. A person's
-    /// account, the owner's included, stays, and nothing of it is touched.
-    fn remove_files(
-        &self,
-        account: &str,
-        id: &SeatId,
-        delete_account: bool,
-    ) -> Result<(), BackendError> {
-        let mut reload = false;
-        if delete_account {
-            if let Some(source) = self.steam_source() {
-                libraries::forget(id, &source.root);
-            }
-            if let Ok(Some(user)) = accounts::lookup(account) {
-                let manager = session::manager_dropin(user.uid);
-                reload |= std::fs::remove_file(&manager).is_ok();
-                if let Some(dir) = manager.parent() {
-                    let _ = std::fs::remove_dir(dir);
-                }
-            }
-            accounts::delete(account, id)?;
-        }
-        shared::remove_seat_dirs(&self.inner.state, id)?;
-        let _ = std::fs::remove_file(session::env_path(account));
-        let dropin = session::dropin_dir(account);
-        if dropin.exists() {
-            let _ = std::fs::remove_dir_all(dropin);
-            reload = true;
-        }
-        if reload {
-            session::daemon_reload()?;
-        }
-        Ok(())
-    }
-
-    /// Runs the prerequisite checks now and keeps them for `Seating` to reuse.
-    fn recheck(&self) -> Vec<Diagnostic> {
-        let mut slot = self.inner.checks.lock().unwrap_or_else(|e| e.into_inner());
-        let checks = self.prerequisites();
-        *slot = Some((Instant::now(), checks.clone()));
-        checks
-    }
-
-    fn prerequisites(&self) -> Vec<Diagnostic> {
-        let mut out = Vec::new();
-        let mut check = |ok: bool, code: &str, good: &str, bad: &str| {
-            out.push(if ok {
-                Diagnostic::info(code, good)
-            } else {
-                Diagnostic::error(code, bad)
-            });
-        };
-        check(
-            Path::new("/run/systemd/system").is_dir(),
-            "systemd",
-            "systemd is the init system",
-            "This machine doesn't run systemd, which seats need.",
-        );
-        let logind = std::process::Command::new("systemctl")
-            .args(["is-active", "--quiet", "systemd-logind"])
-            .status()
-            .is_ok_and(|s| s.success());
-        check(
-            logind,
-            "logind",
-            "systemd-logind is running",
-            "systemd-logind isn't running, so a seat can't get a session.",
-        );
-        let group = |name: &str| accounts::group_gid(name).ok().flatten().is_some();
-        check(
-            group(socket::DOOR_GROUP),
-            "door_group",
-            "the punktfunk-door group exists",
-            "The punktfunk-door group doesn't exist; reinstall the package that creates it.",
-        );
-        check(
-            group("render"),
-            "render_group",
-            "the render group exists",
-            "The render group doesn't exist, so a seat can't use the graphics card.",
-        );
-        let render_node = std::fs::read_dir("/dev/dri").is_ok_and(|entries| {
-            entries
-                .flatten()
-                .any(|e| e.file_name().to_string_lossy().starts_with("renderD"))
-        });
-        check(
-            render_node,
-            "render_node",
-            "a GPU render node is present",
-            "No graphics card render node was found, so seats can't stream.",
-        );
-        check(
-            which("kwin_wayland").is_some() || which("gamescope").is_some(),
-            "compositor",
-            "a seat compositor is installed",
-            "Neither kwin_wayland nor gamescope is installed.",
-        );
-        let missing: Vec<&str> = [
-            "useradd",
-            "userdel",
-            "usermod",
-            "setfacl",
-            "loginctl",
-            "systemctl",
-            "setpriv",
-            "cp",
-        ]
-        .into_iter()
-        .filter(|tool| which(tool).is_none())
-        .collect();
-        check(
-            missing.is_empty(),
-            "tools",
-            "the account and ACL tools are installed",
-            &format!("These tools are missing: {}.", missing.join(", ")),
-        );
-        // What systemd would run, wherever the package put it.
-        let installed = run(
-            "seat_unit",
-            "systemctl",
-            &[
-                "show",
-                "punktfunk-seat@doctor.service",
-                "-p",
-                "LoadState",
-                "-p",
-                "ExecStart",
-                "-p",
-                "ExecStopPost",
-            ],
-        )
-        .is_ok_and(|show| {
-            let programs = exec_paths(&show);
-            show.lines().any(|l| l == "LoadState=loaded")
-                && programs.len() >= 2
-                && programs.iter().all(|p| p.is_file())
-        });
-        check(
-            installed,
-            "seat_unit",
-            "the seat unit and its scripts are installed",
-            "The seat unit or its scripts are missing; reinstall the host package.",
-        );
-        let box_dir = &self.inner.box_dir;
-        check(
-            box_dir.join("native-cert.pem").is_file() && box_dir.join("native-key.pem").is_file(),
-            "box_identity",
-            "the box has a host identity",
-            "The box has no host identity yet; start its host once.",
-        );
-        out
     }
 }
 
@@ -902,20 +580,32 @@ impl PlatformBackend for LinuxBackend {
         accounts::check_seat_name(&seat.account)?;
         let state = &self.inner.state;
         let gid = accounts::ensure_group(accounts::GAMES_GROUP)?;
-        shared::ensure_games(state, gid)?;
+        layout::ensure_games(state, gid)?;
         let passwd = accounts::ensure(seat, state)?;
         accounts::close_home(&passwd.home)?;
-        shared::ensure_seat_dirs(state, &seat.id, &passwd, self.owner_uid())?;
-        shared::provision_steam(state, &seat.id, &passwd, self.steam_source().as_ref());
+        layout::ensure_seat_dirs(state, &seat.id, &passwd, self.owner_uid())?;
+        steam_home::provision_steam(state, &seat.id, &passwd, self.steam_source().as_ref());
         Ok(())
     }
 
     /// The owner's row, for the account `door-helper` recorded and no other.
     fn adopt(&self, seat: &Seat) -> Result<(), BackendError> {
         let passwd = accounts::require_owner(&seat.account)?;
-        self.prepare_owner(seat, &passwd)?;
-        self.track(&seat.id, Tracked::of(seat, &passwd));
+        self.inner.apply_change(
+            seat,
+            Some(&passwd),
+            UnitChange::OwnerKnown,
+            Order::BeforeUnit,
+            None,
+        )?;
         Ok(())
+    }
+
+    /// The box owner's uid, known once the owner's row is prepared. It is the uid of the account
+    /// that `door-helper` recorded. The socket serves this uid as its one peer besides root and
+    /// the door, for Flatpak changes only. The ledger keeps the same uid on the owner's row.
+    fn owner_uid(&self) -> Option<u32> {
+        self.owner().map(|owner| owner.uid)
     }
 
     fn account_uid(&self, account: &str, ledger: &Ledger) -> Result<u32, BackendError> {
@@ -930,15 +620,15 @@ impl PlatformBackend for LinuxBackend {
     }
 
     /// A person's row, whose password [`Self::check_password`] passed: the account still resolves
-    /// to the recorded uid, then the row's directory is made. Nothing is made in the account, and
-    /// a refusal leaves nothing behind.
-    fn adopt_account(&self, seat: &Seat, _password: &Secret) -> Result<bool, BackendError> {
+    /// to the recorded uid, then the row's directory is made. Nothing is made in the account, so
+    /// release has nothing of it to take back, and a refusal leaves nothing behind.
+    fn adopt_account(&self, seat: &Seat, _password: &Secret) -> Result<Adopted, BackendError> {
         let passwd = accounts::require_person(seat)?;
-        let made = shared::ensure_person_dirs(&self.inner.state, &seat.id, &passwd);
+        let made = layout::ensure_person_dirs(&self.inner.state, &seat.id, &passwd);
         if made.is_err() {
-            let _ = shared::remove_seat_dirs(&self.inner.state, &seat.id);
+            let _ = layout::remove_seat_dirs(&self.inner.state, &seat.id);
         }
-        made.map(|()| false)
+        made.map(|()| Adopted::default())
     }
 
     fn account_owned(&self, seat: &Seat) -> Result<(), BackendError> {
@@ -950,10 +640,11 @@ impl PlatformBackend for LinuxBackend {
         seat: &Seat,
         edit: &mut dyn FnMut(&mut DeviceList, i64),
     ) -> Result<DeviceList, BackendError> {
-        if Own::of(seat) != Own::Person {
+        if SeatAccount::of(&seat.kind) != SeatAccount::Person {
             return Err(err("not_a_person", "only a person's row lists devices"));
         }
-        edit_devices(&self.inner, &seat.id, edit)
+        let mut guard = self.inner.copy_lock.lock();
+        edit_devices(&self.inner, &mut guard, &seat.id, edit)
     }
 
     fn box_fingerprint(&self) -> Result<[u8; 32], BackendError> {
@@ -961,99 +652,57 @@ impl PlatformBackend for LinuxBackend {
     }
 
     fn start(&self, seat: &Seat) -> Result<RuntimeStatus, BackendError> {
-        let asked = self.inner.stops.load(Ordering::SeqCst);
-        match Own::of(seat) {
-            Own::Owner => return self.start_owner(seat, asked),
-            Own::Person => return self.start_person(seat, asked, None),
-            Own::Seat => {}
-        }
-        let (box_dir, state) = (&self.inner.box_dir, &self.inner.state);
-        let passwd = accounts::require(seat)?;
-        accounts::close_home(&passwd.home)?;
-        let games = accounts::ensure_group(accounts::GAMES_GROUP)?;
-        shared::ensure_games(state, games)?;
-        shared::ensure_seat_dirs(state, &seat.id, &passwd, self.owner_uid())?;
-        let reader = shared::Reader::group(passwd.gid);
-        shared::refresh_trust(box_dir, state, &seat.id, reader)?;
-        shared::refresh_seat_library(state, &seat.id, reader)?;
-        let unit = session::unit(&seat.account);
-        unit_hook(&self.inner, &seat.account, Some(passwd.uid));
-        // A unit already up keeps its token: the host read it when it started.
-        if !session::state(&seat.account)?.live() {
-            if session::port_taken(seat.mgmt_port) {
-                return Err(err(
-                    "port_in_use",
-                    format!("management port {} is already in use", seat.mgmt_port),
-                ));
-            }
-            let token = session::mint_token();
-            let door = accounts::lookup("punktfunk")?;
-            shared::write_host_token(
-                state,
-                &seat.id,
-                &session::token_line(&token),
-                shared::token_owner(door.as_ref()),
-            )?;
-            let source = self.steam_source();
-            let root = source.as_ref().map(|s| s.root.as_path());
-            let owner = self.owner();
-            let shares = libraries::share(box_dir, state, &seat.id, &passwd, root, owner.as_ref());
-            let shown = shares.as_ref().map_or(&[][..], |s| s.libraries.as_slice());
-            libraries::register(state, &seat.id, &passwd, shown);
-            let browser = session::browser(box_dir);
-            session::write_unit_files(
-                seat,
-                &passwd.home,
-                state,
-                &token,
-                Some((passwd.uid, passwd.gid)),
-                shares.as_ref(),
-                &browser,
-            )?;
-            self.stopped_since(asked)?;
-            let _ = run("systemctl_failed", "systemctl", &["reset-failed", &unit]);
-            run("systemctl_failed", "systemctl", &["start", &unit])?;
-        }
-        self.track(&seat.id, Tracked::of(seat, &passwd));
-        self.wait_ready(seat, asked, false)?;
-        Ok(RuntimeStatus::running())
+        let asked = self.stops(&seat.id);
+        self.start_row(seat, asked, None)
     }
 
-    /// A person's row, started with the password they proved the start with: [`login_with`]
-    /// decides whether that password opens their session.
+    /// A person's row, started with the password they proved the start with:
+    /// [`start::login_with`] decides whether that password opens their session.
     fn start_with_password(
         &self,
         seat: &Seat,
         password: &Secret,
     ) -> Result<RuntimeStatus, BackendError> {
-        if Own::of(seat) != Own::Person {
+        if SeatAccount::of(&seat.kind) != SeatAccount::Person {
             return self.start(seat);
         }
-        let asked = self.inner.stops.load(Ordering::SeqCst);
-        self.start_person(seat, asked, Some(password))
+        let asked = self.stops(&seat.id);
+        self.start_row(seat, asked, Some(password))
     }
 
-    /// Ends the headless session. A host in the owner's own login stays: it isn't the unit's.
+    /// Ends the headless session, then levels the row's lent pads with what still runs: parked,
+    /// unless the owner's own login hosts the row. A host in that login stays: it isn't the
+    /// unit's. The status is read for the pads alone.
     fn stop(&self, seat: &Seat) -> Result<RuntimeStatus, BackendError> {
-        self.inner.stops.fetch_add(1, Ordering::SeqCst);
+        self.ask_stop(&seat.id);
         self.stop_unit(seat)?;
+        if !seat.lent.is_empty() {
+            let live = self.status(seat).is_ok_and(|s| lent::runs(&s.state));
+            self.inner.apply_change(
+                seat,
+                None,
+                UnitChange::Observed { running: live },
+                Order::BeforeUnit,
+                None,
+            )?;
+        }
         Ok(RuntimeStatus::stopped())
     }
 
     /// The owner's row takes the box's library with it: it was the door's, and the door goes too.
     /// A row the owner's new row has replaced leaves the library, which is the new one's. A
     /// person's row releases the account: its unit stops and what the row made goes, its device
-    /// list included, and nothing of the account does.
+    /// list included, and nothing of the account does. Once its files are gone, the row's lent
+    /// pads are the desk's again.
     fn remove(&self, seat: &Seat) -> Result<(), BackendError> {
-        let _level = self.inner.level.lock().unwrap_or_else(|e| e.into_inner());
-        let kind = Own::of(seat);
+        let mut guard = self.inner.copy_lock.lock();
+        let kind = SeatAccount::of(&seat.kind);
         // Before the unit is stopped: ending a stranger's sessions is not removing a seat.
-        if kind.ours() {
+        if kind.made() {
             accounts::refuse_foreign(&seat.account, &seat.id)?;
         }
-        self.stop_unit(seat)?;
-        self.untrack(&seat.id);
-        if seat.owner {
+        stop_unit(&self.inner, seat, UnitChange::Deleting, Some(&mut guard))?;
+        if seat.kind.is_owner() {
             let mut owner = self.inner.owner.lock().unwrap_or_else(|e| e.into_inner());
             if owner
                 .as_ref()
@@ -1061,32 +710,49 @@ impl PlatformBackend for LinuxBackend {
             {
                 *owner = None;
                 drop(owner);
-                shared::remove_box_library(&self.inner.state)
+                library_copy::remove_box_library(&self.inner.state)
                     .map_err(|e| err("box_library", format!("remove the box library: {e}")))?;
             }
         }
-        let removed = self.remove_files(&seat.account, &seat.id, kind.ours());
-        let mut devices = self.inner.devices.lock().unwrap_or_else(|e| e.into_inner());
-        devices.remove(&seat.id);
+        let removed = self.remove_files(&seat.account, &seat.id, kind.made());
+        guard.devices().remove(&seat.id);
+        if removed.is_ok() {
+            self.inner.apply_change(
+                seat,
+                None,
+                UnitChange::Deleted,
+                Order::BeforeUnit,
+                Some(&mut guard),
+            )?;
+        }
         removed
     }
 
     fn status(&self, seat: &Seat) -> Result<RuntimeStatus, BackendError> {
         let state = session::state(&seat.account)?;
-        if seat.owner {
+        if seat.kind.is_owner() {
             return Ok(self.owner_status(seat, &state));
         }
         Ok(state.runtime())
     }
 
-    /// A unit found up is tracked and gets its proxy; one that is down loses both. A unit between
-    /// the two, stopping, keeps them: a restart rebuilds its namespace on the same proxy.
-    /// The owner's row stays tracked from its adoption. A person's row is tracked while its unit
-    /// is, and has no proxy: its pads come from the broker, and the hook is a made seat's. A
-    /// person's unit found down ends every presence on its row.
+    /// Brings a seat's resources in line with the unit state the service just read. Its lent
+    /// pads go to it while its unit runs or starts, and are parked otherwise. A unit found up
+    /// whose user the pad broker doesn't serve yet gets [`UnitChange::FoundUp`]. A unit found
+    /// down gets [`UnitChange::Stopped`]. A unit that is stopping keeps its resources: a restart
+    /// rebuilds its namespace on the same uinput stand-in. The owner's row is tracked from its
+    /// adoption, so no account is looked up for it.
     fn reconcile(&self, seat: &Seat, status: &RuntimeStatus) {
-        let kind = Own::of(seat);
-        if kind == Own::Owner {
+        let live = lent::runs(&status.state);
+        let _ = self.inner.apply_change(
+            seat,
+            None,
+            UnitChange::Observed { running: live },
+            Order::BeforeUnit,
+            None,
+        );
+        let kind = SeatAccount::of(&seat.kind);
+        if kind == SeatAccount::Owner {
             return;
         }
         match status.state {
@@ -1097,26 +763,29 @@ impl PlatformBackend for LinuxBackend {
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .contains_key(&seat.id);
-                let found = if kind.ours() {
+                let found = if kind.made() {
                     accounts::require(seat)
                 } else {
                     accounts::require_person(seat)
                 };
                 if !known && let Ok(passwd) = found {
-                    self.track(&seat.id, Tracked::of(seat, &passwd));
-                    if kind.ours() {
-                        unit_hook(&self.inner, &seat.account, Some(passwd.uid));
+                    for order in [Order::AfterUnit, Order::BeforeUnit] {
+                        let _ = self.inner.apply_change(
+                            seat,
+                            Some(&passwd),
+                            UnitChange::FoundUp,
+                            order,
+                            None,
+                        );
                     }
                 }
             }
             RuntimeState::Stopping => {}
             _ => {
-                self.untrack(&seat.id);
-                if kind.ours() {
-                    unit_hook(&self.inner, &seat.account, None);
-                }
-                if kind == Own::Person {
-                    end_presence(&self.inner, &seat.id);
+                for order in [Order::AfterUnit, Order::BeforeUnit] {
+                    let _ = self
+                        .inner
+                        .apply_change(seat, None, UnitChange::Stopped, order, None);
                 }
             }
         }
@@ -1125,19 +794,19 @@ impl PlatformBackend for LinuxBackend {
     /// A root-owned copy of the certificate the seat's host serves, for the service to pin: from
     /// `~/.config/punktfunk`, or for a person's row from the row's own config directory. Either
     /// is a user's, which root doesn't own, so the copy is taken through directory handles and
-    /// never waits on what is there ([`shared::copy_pin`]).
+    /// never waits on what is there ([`trust_copy::copy_pin`]).
     fn host_config_dir(&self, seat: &Seat) -> Option<PathBuf> {
         let state = &self.inner.state;
-        let dir = shared::pin_dir(state, &seat.id);
-        let copied = match Own::of(seat) {
-            Own::Owner => {
-                shared::copy_pin(&accounts::require_owner(&seat.account).ok()?.home, &dir)
+        let dir = trust_copy::pin_dir(state, &seat.id);
+        let copied = match SeatAccount::of(&seat.kind) {
+            SeatAccount::Owner => {
+                trust_copy::copy_pin(&accounts::require_owner(&seat.account).ok()?.home, &dir)
             }
-            Own::Person => {
+            SeatAccount::Person => {
                 accounts::require_person(seat).ok()?;
-                shared::copy_person_pin(state, &seat.id, &dir)
+                trust_copy::copy_person_pin(state, &seat.id, &dir)
             }
-            Own::Seat => shared::copy_pin(&accounts::require(seat).ok()?.home, &dir),
+            SeatAccount::Made => trust_copy::copy_pin(&accounts::require(seat).ok()?.home, &dir),
         };
         if let Err(error) = copied {
             tracing::debug!(seat = %seat.id, %error, "seat host's certificate not read");
@@ -1145,27 +814,31 @@ impl PlatformBackend for LinuxBackend {
         Some(dir)
     }
 
+    fn seat_limit(&self) -> usize {
+        session::seat_limit(&self.inner.box_dir)
+    }
+
     fn doctor(&self, ledger: &Ledger) -> Result<Vec<Diagnostic>, BackendError> {
         let mut out = self.recheck();
-        out.extend(fence::diagnostics());
+        out.extend(node_owner::diagnostics());
         for seat in &ledger.seats {
             let found = accounts::lookup(&seat.account)?;
-            let kind = Own::of(seat);
+            let kind = SeatAccount::of(&seat.kind);
             let owned = found.as_ref().is_some_and(|found| match kind {
-                Own::Owner => accounts::is_ordinary(found),
-                Own::Person => seat.adopted_uid == Some(found.uid),
-                Own::Seat => accounts::owned_by(found, &seat.id),
+                SeatAccount::Owner => accounts::is_ordinary(found),
+                SeatAccount::Person => seat.kind.uid() == Some(found.uid),
+                SeatAccount::Made => accounts::owned_by(found, &seat.id),
             });
             let (good, bad) = match kind {
-                Own::Owner => (
+                SeatAccount::Owner => (
                     "the owner's account exists and is an ordinary user",
                     "the owner's account is gone or isn't an ordinary user",
                 ),
-                Own::Person => (
+                SeatAccount::Person => (
                     "the account is the user this profile adopted",
                     "the account is gone or its name now belongs to another user",
                 ),
-                Own::Seat => (
+                SeatAccount::Made => (
                     "account marker matches the exact seat ID",
                     "account is absent or its marker does not match",
                 ),
@@ -1176,27 +849,66 @@ impl PlatformBackend for LinuxBackend {
                 } else {
                     DiagnosticLevel::Error
                 },
-                code: "account_marker".into(),
-                message: if owned { good } else { bad }.into(),
                 seat_id: Some(seat.id.clone()),
+                ..Diagnostic::info("account_marker", if owned { good } else { bad })
             });
             let state = session::state(&seat.account)?;
+            tracing::debug!(
+                seat = %seat.id,
+                active = %state.active,
+                sub = %state.sub,
+                result = %state.result,
+                "seat unit state"
+            );
+            let runtime = state.runtime().state;
+            let (id, message) = match runtime {
+                RuntimeState::Running => ("seatcheck_child_state_running", "Running."),
+                RuntimeState::Starting => ("seatcheck_child_state_starting", "Starting…"),
+                RuntimeState::Stopping => ("seatcheck_child_state_stopping", "Stopping…"),
+                RuntimeState::Failed => ("seatline_not_started", "This seat didn't start."),
+                RuntimeState::Stopped | RuntimeState::Unknown => (
+                    "seatcheck_child_state_stopped",
+                    "Stopped. It starts when its player connects.",
+                ),
+            };
             out.push(Diagnostic {
-                level: if state.runtime().state == RuntimeState::Failed {
+                level: if runtime == RuntimeState::Failed {
                     DiagnosticLevel::Error
                 } else {
                     DiagnosticLevel::Info
                 },
-                code: "unit_state".into(),
-                message: format!(
-                    "unit is {} ({}), last result {}",
-                    state.active, state.sub, state.result
-                ),
                 seat_id: Some(seat.id.clone()),
+                ..Diagnostic::info("unit_state", message).worded(id)
             });
-            if kind == Own::Person {
-                let unreadable =
-                    with_devices(&self.inner, &seat.id, |held, _| Ok(held.unreadable.clone()))?;
+            let running = kind == SeatAccount::Made && runtime == RuntimeState::Running;
+            let missed = (found.as_ref().filter(|_| running))
+                .and_then(|passwd| reach::missed(&passwd.home))
+                .filter(|missed| reach::this_run(missed, &session::unit(&seat.account)));
+            if let Some(missed) = missed {
+                let (id, message) = if missed.listed() {
+                    (
+                        "seatcheck_steam_libraries_unreachable",
+                        "Its Steam can't open the host's game libraries, so their games are \
+                         missing here. Restart the seat, and report a bug if they're still missing.",
+                    )
+                } else {
+                    (
+                        "seatcheck_steam_sandboxed",
+                        "Its Steam is a Flatpak or Snap app, which doesn't see the host's game \
+                         libraries, so their games are missing here. Install the distribution's \
+                         Steam package on the host to share them.",
+                    )
+                };
+                out.push(Diagnostic {
+                    seat_id: Some(seat.id.clone()),
+                    ..Diagnostic::warning("steam_libraries", message).worded(id)
+                });
+            }
+            if kind == SeatAccount::Person {
+                let mut guard = self.inner.copy_lock.lock();
+                let unreadable = with_devices(&self.inner, &mut guard, &seat.id, |held, _| {
+                    Ok(held.unreadable.clone())
+                })?;
                 if let Some(cause) = unreadable {
                     out.push(devices::unreadable_diagnostic(&seat.id, &cause));
                 }
@@ -1209,8 +921,9 @@ impl PlatformBackend for LinuxBackend {
         Ok(out)
     }
 
-    /// The checks are the last ones run within [`CHECKS_FRESH`]: the door asks every 2 s and
-    /// reads `enabled`, which is constant. Doctor and Enable run them afresh.
+    /// The checks are the last ones run within [`CHECKS_FRESH`], so a frequent caller doesn't fork
+    /// `systemctl` and walk `PATH` each time. `enabled` is constant. Doctor and Enable run them
+    /// afresh.
     fn seating(&self) -> Result<SeatingStatus, BackendError> {
         let mut slot = self.inner.checks.lock().unwrap_or_else(|e| e.into_inner());
         let checks = cached(&mut slot, Instant::now(), || self.prerequisites());
@@ -1248,384 +961,36 @@ impl PlatformBackend for LinuxBackend {
     fn remove_flatpak(&self, id: &str, purge: bool) -> Result<(), BackendError> {
         flatpak::remove(id, purge)
     }
-}
 
-impl LinuxBackend {
-    /// The owner's row up. With the owner at the machine their own login hosts it: the headless
-    /// unit stays down and the owner's user host is started if it isn't running. Otherwise the
-    /// unit brings up the headless session and the host in it, whose runner stands the owner's
-    /// user host down first.
-    fn start_owner(&self, seat: &Seat, asked: u64) -> Result<RuntimeStatus, BackendError> {
-        let passwd = accounts::require_owner(&seat.account)?;
-        self.prepare_owner(seat, &passwd)?;
-        self.track(&seat.id, Tracked::of(seat, &passwd));
-        if owner_at_desk(&seat.account) {
-            user_host(&seat.account, "start");
-            self.wait_port(seat, asked)?;
-            return Ok(RuntimeStatus::running());
-        }
-        let unit = session::unit(&seat.account);
-        // A unit already up keeps its token: the host read it when it started.
-        if !session::state(&seat.account)?.live() {
-            self.write_owner_files(seat, &passwd, &session::mint_token())?;
-            self.stopped_since(asked)?;
-            let _ = run("systemctl_failed", "systemctl", &["reset-failed", &unit]);
-            run("systemctl_failed", "systemctl", &["start", &unit])?;
-        }
-        self.wait_ready(seat, asked, false)?;
-        Ok(RuntimeStatus::running())
+    fn install_emulator(&self, id: &str) -> Result<String, BackendError> {
+        emulators::install(id)
     }
 
-    /// A person's row up, on their own account. With them at the machine nothing starts: their
-    /// login is theirs, and the headless session would sit beside it uninvited. Otherwise the
-    /// unit brings up the headless session and a contract seat's host in it, which admits only
-    /// the devices the row's list does. The account is checked first, and what is made is the
-    /// row's own, never in the account. A cold start with `password` runs the login helper when
-    /// [`login_with`] says so, and hands it the password through [`handover`] while this waits;
-    /// a helper that ended before a session falls back to the plain start.
-    fn start_person(
-        &self,
-        seat: &Seat,
-        asked: u64,
-        password: Option<&Secret>,
-    ) -> Result<RuntimeStatus, BackendError> {
-        let passwd = accounts::require_person(seat)?;
-        if owner_at_desk(&seat.account) {
+    fn remove_emulator(&self, id: &str) -> Result<(), BackendError> {
+        emulators::remove(id)
+    }
+
+    fn desk_pads(&self, ledger: &Ledger) -> Result<Vec<PresentPad>, BackendError> {
+        Ok(self.inner.lent.desk_pads(ledger))
+    }
+
+    fn lendable_pad(&self, key: &str, ledger: &Ledger) -> Result<PresentPad, BackendError> {
+        self.inner.lent.lendable_pad(key, ledger)
+    }
+
+    fn settle_pads(&self, ledger: &Ledger, keys: &[String]) -> Result<(), BackendError> {
+        self.inner.lent.settle(ledger, keys)
+    }
+
+    fn sync_library(&self) -> Result<bool, BackendError> {
+        let Some(_guard) = self.inner.copy_lock.lock_within(LIBRARY_SYNC_WAIT) else {
             return Err(err(
-                "account_at_desk",
-                format!(
-                    "{} is signed in at the machine. Try again once they have signed out.",
-                    seat.account
-                ),
+                "busy",
+                "another change holds the copies; the next tick levels the library",
             ));
-        }
-        let (box_dir, state) = (&self.inner.box_dir, &self.inner.state);
-        shared::ensure_person_dirs(state, &seat.id, &passwd)?;
-        let reader = shared::Reader::person(passwd.uid, passwd.gid);
-        person_trust(&self.inner, &seat.id, reader)?;
-        shared::refresh_seat_library(state, &seat.id, reader)?;
-        let mut written = None;
-        // A unit already up keeps its token: the host read it when it started.
-        if !session::state(&seat.account)?.live() {
-            if session::port_taken(seat.mgmt_port) {
-                return Err(err(
-                    "port_in_use",
-                    format!("management port {} is already in use", seat.mgmt_port),
-                ));
-            }
-            let token = session::mint_token();
-            let door = accounts::lookup("punktfunk")?;
-            shared::write_host_token(
-                state,
-                &seat.id,
-                &session::token_line(&token),
-                shared::token_owner(door.as_ref()),
-            )?;
-            let browser = session::browser(box_dir);
-            session::write_unit_files(seat, &passwd.home, state, &token, None, None, &browser)?;
-            let label =
-                (self.inner.login_label.get().cloned()).unwrap_or_else(handover::Label::unbound);
-            if label == handover::Label::Missing && password.is_some() {
-                tracing::warn!(account = %seat.account,
-                    cause = "the login socket doesn't carry PID 1's SELinux context",
-                    "seat started without the wallet login");
-            }
-            let off = self.inner.helper_off.load(Ordering::SeqCst);
-            let login = login_with(password, &label, off);
-            let dropin = login
-                .as_ref()
-                .and_then(|(_, context)| login_dropin(context.as_deref()));
-            let password = login.map(|(password, _)| password);
-            if password.is_some() && dropin.is_none() {
-                tracing::warn!(account = %seat.account, cause = "this binary's path can't go in a unit file",
-                    "seat started without the wallet login");
-            }
-            written = dropin.is_some().then(|| LoginDropin(&seat.account));
-            session::set_login(&seat.account, dropin.as_deref())?;
-            self.stopped_since(asked)?;
-            let unit = session::unit(&seat.account);
-            let _ = run("systemctl_failed", "systemctl", &["reset-failed", &unit]);
-            let handover = &self.inner.handover;
-            let offer = password
-                .filter(|_| written.is_some())
-                .map(|password| handover.offer(&seat.account, password, Instant::now()));
-            run("systemctl_failed", "systemctl", &["start", &unit])?;
-            if let Some(offer) = offer {
-                offer.wait(|| session::state(&seat.account).is_ok_and(|s| s.live()));
-            }
-        }
-        self.track(&seat.id, Tracked::of(seat, &passwd));
-        let ready = self.wait_ready(seat, asked, written.is_some());
-        drop(written);
-        match ready {
-            Err(error) if [LOGIN_FALLBACK, LOGIN_TRIPPED].contains(&error.code.as_str()) => {
-                let tripped = error.code == LOGIN_TRIPPED;
-                if tripped && !self.inner.helper_off.swap(true, Ordering::SeqCst) {
-                    tracing::warn!("login helper off until the seat supervisor restarts");
-                }
-                tracing::warn!(account = %seat.account, cause = %error.message,
-                    "seat started without the wallet login");
-                self.start_plain(seat, &passwd, asked)
-            }
-            ready => ready.map(|()| RuntimeStatus::running()),
-        }
+        };
+        refresh_box_library(&self.inner)
     }
-
-    /// `seat`'s unit started again as systemd's own login opens it, after the login helper ended
-    /// before a session.
-    fn start_plain(
-        &self,
-        seat: &Seat,
-        passwd: &accounts::Passwd,
-        asked: u64,
-    ) -> Result<RuntimeStatus, BackendError> {
-        self.stopped_since(asked)?;
-        let unit = session::unit(&seat.account);
-        let _ = run("systemctl_failed", "systemctl", &["reset-failed", &unit]);
-        run("systemctl_failed", "systemctl", &["start", &unit])?;
-        self.track(&seat.id, Tracked::of(seat, passwd));
-        self.wait_ready(seat, asked, false)?;
-        Ok(RuntimeStatus::running())
-    }
-
-    fn wait_port(&self, seat: &Seat, asked: u64) -> Result<(), BackendError> {
-        let deadline = Instant::now() + START_TIMEOUT;
-        while !self.serving(seat) {
-            self.stopped_since(asked)?;
-            if Instant::now() >= deadline {
-                return Err(err(
-                    "start_timeout",
-                    "the owner's host did not open its management port within 90 seconds",
-                ));
-            }
-            std::thread::sleep(Duration::from_millis(500));
-        }
-        Ok(())
-    }
-
-    /// The owner's row as it is: the headless unit's state while it runs, else running when the
-    /// owner is at the machine and their own host answers on the row's ports, else stopped. A host
-    /// the owner's manager keeps without a login has no desktop to stream, so it isn't the row.
-    fn owner_status(&self, seat: &Seat, state: &session::UnitState) -> RuntimeStatus {
-        if state.live() {
-            if state.active == "active" && !self.is_ready(seat) {
-                return RuntimeStatus {
-                    state: RuntimeState::Starting,
-                    detail: Some("starting".into()),
-                };
-            }
-            return state.runtime();
-        }
-        if self.serving(seat) && owner_at_desk(&seat.account) {
-            return RuntimeStatus::running();
-        }
-        state.runtime()
-    }
-}
-
-/// While a seat runs: refreshes its trust copy when the box's files change, the environment file
-/// of a row on a person's own account, and, for a seat other than the owner's, the box's library,
-/// which follows the owner's own first. A person's pairing list follows who its row admits, as
-/// presence runs out. Ends a person's headless session when they sit down at the machine, and
-/// repairs the games folder's ACL mask after a made seat stops and every [`ACL_EVERY`]. The
-/// owner's row stays listed while its host is the owner's own, which reads the same copy. Ends
-/// when the backend is dropped.
-fn keep_level(inner: Weak<Inner>) {
-    let mut acl_at = Instant::now();
-    let mut failing: HashSet<SeatId> = HashSet::new();
-    let mut library_failing = false;
-    loop {
-        std::thread::sleep(TRUST_TICK);
-        let Some(inner) = inner.upgrade() else { return };
-        // Logged once per outage, like a trust copy below.
-        match refresh_box_library(&inner) {
-            Ok(_) => library_failing = false,
-            Err(error) if !library_failing => {
-                library_failing = true;
-                tracing::warn!(%error, "box library not copied");
-            }
-            Err(_) => {}
-        }
-        let seats: Vec<(SeatId, Tracked)> = inner
-            .running
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .iter()
-            .map(|(id, tracked)| (id.clone(), tracked.clone()))
-            .collect();
-        for (id, tracked) in &seats {
-            let level = inner.level.lock().unwrap_or_else(|e| e.into_inner());
-            // Removed since the list was taken: its files are gone and stay gone.
-            let tracked_now = inner.running.lock().unwrap_or_else(|e| e.into_inner());
-            if !tracked_now.contains_key(id) {
-                continue;
-            }
-            drop(tracked_now);
-            let trust = match &tracked.guest {
-                Some((seat, _)) if !seat.owner => person_trust(&inner, id, tracked.reader),
-                _ => shared::refresh_trust(&inner.box_dir, &inner.state, id, tracked.reader),
-            };
-            let refreshed = trust
-                .and_then(|_| match &tracked.guest {
-                    Some((seat, passwd)) => rewrite_env(&inner, seat, passwd).map(|_| ()),
-                    None => Ok(()),
-                })
-                .and_then(|()| match &tracked.guest {
-                    Some((seat, _)) if seat.owner => Ok(false),
-                    _ => shared::refresh_seat_library(&inner.state, id, tracked.reader),
-                });
-            drop(level);
-            match refreshed {
-                Ok(_) => {
-                    failing.remove(id);
-                }
-                // Logged once per outage, not every tick.
-                Err(error) if failing.insert(id.clone()) => {
-                    tracing::warn!(seat = %id, %error, "trust copy not refreshed");
-                }
-                Err(_) => {}
-            }
-            if let Some((seat, _)) = &tracked.guest {
-                yield_to_the_desk(&inner, seat);
-            }
-        }
-        let seat_up = seats.iter().any(|(_, tracked)| tracked.guest.is_none());
-        let due = seat_up && acl_at.elapsed() >= ACL_EVERY;
-        if inner.acl_dirty.swap(false, Ordering::SeqCst) || due {
-            acl_at = Instant::now();
-            if let Err(error) = shared::fix_acl(&inner.state) {
-                tracing::warn!(%error, "games ACL mask not repaired");
-            }
-        }
-    }
-}
-
-/// The one choice of how a person's cold start opens their session: through the login helper,
-/// with the password the person proved the start with, so what their own login unlocks with it
-/// unlocks here too; without one, or once the helper is `off`, as systemd's `PAMName=` opens
-/// it. With SELinux on, the helper runs in PID 1's context, the one systemd's own PAM child
-/// has: pam_selinux computes the session's context from the caller's, so every user gets what
-/// today's start gives them, a confined one included. That needs the login socket to carry the
-/// context too ([`handover::Label::Init`]); without it, today's start. A switch for the wallet
-/// login goes here.
-fn login_with<'a>(
-    password: Option<&'a Secret>,
-    label: &handover::Label,
-    off: bool,
-) -> Option<(&'a Secret, Option<String>)> {
-    let context = match label {
-        handover::Label::Off => None,
-        handover::Label::Init(context) => Some(context.clone()),
-        handover::Label::Missing => return None,
-    };
-    password
-        .filter(|_| !off)
-        .map(|password| (password, context))
-}
-
-/// Removes `.0`'s login drop-in when it drops: every way out of a start that wrote one, so a
-/// restart or the next start runs the plain unit.
-struct LoginDropin<'a>(&'a str);
-
-impl Drop for LoginDropin<'_> {
-    fn drop(&mut self) {
-        if let Err(error) = session::set_login(self.0, None) {
-            tracing::warn!(account = %self.0, %error, "login drop-in not removed");
-        }
-    }
-}
-
-/// The login drop-in for this binary in SELinux `context`, `None` when its path can't go in a
-/// unit file. After an upgrade replaced the file, the link names the new one with a
-/// ` (deleted)` suffix.
-fn login_dropin(context: Option<&str>) -> Option<String> {
-    let exe = std::env::current_exe().ok()?;
-    let path = exe.to_str()?;
-    let path = Path::new(path.strip_suffix(" (deleted)").unwrap_or(path));
-    session::render_login(path, context)
-}
-
-/// The error of a start through the login helper that ended before a session: the start goes
-/// on without it. The gate already admitted the person, so the helper never refuses.
-const LOGIN_FALLBACK: &str = "login_fallback";
-/// [`LOGIN_FALLBACK`] that also turns the helper off ([`login::Fallback::trips`]).
-const LOGIN_TRIPPED: &str = "login_tripped";
-
-/// Why `seat`'s start failed once its unit ended in `state`. With `login`, a login helper that
-/// ended before a session says [`LOGIN_FALLBACK`] or [`LOGIN_TRIPPED`], with the operator's
-/// cause.
-fn unit_ended(seat: &Seat, state: &session::UnitState, login: bool) -> BackendError {
-    let account = &seat.account;
-    match login.then(|| login::fallback(state.ended)).flatten() {
-        Some(fallback) if fallback.trips => err(LOGIN_TRIPPED, fallback.cause),
-        Some(fallback) => err(LOGIN_FALLBACK, fallback.cause),
-        None => err(
-            "seat_exited",
-            format!(
-                "seat unit ended ({}); journalctl -u {} says why",
-                state.result,
-                session::unit(account)
-            ),
-        ),
-    }
-}
-
-/// Writes the environment file of a row on a person's own account again with the token it holds,
-/// as the box's Seat defaults stand now: Browser streaming reaches its host at the next start.
-/// The owner's is handed to the owner, whose own host reads it; another person's stays root's.
-/// `None` when the file holds no token, `Some(true)` when it changed.
-fn rewrite_env(
-    inner: &Inner,
-    seat: &Seat,
-    passwd: &accounts::Passwd,
-) -> Result<Option<bool>, BackendError> {
-    let Some(token) = session::env_token(&seat.account) else {
-        return Ok(None);
-    };
-    let browser = session::browser(&inner.box_dir);
-    let handed = seat.owner.then_some((passwd.uid, passwd.gid));
-    let changed = session::write_env(seat, &passwd.home, &inner.state, &token, handed, &browser)?;
-    if changed {
-        tracing::info!(account = %seat.account, browser = browser.on,
-            "environment file rewritten for its host's next start");
-    }
-    Ok(Some(changed))
-}
-
-/// The physical login wins: when the row's user has a session at the machine and the row's
-/// headless unit is up, the unit ends. The owner's own host then takes the row; another person's
-/// row stays down. Their session is never touched, so what they have on the monitor stays as it
-/// is.
-fn yield_to_the_desk(inner: &Inner, seat: &Seat) {
-    let account = &seat.account;
-    let live = session::state(account).is_ok_and(|s| s.live());
-    if !Own::of(seat).yields_to_the_desk() || !live || !owner_at_desk(account) {
-        return;
-    }
-    tracing::info!(%account, "user at the machine: ending the headless session");
-    match stop_unit(inner, seat) {
-        Ok(()) if seat.owner => user_host(account, "start"),
-        Ok(()) => {}
-        Err(error) => tracing::warn!(%account, %error, "headless session not ended"),
-    }
-}
-
-/// `name` on `PATH`, or in the system directories a service's `PATH` may omit.
-fn which(name: &str) -> Option<PathBuf> {
-    let path = std::env::var_os("PATH").unwrap_or_default();
-    std::env::split_paths(&path)
-        .chain(["/usr/sbin", "/usr/bin", "/sbin", "/bin"].map(PathBuf::from))
-        .map(|dir| dir.join(name))
-        .find(|candidate| candidate.is_file())
-}
-
-/// The programs in `systemctl show`'s `Exec*` lines: each `{ path=<program> ; argv[]=… }`.
-fn exec_paths(show: &str) -> Vec<PathBuf> {
-    show.split("path=")
-        .skip(1)
-        .filter_map(|rest| rest.split_whitespace().next())
-        .map(PathBuf::from)
-        .collect()
 }
 
 #[cfg(test)]
@@ -1638,9 +1003,9 @@ mod tests {
         let (gone, stopped_create, started) =
             (SeatId::random(), SeatId::random(), SeatId::random());
         for id in [&stopped_create, &started] {
-            std::fs::create_dir_all(super::shared::seat_dir(state.path(), id)).unwrap();
+            std::fs::create_dir_all(super::layout::seat_dir(state.path(), id)).unwrap();
         }
-        std::fs::create_dir_all(super::shared::host_dir(state.path(), &started)).unwrap();
+        std::fs::create_dir_all(super::layout::host_dir(state.path(), &started)).unwrap();
         assert!(!super::reapable(state.path(), &gone), "no seat directory");
         assert!(super::reapable(state.path(), &stopped_create));
         assert!(!super::reapable(state.path(), &started), "it has run");
@@ -1653,42 +1018,24 @@ mod tests {
         }
     }
 
-    #[test]
-    fn doctor_reads_the_programs_systemd_would_run() {
-        let show = "LoadState=loaded\n\
-            ExecStart={ path=/nix/store/abc-seats/libexec/punktfunk/seat-session ; argv[]=/nix/store/abc-seats/libexec/punktfunk/seat-session ; ignore_errors=no }\n\
-            ExecStopPost={ path=/nix/store/abc-seats/libexec/punktfunk/seat-reap ; argv[]=x %i ; ignore_errors=no }\n";
-        assert_eq!(
-            super::exec_paths(show),
-            [
-                std::path::PathBuf::from("/nix/store/abc-seats/libexec/punktfunk/seat-session"),
-                std::path::PathBuf::from("/nix/store/abc-seats/libexec/punktfunk/seat-reap"),
-            ]
-        );
-        assert!(super::exec_paths("LoadState=not-found\nExecStart=\n").is_empty());
-    }
-
+    use super::sync::tests::backend;
     use super::*;
 
-    /// The checks run once, then are reused until they are `CHECKS_FRESH` old.
-    #[test]
-    fn the_seating_checks_are_reused_while_they_are_fresh() {
-        let (mut slot, start) = (None, Instant::now());
-        let mut runs = 0;
-        let mut ask = |slot: &mut _, at: Instant| {
-            cached(slot, at, || {
-                runs += 1;
-                vec![Diagnostic::info("run", runs.to_string())]
-            })
-        };
-        assert_eq!(ask(&mut slot, start)[0].message, "1");
-        assert_eq!(ask(&mut slot, start + CHECKS_FRESH / 2)[0].message, "1");
-        assert_eq!(ask(&mut slot, start + CHECKS_FRESH)[0].message, "2");
-        assert_eq!(ask(&mut slot, start + CHECKS_FRESH * 3 / 2)[0].message, "2");
-    }
+    /// What the tests set up or ask of a backend without performing a whole unit change.
+    impl LinuxBackend {
+        pub(super) fn track(&self, id: &SeatId, tracked: Tracked) {
+            let mut running = self.inner.running.lock().unwrap();
+            running.insert(id.clone(), tracked);
+        }
 
-    fn backend(box_dir: &Path, state: &Path) -> LinuxBackend {
-        LinuxBackend::detached(box_dir, state)
+        /// The owner's copies, as its adoption writes them.
+        pub(super) fn prepare_owner(
+            &self,
+            seat: &Seat,
+            passwd: &accounts::Passwd,
+        ) -> Result<bool, BackendError> {
+            self.inner.copies(seat, SeatAccount::Owner, passwd, None)
+        }
     }
 
     /// An owner row `door-helper` no longer records, as a switch-off that missed the row leaves
@@ -1706,11 +1053,9 @@ mod tests {
             mgmt_port: 47995,
             autostart: false,
             runtime: crate::model::RuntimeStatus::stopped(),
-            owner: true,
+            kind: RowKind::owner(),
             fingerprint: None,
-            adopted_sid: None,
-            adopted_uid: None,
-            rdp_granted: false,
+            lent: Vec::new(),
         };
         let passwd = accounts::Passwd {
             name: "bob".into(),
@@ -1728,12 +1073,6 @@ mod tests {
             1,
             "only the record"
         );
-    }
-
-    #[test]
-    fn a_tool_is_found_on_the_path_and_a_missing_one_is_not() {
-        assert!(which("sh").is_some());
-        assert!(which("no-such-tool-punktfunk").is_none());
     }
 
     #[test]

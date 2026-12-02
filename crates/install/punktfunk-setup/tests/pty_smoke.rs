@@ -14,7 +14,8 @@ use std::time::{Duration, Instant};
 
 use portable_pty::{native_pty_system, CommandBuilder, PtySize};
 
-/// 45 s: intro animation plus ~12 steps on a loaded CI box.
+/// 45 s: a demo run to the outro takes about 4 s (0.6 s intro, 140 ms per command, the 2 s
+/// wait before the check); the rest is headroom for a loaded CI box.
 const DEADLINE: Duration = Duration::from_secs(45);
 
 fn run(args: &[&str], keys: &[u8], until: &str) -> String {
@@ -38,6 +39,8 @@ fn run_with_home(args: &[&str], keys: &[u8], until: &str, home: Option<&str>) ->
     cmd.env("TERM", "xterm-256color");
     cmd.env("COLORTERM", "truecolor");
     cmd.env_remove("NO_COLOR");
+    // The screens follow the terminal's locale; `C` keeps them in the English asserted here.
+    cmd.env("LC_ALL", "C");
     if let Some(home) = home {
         cmd.env("HOME", home);
         cmd.env_remove("XDG_CONFIG_HOME");
@@ -161,10 +164,10 @@ fn a_failed_step_renders_the_failure_and_points_at_the_docs() {
     let text = plain(&run(
         &["--demo", "debian-fresh", "--fail", "installing"],
         b"\r\r\r",
-        "that step failed",
+        "That step failed",
     ));
     assert!(
-        text.contains("that step failed"),
+        text.contains("That step failed"),
         "no failure text:\n{text}"
     );
     assert!(
@@ -213,8 +216,8 @@ fn quitting_the_settings_screen_changes_nothing() {
     );
 }
 
-/// The default run shows progress, not a transcript: luxus counted the lines on Omarchy and
-/// the wall of them is what hid the one warning that mattered.
+/// The default run shows progress, not a transcript: a wall of echoed commands hides the one
+/// warning that matters.
 #[test]
 fn the_default_run_collapses_to_a_progress_line() {
     let text = plain(&run(&["--demo", "debian-fresh"], b"\r\r\r", "Done. Next"));

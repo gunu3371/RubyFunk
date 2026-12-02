@@ -5,6 +5,7 @@ use super::*;
 use crate::mgmt::owner::{Answer, Forwarded, Seats, Target};
 use crate::seats::Snapshot;
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 const OWNER_SEAT: &str = "0123456789abcdef0123456789abcdef";
@@ -28,6 +29,14 @@ struct FakeSeats {
     calls: Mutex<Vec<(Target, Forwarded)>>,
     /// The supervisor lists no owner row.
     no_owner: bool,
+    /// The host every call reaches instead of `answers`.
+    relay: Option<Router>,
+    /// Device fingerprint → the seat the door sent it to.
+    sent: BTreeMap<String, String>,
+    /// How long each call takes.
+    hold: Option<std::time::Duration>,
+    /// Calls running now, and the most that ran at once.
+    running: (AtomicUsize, AtomicUsize),
 }
 
 impl FakeSeats {
@@ -37,11 +46,38 @@ impl FakeSeats {
             answers: BTreeMap::new(),
             calls: Mutex::new(Vec::new()),
             no_owner: false,
+            relay: None,
+            sent: BTreeMap::new(),
+            hold: None,
+            running: (AtomicUsize::new(0), AtomicUsize::new(0)),
         })
+    }
+
+    fn holding(mut self: Arc<Self>, hold: std::time::Duration) -> Arc<Self> {
+        Arc::get_mut(&mut self).unwrap().hold = Some(hold);
+        self
+    }
+
+    /// The most calls that ran at once.
+    fn peak(&self) -> usize {
+        self.running.1.load(Ordering::SeqCst)
+    }
+
+    fn sent(mut self: Arc<Self>, fp: &str, seat: &str) -> Arc<Self> {
+        Arc::get_mut(&mut self)
+            .unwrap()
+            .sent
+            .insert(fp.into(), seat.into());
+        self
     }
 
     fn without_owner(mut self: Arc<Self>) -> Arc<Self> {
         Arc::get_mut(&mut self).unwrap().no_owner = true;
+        self
+    }
+
+    fn relaying(mut self: Arc<Self>, host: Router) -> Arc<Self> {
+        Arc::get_mut(&mut self).unwrap().relay = Some(host);
         self
     }
 
@@ -82,10 +118,26 @@ impl Seats for FakeSeats {
         ))
     }
 
-    fn call(&self, target: &Target, call: Forwarded) -> Answer {
+    fn sent_to(&self, fp: &str) -> Option<String> {
+        self.sent.get(fp).cloned()
+    }
+
+    fn call(&self, target: &Target, call: Forwarded, _: &crate::seats::Turn) -> Answer {
         let stream = call.stream;
         let path = call.target.clone();
-        self.calls.lock().unwrap().push((target.clone(), call));
+        self.calls
+            .lock()
+            .unwrap()
+            .push((target.clone(), call.clone()));
+        if let Some(hold) = self.hold {
+            let now = self.running.0.fetch_add(1, Ordering::SeqCst) + 1;
+            self.running.1.fetch_max(now, Ordering::SeqCst);
+            std::thread::sleep(hold);
+            self.running.0.fetch_sub(1, Ordering::SeqCst);
+        }
+        if let Some(host) = &self.relay {
+            return relay(host, call);
+        }
         if self.no_owner && *target == Target::Owner {
             return Answer::NoSeat;
         }
@@ -105,6 +157,29 @@ impl Seats for FakeSeats {
             None => Answer::Reply(404, None, Vec::new()),
         }
     }
+}
+
+/// `call` as a seat host gets it from the door: the request [`Forwarded::request`] builds, with
+/// that host's token, from loopback. Blocking, as [`Seats::call`] is.
+fn relay(host: &Router, call: Forwarded) -> Answer {
+    let uri = format!("/api/v1/{}", call.target);
+    let mut req = call
+        .request(uri, "Bearer test-secret")
+        .unwrap()
+        .map(Body::from);
+    req.extensions_mut()
+        .insert(PeerAddr("127.0.0.1:40001".parse().unwrap()));
+    tokio::runtime::Handle::current().block_on(async {
+        let resp = host.clone().oneshot(req).await.unwrap();
+        let status = resp.status().as_u16();
+        let content_type = resp
+            .headers()
+            .get(axum::http::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        Answer::Reply(status, content_type, bytes.to_vec())
+    })
 }
 
 /// A box with the owner's row running and one seat of its own, `device` playing on the kid's.
@@ -235,18 +310,19 @@ async fn a_dot_segment_never_leaves_the_door() {
     assert!(seats.calls().is_empty());
 }
 
-/// The device plays on the kid's seat: its End game reaches that host, vouched as the device.
+/// The device plays on the kid's seat: its End game from the LAN reaches that host, vouched as
+/// the device.
 #[tokio::test]
 async fn a_device_s_own_play_reaches_its_seat_as_that_device() {
     let fp = "aa11bb22cc33dd44ee55ff6600112233445566778899aabbccddeeff00112233";
     let np = paired(&[fp]);
-    let seats = FakeSeats::new(box_snapshot(Some(fp))).answering(
-        "game/end",
-        200,
-        serde_json::json!({"ended": true}),
-    );
+    let seats = FakeSeats::new(box_snapshot(Some(fp)))
+        .sent(fp, KID_SEAT)
+        .answering("game/end", 200, serde_json::json!({"ended": true}));
     let app = test_app_door(test_state(), Some(np), seats.clone());
     let mut req = json_req(Method::POST, "/api/v1/game/end", serde_json::json!({}));
+    req.extensions_mut()
+        .insert(PeerAddr("192.168.1.50:40000".parse().unwrap()));
     req.extensions_mut()
         .insert(PeerCertFingerprint(Some(fp.to_string())));
     let resp = app.clone().oneshot(req).await.unwrap();
@@ -256,6 +332,339 @@ async fn a_device_s_own_play_reaches_its_seat_as_that_device() {
     assert_eq!(calls[0].0, Target::Seat(KID_SEAT.into()));
     assert_eq!(calls[0].1.device.as_deref(), Some(fp));
     assert_eq!(calls[0].1.target, "game/end");
+}
+
+/// Its screen picker reads the screens of the seat it plays on, as that device, and wakes no
+/// seat: the door has no screens of its own.
+#[tokio::test]
+async fn a_device_s_screen_picker_reads_its_seat() {
+    let fp = "aa11bb22cc33dd44ee55ff6600112233445566778899aabbccddeeff00112233";
+    let np = paired(&[fp]);
+    let seats = FakeSeats::new(box_snapshot(Some(fp)))
+        .sent(fp, KID_SEAT)
+        .answering("display/targets", 200, serde_json::json!({"targets": []}));
+    let app = test_app_door(test_state(), Some(np), seats.clone());
+    let mut req = get_req("/api/v1/display/targets");
+    req.extensions_mut()
+        .insert(PeerCertFingerprint(Some(fp.to_string())));
+    let resp = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let calls = seats.calls();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].0, Target::Seat(KID_SEAT.into()));
+    assert_eq!(calls[0].1.device.as_deref(), Some(fp));
+    assert!(!calls[0].1.start, "a device's read wakes no seat");
+}
+
+/// A burst of one device's calls to its seat runs four at a time on the door's blocking
+/// threads; the rest wait their turn and are answered.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_device_s_calls_to_one_seat_take_four_threads_at_most() {
+    let fp = "ab11bb22cc33dd44ee55ff6600112233445566778899aabbccddeeff00112233";
+    // A seat no other test sends to: every test in the process shares the turns.
+    let seat_id = "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5";
+    let seats = FakeSeats::new(box_snapshot(None))
+        .sent(fp, seat_id)
+        .holding(std::time::Duration::from_millis(50))
+        .answering("display/targets", 200, serde_json::json!({"targets": []}));
+    let app = test_app_door(test_state(), Some(paired(&[fp])), seats.clone());
+    let burst = (0..12).map(|_| {
+        let mut req = get_req("/api/v1/display/targets");
+        req.extensions_mut()
+            .insert(PeerCertFingerprint(Some(fp.to_string())));
+        app.clone().oneshot(req)
+    });
+    for resp in futures_util::future::join_all(burst).await {
+        assert_eq!(resp.unwrap().status(), StatusCode::OK);
+    }
+    assert_eq!(seats.calls().len(), 12);
+    assert!(seats.peak() <= 4, "{} calls at once", seats.peak());
+}
+
+/// A device's call goes to the seat the door sent it to. Another seat that lists the device,
+/// as any seat's player can make it do, takes none of its calls.
+#[tokio::test]
+async fn a_device_s_call_goes_to_the_seat_the_door_sent_it_to() {
+    let fp = "aa11bb22cc33dd44ee55ff6600112233445566778899aabbccddeeff00112233";
+    let picker = |seats: &Arc<FakeSeats>| {
+        let app = test_app_door(test_state(), Some(paired(&[fp])), seats.clone());
+        let mut req = get_req("/api/v1/display/targets");
+        req.extensions_mut()
+            .insert(PeerCertFingerprint(Some(fp.to_string())));
+        app.oneshot(req)
+    };
+    // The kid's seat lists the device; the door sent it to the owner's row.
+    let seats = FakeSeats::new(box_snapshot(Some(fp))).sent(fp, OWNER_SEAT);
+    picker(&seats).await.unwrap();
+    let to: Vec<_> = seats.calls().into_iter().map(|(to, _)| to).collect();
+    assert_eq!(to, [Target::Seat(OWNER_SEAT.into())]);
+    // Sent nowhere: the kid's seat still takes nothing.
+    let seats = FakeSeats::new(box_snapshot(Some(fp)));
+    picker(&seats).await.unwrap();
+    let kid = Target::Seat(KID_SEAT.into());
+    assert!(seats.calls().iter().all(|(to, _)| *to != kid));
+}
+
+/// A device's install, pause and removal reach the owner's host as that device, wherever it
+/// plays: the owner's plugins download into the box's shared game files.
+#[tokio::test]
+async fn a_device_s_install_reaches_the_owner_s_host_as_that_device() {
+    let fp = "aa11bb22cc33dd44ee55ff6600112233445566778899aabbccddeeff00112233";
+    let np = paired(&[fp]);
+    for plays in [Some(fp), None] {
+        let seats = FakeSeats::new(box_snapshot(plays)).answering(
+            "library/install/steam:570",
+            202,
+            serde_json::json!({"id": "steam:570"}),
+        );
+        let app = test_app_door(test_state(), Some(np.clone()), seats.clone());
+        let calls = [
+            (Method::POST, "/api/v1/library/install/steam:570"),
+            (Method::DELETE, "/api/v1/library/install/steam:570"),
+            (Method::POST, "/api/v1/library/install/steam:570/pause"),
+        ];
+        for (method, path) in calls {
+            let mut req = axum::http::Request::builder()
+                .method(method)
+                .uri(path)
+                .body(Body::empty())
+                .unwrap();
+            req.extensions_mut()
+                .insert(PeerCertFingerprint(Some(fp.to_string())));
+            let resp = app.clone().oneshot(req).await.unwrap();
+            assert_ne!(resp.status(), StatusCode::CONFLICT, "{path}");
+        }
+        let calls = seats.calls();
+        assert_eq!(calls.len(), 3);
+        for (target, call) in &calls {
+            assert_eq!(*target, Target::Owner, "{}", call.target);
+            assert_eq!(call.device.as_deref(), Some(fp), "never as the operator");
+        }
+        assert_eq!(calls[0].1.method, "POST");
+        assert_eq!(calls[2].1.target, "library/install/steam:570/pause");
+    }
+}
+
+/// The owner's host answers a vouched install as the device: its grant decides, and a device
+/// it holds no pairing for gets nothing. The admin token alone is the operator.
+#[tokio::test]
+async fn a_vouched_install_is_the_device_s_never_the_operator_s() {
+    use punktfunk_core::quic::{GRANT_GAMEPAD, GRANT_LAUNCH};
+    let (pad, deck) = (
+        "1111111111111111111111111111111111111111111111111111111111111111",
+        "2222222222222222222222222222222222222222222222222222222222222222",
+    );
+    let unpaired = "3333333333333333333333333333333333333333333333333333333333333333";
+    let np = crate::native_pairing::NativePairing::load_with(
+        Some(crate::test_support::scratch().join("pf-vouched.json")),
+        None,
+        false,
+    )
+    .unwrap();
+    let access = |grants| {
+        Some(crate::native_pairing::Access {
+            grants,
+            expires_unix: None,
+            until_disconnect: false,
+        })
+    };
+    np.add_with_access("pad", pad, access(GRANT_GAMEPAD))
+        .unwrap();
+    np.add_with_access("deck", deck, access(GRANT_GAMEPAD | GRANT_LAUNCH))
+        .unwrap();
+    let app = test_app_native(test_state(), Arc::new(np));
+    let install = |device: Option<&str>| {
+        let mut req = axum::http::Request::post("/api/v1/library/install/custom:no-such")
+            .body(Body::empty())
+            .unwrap();
+        if let Some(fp) = device {
+            let value = axum::http::HeaderValue::from_str(fp).unwrap();
+            req.headers_mut()
+                .insert(crate::mgmt::auth::VOUCH_HEADER, value);
+        }
+        req
+    };
+    let (status, body) = send(&app, install(Some(pad))).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(body["code"], "device_not_allowed_to_start_games");
+    let (status, _) = send(&app, install(Some(deck))).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "past the grant");
+    let (status, _) = send(&app, install(Some(unpaired))).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, _) = send(&app, install(None)).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "the operator");
+}
+
+/// A player with the launch grant and a guest without it, paired on the door and the owner's host
+/// alike, and the owner's host behind a door that passes every call there. `plays`: the door
+/// sent the player to the kid's seat, and it streams there.
+fn desk_door(store: &str, plays: bool) -> (Router, Arc<FakeSeats>, String, String) {
+    use punktfunk_core::quic::{GRANT_GAMEPAD, GRANT_LAUNCH};
+    let (player, guest) = ("a1".repeat(32), "b2".repeat(32));
+    let path = crate::test_support::scratch().join(store);
+    let np = crate::native_pairing::NativePairing::load_with(Some(path), None, false).unwrap();
+    let access = |grants| {
+        Some(crate::native_pairing::Access {
+            grants,
+            expires_unix: None,
+            until_disconnect: false,
+        })
+    };
+    np.add_with_access("player", &player, access(GRANT_GAMEPAD | GRANT_LAUNCH))
+        .unwrap();
+    np.add_with_access("guest", &guest, access(GRANT_GAMEPAD))
+        .unwrap();
+    let np = Arc::new(np);
+    let owner = test_app_native(test_state(), np.clone());
+    let snapshot = box_snapshot(plays.then_some(player.as_str()));
+    let mut seats = FakeSeats::new(snapshot).relaying(owner);
+    if plays {
+        seats = seats.sent(&player, KID_SEAT);
+    }
+    let door = test_app_door(test_state(), Some(np), seats.clone());
+    (door, seats, player, guest)
+}
+
+/// `method` `path` from `peer`, as device `fp` by its certificate, with no bearer beside it.
+async fn as_device(
+    app: &Router,
+    path: &str,
+    body: serde_json::Value,
+    peer: &str,
+    fp: &str,
+    headers: &[(&'static str, &str)],
+) -> (StatusCode, serde_json::Value) {
+    let mut req = json_req(Method::POST, path, body);
+    req.extensions_mut().insert(PeerAddr(peer.parse().unwrap()));
+    req.extensions_mut()
+        .insert(PeerCertFingerprint(Some(fp.to_string())));
+    for (name, value) in headers {
+        let value = axum::http::HeaderValue::from_str(value).unwrap();
+        req.headers_mut().insert(*name, value);
+    }
+    let resp = app.clone().oneshot(req).await.unwrap();
+    let status = resp.status();
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let json = serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
+    (status, json)
+}
+
+/// The box's own client starts a title on the box's screen through the door: the owner's host
+/// gets it as that device, with the door's word on loopback, taken from the door's own transport.
+/// A LAN device with the grant is not this device there, though it sent the door's headers
+/// itself; a loopback device without the grant may not start games.
+#[allow(clippy::await_holding_lock)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_desk_launch_reaches_the_owner_s_host_with_the_door_s_word_on_loopback() {
+    use crate::mgmt::auth::{LOOPBACK_HEADER, VOUCH_HEADER};
+    let _dir = ConfigDirOverride::new();
+    let (app, seats, player, guest) = desk_door("pf-door-desk-launch.json", false);
+    let (here, lan) = ("127.0.0.1:40000", "192.168.1.50:40000");
+    let body = serde_json::json!({ "app_id": "custom:no-such-door-title" });
+    // The LAN device sends the door's own headers, naming itself and loopback.
+    let spoof = [(VOUCH_HEADER, player.as_str()), (LOOPBACK_HEADER, "1")];
+    let none = &spoof[..0];
+    let cases = [
+        (
+            here,
+            &player,
+            none,
+            StatusCode::NOT_FOUND,
+            "local_no_such_game",
+        ),
+        (
+            lan,
+            &player,
+            &spoof[..],
+            StatusCode::FORBIDDEN,
+            "local_not_this_device",
+        ),
+        (
+            here,
+            &guest,
+            none,
+            StatusCode::FORBIDDEN,
+            "device_not_allowed_to_start_games",
+        ),
+    ];
+    for (peer, fp, headers, want, code) in cases {
+        let path = "/api/v1/game/launch";
+        let (status, got) = as_device(&app, path, body.clone(), peer, fp, headers).await;
+        assert_eq!(status, want, "{peer} {code}: {got}");
+        assert_eq!(got["code"], code, "{peer}");
+    }
+
+    let calls = seats.calls();
+    let seen: Vec<_> = calls
+        .iter()
+        .map(|(to, c)| (to.clone(), c.target.as_str(), c.device.as_deref(), c.local))
+        .collect();
+    let launch = "game/launch";
+    assert_eq!(
+        seen,
+        [
+            (Target::Owner, launch, Some(player.as_str()), true),
+            (Target::Owner, launch, Some(player.as_str()), false),
+            (Target::Owner, launch, Some(guest.as_str()), true),
+        ]
+    );
+}
+
+/// End game from the box's own client reaches the owner's host, where the desk's game plays, and
+/// ends it; the same device from the LAN reaches the seat it plays on, and ends no desk game.
+#[cfg(target_os = "linux")]
+#[allow(clippy::await_holding_lock)]
+#[tokio::test(flavor = "multi_thread")]
+async fn end_game_from_this_machine_reaches_the_desk_behind_the_door() {
+    use crate::desk::lease_tests::{launch, state, target, wait_for};
+    let _dir = ConfigDirOverride::new();
+    let (app, seats, player, _) = desk_door("pf-door-desk-end.json", true);
+    let id = "custom:door-desk-end";
+    launch(target(id, "sleep 60"));
+    let up = crate::gamelease::SHIM_WINDOW + std::time::Duration::from_secs(5);
+    wait_for(id, Some("running"), up);
+    let (path, body) = ("/api/v1/game/end", serde_json::json!({ "app_id": id }));
+
+    let lan = "192.168.1.50:40000";
+    let (status, got) = as_device(&app, path, body.clone(), lan, &player, &[]).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{got}");
+    assert_eq!(state(id), Some("running"), "a LAN call ends no desk game");
+    let here = "127.0.0.1:40000";
+    let (status, got) = as_device(&app, path, body, here, &player, &[]).await;
+    assert_eq!(status, StatusCode::OK, "{got}");
+    assert_eq!(got["ended"], 1);
+    wait_for(id, None, std::time::Duration::from_secs(15));
+
+    let calls = seats.calls();
+    let seen: Vec<_> = calls.iter().map(|(to, c)| (to.clone(), c.local)).collect();
+    let kid = Target::Seat(KID_SEAT.into());
+    assert_eq!(seen, [(kid, false), (Target::Owner, true)]);
+}
+
+/// The door answers a profile's view of the library from its own copy, for the console and
+/// for a device alike.
+#[tokio::test]
+async fn the_door_answers_a_profile_s_library_itself() {
+    let fp = "aa11bb22cc33dd44ee55ff6600112233445566778899aabbccddeeff00112233";
+    let seats = FakeSeats::new(box_snapshot(None));
+    let tmp = tempfile::tempdir().unwrap();
+    let row = |id: &str| serde_json::json!({"id": id, "display_name": id, "os_account": {"kind": "operator"}});
+    let profiles = serde_json::json!({"profiles": [row("000000000001"), row("a1a1a1a1a1a1")]});
+    let state = super::profile_view::profiles_state(tmp.path(), profiles);
+    let app = test_app_door(state, Some(paired(&[fp])), seats.clone());
+    for path in [
+        "/api/v1/library?as=a1a1a1a1a1a1",
+        "/api/v1/library/page?as=a1a1a1a1a1a1",
+    ] {
+        let (status, _) = send(&app, get_req(path)).await;
+        assert_eq!(status, StatusCode::OK, "{path}");
+        let mut req = get_req(path);
+        req.extensions_mut()
+            .insert(PeerCertFingerprint(Some(fp.to_string())));
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "{path}, a device");
+    }
+    assert!(seats.calls().is_empty(), "nothing left the door");
 }
 
 /// The seats' sessions, games and downloads are on the door's `/status`; a device sees the
@@ -366,6 +775,25 @@ async fn host_settings_show_the_owner_s_rows_beside_the_door_s() {
     assert_eq!(body["env_file"], "/home/me/.config/punktfunk/host.env");
 }
 
+/// A door row the door won't take refuses the whole patch before the owner's host stores any.
+#[tokio::test]
+async fn a_bad_door_row_stores_none_of_the_owner_s() {
+    let seats = FakeSeats::new(box_snapshot(None)).answering(
+        "host/settings",
+        200,
+        serde_json::json!({"settings": [], "restart_pending": []}),
+    );
+    let app = admin_door(seats.clone());
+    let patch = json_req(
+        Method::PATCH,
+        "/api/v1/host/settings",
+        serde_json::json!({"encoder": "nvenc", "mdns": "bogus"}),
+    );
+    let (status, _) = send(&app, patch).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(seats.calls().is_empty(), "the owner's host was not asked");
+}
+
 /// A tail from the owner's host reaches the console as it arrives, not as one buffered answer.
 #[tokio::test]
 async fn a_tail_streams_through_the_door() {
@@ -430,4 +858,140 @@ async fn a_relayed_event_joins_the_bus() {
     );
     let (status, _) = send(&app, req).await;
     assert_eq!(status, StatusCode::FORBIDDEN);
+}
+
+/// On a door a Moonlight device is paired with the owner's host, so adding one to a profile's
+/// lock asks that host's list, once, and takes its label; a fingerprint neither lists is refused.
+#[tokio::test]
+async fn a_door_adds_a_moonlight_device_the_owner_s_host_paired() {
+    let moonlight = "ef".repeat(32);
+    let seats = FakeSeats::new(box_snapshot(None)).answering(
+        "clients",
+        200,
+        serde_json::json!([{"fingerprint": moonlight.to_uppercase(), "label": "Living room"}]),
+    );
+    let state = test_state();
+    let path = crate::test_support::scratch().join("profiles.json");
+    let profiles = crate::profiles::Profiles::load_with(Some(path), None);
+    profiles.ensure_owner("box").unwrap();
+    let owner = profiles.owner_id().unwrap();
+    let _ = state.profiles.set(Arc::new(profiles));
+    let app = test_app_door(state, None, seats.clone());
+    let devices = format!("/api/v1/profiles/{owner}/devices");
+    let add = |fp: &str| {
+        json_req(
+            Method::POST,
+            &devices,
+            serde_json::json!({"fingerprint": fp}),
+        )
+    };
+    let (status, body) = send(&app, add(&moonlight)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body[0]["fingerprint"], moonlight.as_str());
+    assert_eq!(body[0]["name"], "Living room");
+    assert_eq!(
+        body[0]["moonlight"], true,
+        "the list tags it from the owner's"
+    );
+    let (status, body) = send(&app, add(&"cd".repeat(32))).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(body["code"], "profile_device_not_paired");
+    let asked: Vec<_> = seats
+        .calls()
+        .into_iter()
+        .map(|(t, c)| (t, c.target))
+        .collect();
+    // The add, the list it answers, the refused add.
+    let clients = (Target::Owner, "clients".to_string());
+    assert_eq!(asked, [clients.clone(), clients.clone(), clients]);
+}
+
+/// The door decides who a locked profile's person is, from its own lock file, and passes the
+/// person's call to the owner's host as that device, naming the profile, never as the operator.
+/// A device that isn't the person, the owner's id, an unknown one, no `as`, and a profile on a
+/// person's own account are answered on the door, and nothing leaves it.
+#[tokio::test]
+async fn a_person_s_call_reaches_the_owner_s_host_as_that_device() {
+    const OWNER_P: &str = "0f0f0f0f0f0f";
+    const KID: &str = "a1b2c3d4e5f6";
+    let (listed, other) = ("a7".repeat(32), "b8".repeat(32));
+    for adopted in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        let row =
+            |id, account| serde_json::json!({"id": id, "display_name": id, "os_account": account});
+        let profiles = serde_json::json!({"profiles": [
+            row(OWNER_P, serde_json::json!({"kind": "operator"})),
+            row(KID, serde_json::json!({"kind": "seat", "seat": KID_SEAT})),
+        ]});
+        let state = super::profile_view::profiles_state(tmp.path(), profiles);
+        let device = pf_seats::ipc::Device {
+            fingerprint: listed.clone(),
+            name: "Kid's tablet".into(),
+        };
+        let store = state.profiles.get().unwrap().clone();
+        let locked = store.locks().edit(KID, |lock, now| {
+            lock.locked = true;
+            lock.add(&device, now)
+        });
+        assert!(locked.unwrap());
+        let mut snapshot = box_snapshot(None);
+        if adopted {
+            snapshot.seats[1].kind = pf_seats::model::RowKind::linux_person(1000);
+        }
+        let target = format!("library/hidden/steam:400?as={KID}");
+        let seats = FakeSeats::new(snapshot).answering(
+            &target,
+            200,
+            serde_json::json!({"id": "steam:400", "hidden": true}),
+        );
+        let np = paired(&[listed.as_str(), other.as_str()]);
+        let app = test_app_door(state, Some(np), seats.clone());
+        let hide = |fp: &str, query: &str| {
+            let path = format!("/api/v1/library/hidden/steam:400{query}");
+            let mut req = json_req(Method::PUT, &path, serde_json::json!({"hidden": true}));
+            req.extensions_mut()
+                .insert(PeerCertFingerprint(Some(fp.to_string())));
+            req
+        };
+        for (fp, query, status) in [
+            (other.as_str(), format!("?as={KID}"), StatusCode::FORBIDDEN),
+            (
+                listed.as_str(),
+                format!("?as={OWNER_P}"),
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                listed.as_str(),
+                "?as=0123456789ab".into(),
+                StatusCode::NOT_FOUND,
+            ),
+            (listed.as_str(), String::new(), StatusCode::UNAUTHORIZED),
+        ] {
+            let resp = app.clone().oneshot(hide(fp, &query)).await.unwrap();
+            assert_eq!(resp.status(), status, "{query}");
+        }
+        assert!(seats.calls().is_empty(), "nothing left the door");
+        let resp = app
+            .clone()
+            .oneshot(hide(&listed, &format!("?as={KID}")))
+            .await;
+        let status = resp.unwrap().status();
+        if adopted {
+            assert_eq!(status, StatusCode::FORBIDDEN, "a person's own account");
+            assert!(seats.calls().is_empty());
+            continue;
+        }
+        assert_eq!(status, StatusCode::OK);
+        let calls = seats.calls();
+        assert_eq!(calls.len(), 1);
+        let (to, call) = &calls[0];
+        assert_eq!(*to, Target::Owner);
+        assert_eq!(call.target, target);
+        assert_eq!(
+            call.device.as_deref(),
+            Some(listed.as_str()),
+            "as the device"
+        );
+        assert_eq!(call.person.as_deref(), Some(KID));
+    }
 }

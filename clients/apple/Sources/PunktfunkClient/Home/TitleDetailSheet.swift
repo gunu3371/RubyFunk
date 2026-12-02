@@ -1,7 +1,7 @@
 // A title's details (design/apple-touch-ui-overhaul.md §2.5): cover, what it is, what the host
-// recorded about playing it, and its acts: Play / Resume, a favorite heart, Copy Link. Opened
-// from the title menu's Details…; a tap on the poster still just plays. A TV shows it full
-// screen, its facts in a labelled grid.
+// recorded about playing it, and its acts: Play / Resume, a favorite heart, Copy Link, End Game.
+// Opened from the title menu's Details…; a tap on the poster still just plays. A TV shows it
+// full screen, its facts in a labelled grid.
 
 import PunktfunkKit
 import SwiftUI
@@ -10,7 +10,7 @@ struct TitleDetailSheet: View {
     let game: GameEntry
     let artLoader: (any LibraryArtSource)?
     /// Play, Resume (the title is up on the host) or Connect (the desktop entry).
-    var playLabel = "Play"
+    var playLabel = String(localized: L10n.commonPlay)
     /// nil hides the heart: favorites belong to the Library tab.
     var isFavorite: Bool?
     var onToggleFavorite: () -> Void = {}
@@ -22,6 +22,8 @@ struct TitleDetailSheet: View {
     /// The host the title is on, among a TV page's facts.
     var host: StoredHost?
     @Environment(\.dismiss) private var dismiss
+    /// What Copy Link came to, a moment over the sheet's foot.
+    @State private var doneLine: String?
 
     #if os(tvOS)
     // 10-foot sizes. Back closes the page, so it carries no Done.
@@ -38,9 +40,12 @@ struct TitleDetailSheet: View {
     private let actionSpacing: CGFloat = 10
     #endif
 
+    /// The cover and what the title is, its acts right under them, then its description and
+    /// play stats. A TV's page is `tvPage`. Copy Link's done line shows over either.
     var body: some View {
         #if os(tvOS)
         tvPage
+            .modifier(DoneLine(line: $doneLine))
         #else
         NavigationStack {
             ScrollView {
@@ -49,6 +54,7 @@ struct TitleDetailSheet: View {
                         poster
                         info
                     }
+                    actions
                     if let about = game.description, !about.isEmpty {
                         Text(about)
                             .font(.geist(14, relativeTo: .body))
@@ -59,7 +65,6 @@ struct TitleDetailSheet: View {
                             .font(.geist(factSize, relativeTo: .subheadline))
                             .foregroundStyle(.secondary)
                     }
-                    actions
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(20)
@@ -69,10 +74,11 @@ struct TitleDetailSheet: View {
             #endif
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("Done") { dismiss() }
+                    Button(L10n.commonDone) { dismiss() }
                 }
             }
         }
+        .modifier(DoneLine(line: $doneLine))
         #endif
     }
 
@@ -85,34 +91,47 @@ struct TitleDetailSheet: View {
             .clipShape(RoundedRectangle(cornerRadius: posterRadius, style: .continuous))
     }
 
+    /// Play first, then the heart, Copy Link and End Game as named icons. The heart swaps its
+    /// symbol with a selection tap; Copy Link shows its done line.
     private var actions: some View {
         HStack(spacing: actionSpacing) {
             if let onPlay {
                 Button(action: onPlay) {
                     Label(playLabel, systemImage: "play.fill")
-                        // A TV button keeps its own size; stretched, it read as a banner.
+                        // A TV button keeps its own size; stretched, it reads as a banner.
                         #if !os(tvOS)
                         .frame(maxWidth: .infinity)
                         #endif
                 }
-                .buttonStyle(.borderedProminent)
+                .glassProminentButtonStyle()
             }
             if let isFavorite {
+                let name = Text(isFavorite ? L10n.libFavoriteRemove : L10n.libFavoriteAdd)
                 Button(action: onToggleFavorite) {
                     Image(systemName: isFavorite ? "heart.fill" : "heart")
+                        .contentTransition(.symbolEffect(.replace))
                 }
                 .buttonStyle(.bordered)
-                .accessibilityLabel(isFavorite ? "Remove from Favorites" : "Add to Favorites")
+                .accessibilityLabel(name)
+                .help(name)
+                .sensoryFeedback(.selection, trigger: isFavorite)
             }
             if let onCopyLink {
-                Button(action: onCopyLink) { Image(systemName: "link") }
-                    .buttonStyle(.bordered)
-                    .accessibilityLabel("Copy Link")
+                Button {
+                    onCopyLink()
+                    doneLine = String(localized: L10n.hostcardLinkCopied)
+                } label: {
+                    Image(systemName: "link")
+                }
+                .buttonStyle(.bordered)
+                .accessibilityLabel(L10n.hostcardCopyLink)
+                .help(Text(L10n.hostcardCopyLink))
             }
             if let onEndGame {
                 Button(role: .destructive, action: onEndGame) { Image(systemName: "xmark.circle") }
                     .buttonStyle(.bordered)
-                    .accessibilityLabel("End Game")
+                    .accessibilityLabel(L10n.libEndGame)
+                    .help(Text(L10n.libEndGame))
             }
         }
         #if os(tvOS)
@@ -165,12 +184,14 @@ struct TitleDetailSheet: View {
         .background { backdrop }
     }
 
-    /// The title's wide art, else its cover, blurred and dimmed behind the page.
+    /// The title's wide art, else its cover, blurred and dimmed behind the page. Decoded small:
+    /// a wash shows no detail, and a full-size hero would crowd posters out of memory.
     private var backdrop: some View {
         PosterImage(
             candidates: [game.art.hero, game.art.header].compactMap { $0.flatMap { URL(string: $0) } }
                 + game.art.posterCandidates,
-            title: game.title, loader: artLoader, icon: game.iconToken)
+            title: game.title, loader: artLoader, icon: game.iconToken,
+            drawnSize: CGSize(width: 160, height: 90))
             .aspectRatio(contentMode: .fill)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .clipped()
@@ -180,27 +201,29 @@ struct TitleDetailSheet: View {
     }
 
     private struct Fact: Identifiable {
+        let id: String
         let label: String
         let value: String
-        var id: String { label }
     }
 
     /// One row per fact the host sent, in reading order.
     private var tvFacts: [Fact] {
-        let rows: [(String, String?)] = [
-            ("Host", host?.displayName),
-            ("Developer", game.developer),
-            ("Publisher", game.publisher == game.developer ? nil : game.publisher),
-            ("Released", game.releaseYear.map { String($0) }),
-            ("Genres", game.genres?.joined(separator: ", ")),
-            ("Last played", PlayStatsText.lastPlayed(game.stats)),
-            ("Last session", PlayStatsText.lastSession(game.stats)),
-            ("Play time", PlayStatsText.playTime(game.stats)),
-            ("Launches", game.stats.flatMap { $0.launchCount > 0 ? String($0.launchCount) : nil }),
+        let rows: [(id: String, label: LocalizedStringResource, value: String?)] = [
+            ("host", L10n.libFactHost, host?.displayName),
+            ("hostSets", L10n.libFactHostSets, game.overrides?.summary),
+            ("developer", L10n.libFactDeveloper, game.developer),
+            ("publisher", L10n.libFactPublisher, game.publisher == game.developer ? nil : game.publisher),
+            ("released", L10n.libFactReleased, game.releaseYear.map { String($0) }),
+            ("genres", L10n.libFactGenres, game.genres?.joined(separator: ", ")),
+            ("lastPlayed", L10n.libFactLastPlayed, PlayStatsText.lastPlayed(game.stats)),
+            ("lastSession", L10n.libFactLastSession, PlayStatsText.lastSession(game.stats)),
+            ("playTime", L10n.libFactPlayTime, PlayStatsText.playTime(game.stats)),
+            ("launches", L10n.libFactLaunches,
+             game.stats.flatMap { $0.launchCount > 0 ? String($0.launchCount) : nil }),
         ]
-        return rows.compactMap { label, value in
-            guard let value, !value.isEmpty else { return nil }
-            return Fact(label: label, value: value)
+        return rows.compactMap { row in
+            guard let value = row.value, !value.isEmpty else { return nil }
+            return Fact(id: row.id, label: String(localized: row.label), value: value)
         }
     }
     #else
@@ -217,20 +240,21 @@ struct TitleDetailSheet: View {
         }
     }
 
-    /// Store · platform, the credits, the genres (tags when there are none), then the player
-    /// count: a line only when it has something.
+    /// Store · platform, the credits, the genres (tags when there are none), the player count,
+    /// then what the host sets for it: a line only when it has something.
     private var facts: [String] {
         let credits = [
             game.developer, game.publisher == game.developer ? nil : game.publisher,
             game.releaseYear.map { String($0) },
         ]
         let kinds = (game.genres ?? []).isEmpty ? (game.tags ?? []) : (game.genres ?? [])
-        let players = game.players.flatMap { $0 > 1 ? "Up to \($0) players" : nil }
+        let players = game.players.flatMap { $0 > 1 ? L10n.libPlayersUpTo(count: $0) : nil }
         return [
             origin ?? "",
             credits.compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " \u{b7} "),
             kinds.joined(separator: ", "),
             players ?? "",
+            game.overrides?.hostLine ?? "",
         ].filter { !$0.isEmpty }
     }
     #endif

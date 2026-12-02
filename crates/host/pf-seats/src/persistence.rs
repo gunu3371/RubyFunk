@@ -1,11 +1,15 @@
-//! Hardened persistence below an explicit service-owned root.
+//! Safe file storage below one root directory that the service owns.
 //!
-//! `SecretRoot` rejects symbolic links, Unix hard links, and Windows reparse
-//! points before delegating modes and DACLs to `pf-paths`. Writes use an
-//! owner-only sibling temporary, sync it, and replace the live file. A backup
-//! plus the temporary file lets `LedgerStore` recover an interrupted replace.
-//! Ledger candidates are validated before use, and the highest generation
-//! wins. No helper in this module consults process-global config paths.
+//! - `SecretRoot` rejects symbolic links, Unix hard links and Windows reparse points. It leaves
+//!   file modes and DACLs to `pf-paths`.
+//! - A write goes to an owner-only temporary file beside the target, is synced, and then
+//!   replaces the live file.
+//! - `LedgerStore` keeps a backup too. With the backup and the temporary file it recovers from a
+//!   replace that was interrupted. Each candidate ledger is validated before use, and the one
+//!   with the highest generation wins.
+//!
+//! Only `default_root` picks a path of its own. Every other helper works below the root it is
+//! given.
 
 use crate::model::{Ledger, ValidationError};
 use std::io;
@@ -161,9 +165,9 @@ impl SecretRoot {
     /// Re-checks the root is still a real directory reached through no link.
     ///
     /// The DACL is applied once in [`SecretRoot::open`]. Re-applying it per
-    /// access costs two `icacls` processes each time and would only defend
-    /// against someone who can already write inside a SYSTEM-only directory,
-    /// while the link check is cheap and is the guard that matters.
+    /// access would only defend against someone who can already write inside
+    /// a SYSTEM-only directory, while the link check is cheap and is the
+    /// guard that matters.
     fn harden(&self) -> io::Result<()> {
         reject_links_in_path(&self.root)
     }
@@ -266,6 +270,8 @@ impl LedgerStore {
         Ok(ledger)
     }
 
+    /// A save that fails takes its temporary with it: [`Self::load`] would promote it as the
+    /// newer generation, though the caller was told the change failed.
     pub fn save(&self, ledger: &Ledger) -> Result<(), StoreError> {
         ledger.validate()?;
         let mut bytes = serde_json::to_vec_pretty(ledger)?;
@@ -275,7 +281,10 @@ impl LedgerStore {
                 "serialized ledger exceeds {MAX_LEDGER_BYTES} bytes"
             )));
         }
-        self.root.write_atomic(LEDGER_FILE, &bytes)?;
+        if let Err(error) = self.root.write_atomic(LEDGER_FILE, &bytes) {
+            let _ = self.root.cleanup_temporary(LEDGER_FILE);
+            return Err(error.into());
+        }
         Ok(())
     }
 }

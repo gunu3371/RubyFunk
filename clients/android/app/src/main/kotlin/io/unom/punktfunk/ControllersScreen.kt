@@ -6,6 +6,7 @@ import android.os.Build
 import android.os.CombinedVibration
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.util.Log
@@ -51,9 +52,12 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
+import io.unom.punktfunk.console.ConsoleJson
 import io.unom.punktfunk.kit.DsDevice
 import io.unom.punktfunk.kit.Gamepad
+import io.unom.punktfunk.kit.R
 import io.unom.punktfunk.kit.Sc2BleLink
 import io.unom.punktfunk.kit.Sc2Capture
 import io.unom.punktfunk.kit.bodyRumbleFor
@@ -66,16 +70,15 @@ import kotlinx.coroutines.delay
  * the app can see about attached input devices, plus a live input test. This exists for exactly
  * the support case where a pad "doesn't work" - adapters and BT-to-USB dongles often enumerate
  * with a different identity than the physical pad, or not as a gamepad at all, and punktfunk only
- * forwards devices Android classifies as gamepad/joystick. This screen makes that visible on the
+ * forwards devices Android classifies as a gamepad. This screen makes that visible on the
  * device itself.
  *
- * The TOUCH presentation, and since 2026-08 the only one: the console reaches the same answer
- * through its own Skia screen (`crates/client/pf-console-ui/src/screens/controllers.rs`), which keeps the
- * console's input on the page instead of suspending it behind a Compose takeover. What this screen
- * still owns alone is the live input test - the console receives only the aggregated navigation
- * sample, which is nowhere near a per-device axis/trigger readout. Everything the console DOES
- * need from here it asks for as a `ConsoleCmd::PadAction` (see [SkiaConsoleShell]), which is why
- * [padInfoOf] and [testRumble] are internal rather than private.
+ * The TOUCH presentation: the console reaches the same answer through its own Skia screen
+ * (`crates/client/pf-console-ui/src/screens/players.rs`), which keeps the console's input on the
+ * page instead of suspending it behind a Compose takeover, and has its own live input test
+ * (`ConsoleCmd::PadTest`). Everything the console needs from here it asks for as a
+ * `ConsoleCmd::PadAction` (see [SkiaConsoleShell]), which is why [padInfoOf] and [testRumble] are
+ * internal rather than private.
  */
 @Composable
 internal fun ControllersScreen(
@@ -104,7 +107,7 @@ internal fun ControllersScreen(
             .toList()
             .mapNotNull { InputDevice.getDevice(it) }
             // Everything real that is NOT counted as a controller — including a device that claims
-            // a pad source with no pad hardware behind it, which the Gamepads list above now
+            // a pad source with no pad hardware behind it, which the Gamepads list above
             // rejects. One list or the other, never neither: this screen is where someone looks
             // when the client's idea of "a pad is attached" disagrees with the room.
             .filter { !it.isVirtual && !Gamepad.looksLikeController(it) }
@@ -129,7 +132,7 @@ internal fun ControllersScreen(
             .padding(contentPadding),
         verticalArrangement = Arrangement.spacedBy(24.dp),
     ) {
-        Text("Controllers", style = MaterialTheme.typography.headlineMedium)
+        Text(stringResource(R.string.pad_title), style = MaterialTheme.typography.headlineMedium)
 
         // Capture-side detection, re-checked on USB hot-plug. The SC2 is never an InputDevice
         // (lizard mode is kb/mouse; the capture claims even those away) so it's enumerated from
@@ -155,15 +158,12 @@ internal fun ControllersScreen(
                 }
         }
 
-        Group("Gamepads") {
+        Group(stringResource(R.string.android_pad_group_gamepads)) {
             if (sc2Present) Sc2Row(sc2Usb, activity)
             dsUsb?.let { DsRow(it) }
             if (pads.isEmpty() && !sc2Present) {
                 Text(
-                    "No controller detected. Punktfunk can only forward devices Android " +
-                        "classifies as a gamepad or joystick — a pad connected through an adapter " +
-                        "or hub may show up under \"Other input devices\" below with the adapter's " +
-                        "identity, or not at all.",
+                    stringResource(R.string.android_pad_none_detected),
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -181,23 +181,23 @@ internal fun ControllersScreen(
             ) {
                 Sc2BluetoothRow(attached = sc2OnBluetooth, activity = activity) { usbGeneration++ }
             }
-            // Every real controller is forwarded now (Automatic forwards them all, each on its own
-            // wire pad index) — not just the first. A joystick-only device Android doesn't classify as
-            // a gamepad still can't be forwarded (the host wants a gamepad), so gate the badge on it.
+            // Every controller Android classifies as a gamepad is forwarded, each on its own wire
+            // pad index. A joystick-only device can't be (the host wants a gamepad), so the badge
+            // is gated on it.
             pads.forEach { info ->
                 PadRow(info, gamepadSetting = gamepadSetting)
             }
         }
 
-        Group("Input test") {
+        Group(stringResource(R.string.android_pad_group_input_test)) {
             Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                 Column(Modifier.weight(1f)) {
-                    Text("Test inputs", style = MaterialTheme.typography.bodyLarge)
+                    Text(stringResource(R.string.android_pad_test_inputs), style = MaterialTheme.typography.bodyLarge)
                     Text(
                         when {
-                            test.holdSatisfied -> "Release B to finish"
-                            testing -> "Controller input stays on this screen — hold B to finish"
-                            else -> "Show button presses and stick motion live"
+                            test.holdSatisfied -> stringResource(R.string.android_pad_test_release, "B")
+                            testing -> stringResource(R.string.android_pad_test_running, "B")
+                            else -> stringResource(R.string.android_pad_test_idle)
                         },
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -211,20 +211,21 @@ internal fun ControllersScreen(
             if (testing) {
                 ButtonGrid(test.held)
                 AXIS_LABELS.forEach { label -> AxisBar(label, test.axes[label] ?: 0f) }
+                PAD_AXIS_LABELS.forEach { label -> test.axes[label]?.let { AxisBar(label, it) } }
             }
             test.lastInput?.let {
                 Text(
-                    "Last input — $it",
+                    stringResource(R.string.pad_test_last_input, it),
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
         }
 
-        Group("Other input devices") {
+        Group(stringResource(R.string.android_pad_group_other)) {
             if (others.isEmpty()) {
                 Text(
-                    "None",
+                    stringResource(R.string.android_pad_other_none),
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -295,11 +296,10 @@ private fun rememberInputTest(
                         test.bHeld = false
                         if (consume) {
                             if (event.eventTime - event.downTime >= HOLD_TO_FINISH_MS) {
-                                // The hold ends the test HERE, on the release, and NOT the moment
-                                // the 1.2 s elapsed: end it a moment earlier and this release falls
-                                // through unconsumed to the activity's B→BACK remap, which takes the
-                                // whole screen with it. Finishing the test and leaving the screen on
-                                // one press is not what "hold B to finish" says.
+                                // The hold ends the test on the RELEASE, not when HOLD_TO_FINISH_MS
+                                // elapses: ending it earlier lets this release fall through
+                                // unconsumed to the activity's B→BACK remap, which would take the
+                                // whole screen with it.
                                 onTestingChange(false)
                                 test.held.clear()
                             } else {
@@ -335,10 +335,34 @@ private fun rememberInputTest(
         activity?.pushPadProbes(probes)
         onDispose { activity?.removePadProbes(probes) }
     }
-    // Hold-B-to-exit: with events consumed, the pad can't reach the Switch — a 1.2 s hold ends the
-    // test instead (touch still works). This half only ANSWERS the hold once it is long enough; the
-    // release is what ends the test (see the probe). Letting go early cancels the effect before the
-    // delay fires, so nothing is announced.
+    // A captured Steam Controller owns no InputDevice, so the probes never hear it: while the
+    // test is on, MainActivity hands its whole reading here. B ends the test on the release, as
+    // in the key probe, so that release never reaches the menu.
+    DisposableEffect(testing) {
+        if (!testing) return@DisposableEffect onDispose {}
+        var bSince = 0L
+        activity?.sc2TestSink = { r ->
+            applySc2Reading(test, r)
+            val b = "B" in r.held
+            if (b && !test.bHeld) {
+                test.bHeld = true
+                bSince = SystemClock.uptimeMillis()
+            } else if (!b && test.bHeld) {
+                test.bHeld = false
+                if (SystemClock.uptimeMillis() - bSince >= HOLD_TO_FINISH_MS) {
+                    onTestingChange(false)
+                    test.held.clear()
+                } else {
+                    haptics.boundary()
+                }
+            }
+        }
+        onDispose { activity?.sc2TestSink = null }
+    }
+    // Hold-B-to-exit: with events consumed, the pad can't reach the Switch — holding B for
+    // HOLD_TO_FINISH_MS ends the test instead (touch still works). This half only ANSWERS the hold
+    // once it is long enough; the release is what ends the test (see the probe). Letting go early
+    // cancels the effect before the delay fires, so nothing is announced.
     LaunchedEffect(test.bHeld, testing) {
         if (test.bHeld && testing) {
             delay(HOLD_TO_FINISH_MS)
@@ -425,10 +449,9 @@ fun sc2BluetoothGrantOffered(
  *
  * A wired or Puck SC2 is enumerated over USB with no permission at all, so it shows up in this
  * screen either way; the bonded list a BLE one lives in is behind `BLUETOOTH_CONNECT` from API 31
- * and answers "nothing is paired" rather than "ask me first" when the permission is missing. Until
- * this existed, nothing in the client ever requested it, so a Bluetooth SC2 was silently absent
- * everywhere — no capture, no controller layout, no forwarding — while the same pad over USB
- * worked (field report, 2026-08-15).
+ * and answers "nothing is paired" rather than "ask me first" when the permission is missing. A
+ * Bluetooth SC2 without the grant is absent everywhere — no capture, no controller layout, no
+ * forwarding — while the same pad over USB works.
  *
  * [attached] distinguishes "we can see one sitting in lizard mode" from "you may have one paired",
  * which is the difference between a statement and a guess. [onGranted] re-probes the caller's
@@ -456,25 +479,19 @@ private fun Sc2BluetoothRow(
             verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
             Text(
-                if (attached) "Steam Controller 2" else "Steam Controller 2 over Bluetooth",
+                if (attached) "Steam Controller 2" else stringResource(R.string.pad_sc2_bluetooth),
                 style = MaterialTheme.typography.bodyLarge,
             )
             Text(
                 when {
-                    attached ->
-                        "Paired over Bluetooth. Punktfunk needs Bluetooth access to capture it — " +
-                            "until then it stays in its built-in keyboard/mouse mode and no game " +
-                            "sees a controller."
-                    else ->
-                        "A Steam Controller 2 paired over Bluetooth can't be detected without " +
-                            "Bluetooth access. Wired and Puck-dongle controllers need no " +
-                            "permission and are already listed above."
+                    attached -> stringResource(R.string.android_pad_sc2_bt_paired)
+                    else -> stringResource(R.string.pad_sc2_bluetooth_detail)
                 },
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
             OutlinedButton(onClick = { launcher.launch(permission) }) {
-                Text("Grant Bluetooth access")
+                Text(stringResource(R.string.android_pad_grant_bluetooth))
             }
         }
     }
@@ -507,7 +524,7 @@ private fun Sc2Row(usbDev: android.hardware.usb.UsbDevice?, activity: MainActivi
                 )
                 if (active) {
                     Text(
-                        "navigating this UI",
+                        stringResource(R.string.android_pad_navigating_ui),
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.primary,
                     )
@@ -515,11 +532,11 @@ private fun Sc2Row(usbDev: android.hardware.usb.UsbDevice?, activity: MainActivi
             }
             Text(
                 when {
-                    usbDev == null -> "Paired via Bluetooth"
-                    usbDev.productId == io.unom.punktfunk.kit.Sc2Device.PID_WIRED -> "Wired (USB)"
-                    usbDev.productId == io.unom.punktfunk.kit.Sc1Device.PID_WIRED -> "Wired (USB)"
-                    classic -> "Wireless dongle (USB)"
-                    else -> "Puck dongle (USB)"
+                    usbDev == null -> stringResource(R.string.android_pad_paired_bluetooth)
+                    usbDev.productId == io.unom.punktfunk.kit.Sc2Device.PID_WIRED -> stringResource(R.string.android_pad_wired_usb)
+                    usbDev.productId == io.unom.punktfunk.kit.Sc1Device.PID_WIRED -> stringResource(R.string.android_pad_wired_usb)
+                    classic -> stringResource(R.string.android_pad_wireless_dongle)
+                    else -> stringResource(R.string.android_pad_puck_dongle)
                 },
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -527,8 +544,7 @@ private fun Sc2Row(usbDev: android.hardware.usb.UsbDevice?, activity: MainActivi
             when {
                 active -> {
                     Text(
-                        "Captured — streams as-is: the host presents a real $name " +
-                            "that its Steam drives directly (trackpads, gyro, haptics).",
+                        stringResource(R.string.android_pad_sc_captured, name),
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -538,24 +554,24 @@ private fun Sc2Row(usbDev: android.hardware.usb.UsbDevice?, activity: MainActivi
                     // is only ever true with an activity behind it.
                     OutlinedButton(onClick = {
                         val sent = activity.testSc2Rumble()
-                        val msg =
-                            if (sent) "Sent a rumble to the controller."
-                            else "Couldn't reach the controller."
+                        val msg = context.getString(
+                            if (sent) R.string.android_pad_rumble_sent else R.string.android_pad_rumble_unreachable,
+                        )
                         Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
-                    }) { Text("Test rumble") }
+                    }) { Text(stringResource(R.string.android_pad_test_rumble)) }
                 }
                 usbDev != null && !permitted -> {
                     Text(
-                        "Needs USB access to be captured.",
+                        stringResource(R.string.android_pad_needs_usb),
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                     OutlinedButton(onClick = { activity?.startSc2MenuNav(forceAsk = true) }) {
-                        Text("Grant USB access")
+                        Text(stringResource(R.string.android_pad_grant_usb))
                     }
                 }
                 else -> Text(
-                    "Detected — capture engages automatically.",
+                    stringResource(R.string.android_pad_detected),
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -613,22 +629,21 @@ private fun DsRow(usbDev: android.hardware.usb.UsbDevice) {
             modifier = Modifier.padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
-            Text("$label passthrough", style = MaterialTheme.typography.bodyLarge)
+            Text(stringResource(R.string.android_pad_passthrough_title, label), style = MaterialTheme.typography.bodyLarge)
             Text(
-                "Wired (USB)",
+                stringResource(R.string.android_pad_wired_usb),
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
             when {
                 !settingOn -> Text(
-                    "Passthrough is disabled in Settings — enable \"DualSense / DualShock " +
-                        "passthrough (USB)\" to capture it.",
+                    stringResource(R.string.android_pad_passthrough_disabled),
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
                 !permitted -> {
                     Text(
-                        "Needs USB access — grant it now and streams capture the pad silently.",
+                        stringResource(R.string.android_pad_needs_usb_grant),
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -643,18 +658,18 @@ private fun DsRow(usbDev: android.hardware.usb.UsbDevice) {
                             ),
                         )
                     }) {
-                        Text("Grant USB access")
+                        Text(stringResource(R.string.android_pad_grant_usb))
                     }
                 }
                 else -> {
                     Text(
-                        if (model == DsDevice.Model.DUALSHOCK4) {
-                            "Ready — captured at stream start: rumble, lightbar and gyro are " +
-                                "driven directly."
-                        } else {
-                            "Ready — captured at stream start: rumble, adaptive triggers, lightbar " +
-                                "and gyro are driven directly."
-                        },
+                        stringResource(
+                            if (model == DsDevice.Model.DUALSHOCK4) {
+                                R.string.android_pad_ready_ds4
+                            } else {
+                                R.string.android_pad_ready_dualsense
+                            },
+                        ),
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -691,10 +706,10 @@ private fun DsRow(usbDev: android.hardware.usb.UsbDevice) {
                                     }
                                     conn?.close()
                                     val msg = when {
-                                        r > 0 -> "Haptics test passed — $r frames to the pad."
-                                        r == -1 -> "Couldn't open the pad's haptics — the pad still works normally"
-                                        r == -2 -> "The audio stream stopped part-way."
-                                        else -> "The stream opened but no audio reached the pad."
+                                        r > 0 -> context.resources.getQuantityString(R.plurals.android_pad_haptics_passed, r, r)
+                                        r == -1 -> context.getString(R.string.android_pad_haptics_open_failed)
+                                        r == -2 -> context.getString(R.string.android_pad_haptics_stopped)
+                                        else -> context.getString(R.string.android_pad_haptics_silent)
                                     }
                                     android.os.Handler(android.os.Looper.getMainLooper()).post {
                                         result = msg
@@ -703,7 +718,7 @@ private fun DsRow(usbDev: android.hardware.usb.UsbDevice) {
                                 }, "pf-pad-selftest-ui").start()
                             },
                         ) {
-                            Text(if (testing) "Testing…" else "Test haptics")
+                            Text(stringResource(if (testing) R.string.android_pad_haptics_testing else R.string.android_pad_test_haptics))
                         }
                     }
                 }
@@ -712,9 +727,14 @@ private fun DsRow(usbDev: android.hardware.usb.UsbDevice) {
     }
 }
 
+/** What a pad type is called: its brand, or Automatic for the one that has none. */
+private fun padKindName(context: Context, pref: Int): String =
+    Gamepad.prefLabel(pref).ifEmpty { context.getString(R.string.player_gamepad_auto) }
+
 /** One detected gamepad: identity, what it streams as, and a rumble test. */
 @Composable
 private fun PadRow(info: PadInfo, gamepadSetting: Int) {
+    val context = LocalContext.current
     OutlinedCard(modifier = Modifier.fillMaxWidth()) {
         Column(
             modifier = Modifier.padding(16.dp),
@@ -728,7 +748,11 @@ private fun PadRow(info: PadInfo, gamepadSetting: Int) {
                     // assigned separately (lowest-free per device) once streaming starts.
                     val number = info.controllerNumber
                     Text(
-                        if (number > 0) "forwarded · player $number" else "forwarded to host",
+                        if (number > 0) {
+                            stringResource(R.string.android_pad_forwarded_player, number)
+                        } else {
+                            stringResource(R.string.android_pad_forwarded)
+                        },
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.primary,
                     )
@@ -742,10 +766,12 @@ private fun PadRow(info: PadInfo, gamepadSetting: Int) {
             val resolved = info.resolvedPref
             Text(
                 if (gamepadSetting == Gamepad.PREF_AUTO) {
-                    "Streams as: ${Gamepad.prefLabel(resolved)} (automatic)"
+                    stringResource(R.string.android_pad_streams_as_auto, padKindName(context, resolved))
                 } else {
-                    "Streams as: ${Gamepad.prefLabel(gamepadSetting)} (set in Settings; " +
-                        "automatic would pick ${Gamepad.prefLabel(resolved)})"
+                    stringResource(
+                        R.string.android_pad_streams_as_set,
+                        padKindName(context, gamepadSetting), padKindName(context, resolved),
+                    )
                 },
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -755,21 +781,20 @@ private fun PadRow(info: PadInfo, gamepadSetting: Int) {
             // nobody anything. Named rather than merely flagged, so a field report can quote it.
             padButtonsNote(info.buttons)?.let {
                 Text(
-                    it,
+                    stringResource(it),
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
             if (info.canRumble) {
-                val context = LocalContext.current
                 OutlinedButton(onClick = {
                     if (info.dev?.let { testRumble(it, deviceBodyVibrator(context)) } != true) {
-                        Toast.makeText(context, "No motor answered", Toast.LENGTH_SHORT).show()
+                        Toast.makeText(context, context.getString(R.string.android_pad_no_motor), Toast.LENGTH_SHORT).show()
                     }
-                }) { Text("Test rumble") }
+                }) { Text(stringResource(R.string.android_pad_test_rumble)) }
             } else {
                 Text(
-                    "No rumble motors reported — host rumble will be silent",
+                    stringResource(R.string.android_pad_no_rumble_motors),
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -851,7 +876,8 @@ private fun isForwarded(dev: InputDevice): Boolean =
  * Everything [PadRow] renders, decoupled from [InputDevice] so the screenshot harness can compose
  * the connected-pad card at all — Robolectric enumerates no input devices, and a marketing shot of
  * "no controller detected" sells nothing. Production always maps a real device via [padInfoOf];
- * [dev] powers the rumble test and is absent only in the harness (the button then no-ops).
+ * [dev] powers the rumble test and is absent only in the harness (a press there reports that no
+ * motor answered).
  */
 internal data class PadInfo(
     val name: String,
@@ -908,21 +934,18 @@ internal fun testRumble(dev: InputDevice, body: Vibrator?): Boolean = runCatchin
     false
 }
 
-/** Identity line: VID:PID + the source classes Android assigned. */
 /**
- * What to say about a pad whose buttons had to be resolved from their scancodes because Android
+ * The message about a pad whose buttons had to be resolved from their scancodes because Android
  * has no key layout for it — null for a pad it does know, which needs no explanation.
  */
-private fun padButtonsNote(buttons: Gamepad.PadButtons): String? = when (buttons) {
+private fun padButtonsNote(buttons: Gamepad.PadButtons): Int? = when (buttons) {
     Gamepad.PadButtons.NATIVE -> null
-    Gamepad.PadButtons.GENERIC_SONY ->
-        "Android has no button layout for this controller — read as a PlayStation pad"
-    Gamepad.PadButtons.GENERIC_XBOX ->
-        "Android has no button layout for this controller — read as an Xbox pad"
-    Gamepad.PadButtons.SONY_MODERN ->
-        "Android has no button layout for this controller — face buttons corrected"
+    Gamepad.PadButtons.GENERIC_SONY -> R.string.android_pad_layout_playstation
+    Gamepad.PadButtons.GENERIC_XBOX -> R.string.android_pad_layout_xbox
+    Gamepad.PadButtons.SONY_MODERN -> R.string.android_pad_layout_corrected
 }
 
+/** Identity line: VID:PID + the source classes Android assigned. */
 internal fun deviceDetail(dev: InputDevice): String =
     "%04X:%04X · %s".format(dev.vendorId, dev.productId, sourcesLabel(dev.sources))
 
@@ -960,6 +983,11 @@ private val TEST_BUTTONS = listOf(
     // A handheld's back buttons, as the grips [Gamepad.buttonBit] sends them.
     "L4" to KeyEvent.KEYCODE_BUTTON_C,
     "R4" to KeyEvent.KEYCODE_BUTTON_Z,
+    // A Steam Controller's controls Android has no keycode for, on codes no key event carries.
+    "L5" to CHIP_L5,
+    "R5" to CHIP_R5,
+    "QAM" to CHIP_QAM,
+    "LPad" to CHIP_LPAD,
     // The two buttons Android has no keycode for, on the keycodes [Gamepad.buttonBit] borrows for
     // them. Only a driverless Sony pad reaches these; every other controller leaves them dark.
     "Touch" to KeyEvent.KEYCODE_BUTTON_15,
@@ -973,10 +1001,49 @@ private val TEST_BUTTONS = listOf(
 /** Axis bars shown in the test view, in display order. */
 private val AXIS_LABELS = listOf("LX", "LY", "RX", "RY", "LT", "RT", "HX", "HY")
 
+/** A Steam Controller's trackpad bars, from the first touch on: left pad, then right. */
+private val PAD_AXIS_LABELS = listOf("LPX", "LPY", "RPX", "RPY")
+
+private const val CHIP_L5 = -1
+private const val CHIP_R5 = -2
+private const val CHIP_QAM = -3
+private const val CHIP_LPAD = -4
+
+/** The input test's names for a Steam Controller ([ConsoleJson.sc2PadTest]) → chip codes. */
+private val SC2_CHIPS = mapOf(
+    "A" to KeyEvent.KEYCODE_BUTTON_A, "B" to KeyEvent.KEYCODE_BUTTON_B,
+    "X" to KeyEvent.KEYCODE_BUTTON_X, "Y" to KeyEvent.KEYCODE_BUTTON_Y,
+    "LB" to KeyEvent.KEYCODE_BUTTON_L1, "RB" to KeyEvent.KEYCODE_BUTTON_R1,
+    "LT" to KeyEvent.KEYCODE_BUTTON_L2, "RT" to KeyEvent.KEYCODE_BUTTON_R2,
+    "LS" to KeyEvent.KEYCODE_BUTTON_THUMBL, "RS" to KeyEvent.KEYCODE_BUTTON_THUMBR,
+    "Back" to KeyEvent.KEYCODE_BUTTON_SELECT, "Start" to KeyEvent.KEYCODE_BUTTON_START,
+    "Guide" to KeyEvent.KEYCODE_BUTTON_MODE, "L4" to KeyEvent.KEYCODE_BUTTON_C,
+    "R4" to KeyEvent.KEYCODE_BUTTON_Z, "L5" to CHIP_L5, "R5" to CHIP_R5, "Misc" to CHIP_QAM,
+    "Touchpad" to KeyEvent.KEYCODE_BUTTON_15, "LPad" to CHIP_LPAD,
+    "Up" to KeyEvent.KEYCODE_DPAD_UP, "Down" to KeyEvent.KEYCODE_DPAD_DOWN,
+    "Left" to KeyEvent.KEYCODE_DPAD_LEFT, "Right" to KeyEvent.KEYCODE_DPAD_RIGHT,
+)
+
+/** Its axes → this screen's bars; the trackpads' short names fit the bar's label column. */
+private val SC2_AXES = mapOf(
+    "LX" to "LX", "LY" to "LY", "RX" to "RX", "RY" to "RY", "LT" to "LT", "RT" to "RT",
+    "LPadX" to "LPX", "LPadY" to "LPY", "TouchpadX" to "RPX", "TouchpadY" to "RPY",
+)
+
+/** One Steam Controller reading onto [test]. A trackpad bar appears on its first touch and rests
+ *  at 0 between touches. */
+private fun applySc2Reading(test: InputTest, r: ConsoleJson.PadTest) {
+    for ((name, code) in SC2_CHIPS) test.held[code] = name in r.held
+    val axes = r.axes.mapNotNull { (n, v) -> SC2_AXES[n]?.let { it to v } }.toMap()
+    for (label in SC2_AXES.values) {
+        if (label in axes || label in test.axes) test.axes[label] = axes[label] ?: 0f
+    }
+}
+
 /**
  * How long B must be held to end the input test — and, below that, how long a press still counts as
- * a tap that gets answered rather than ignored. One constant, because a hold that ends at 1.2 s
- * while the "you tapped" answer stops at some other number leaves a window where a press does
+ * a tap that gets answered rather than ignored. One constant, because a hold that ends at one
+ * number while the "you tapped" answer stops at another leaves a window where a press does
  * nothing at all.
  */
 private const val HOLD_TO_FINISH_MS = 1_200L

@@ -2,8 +2,8 @@
 //!
 //! One managed block in `~/.config/omarchy/extensions/omarchy-menu.jsonc`: a
 //! `punktfunk` submenu, Open, couch console, and a connect (and wake) row per
-//! saved host. Reusing the host tool's `"punktfunk"` root id is the format's
-//! own override rule — both packages merge into one submenu.
+//! saved host. The client owns the `"punktfunk"` root id; the host tool's rows sit
+//! under `"punktfunk-host"`.
 //!
 //! The menu cannot generate rows (`provider` is a map baked into the shell),
 //! so rows are static. [`sync_if_enabled`] rewrites the block from the
@@ -33,7 +33,13 @@ fn menu_path() -> Option<PathBuf> {
 pub fn enabled() -> bool {
     menu_path()
         .and_then(|p| std::fs::read_to_string(p).ok())
-        .is_some_and(|t| t.contains(BEGIN))
+        .is_some_and(|t| t.lines().any(|l| is_marker(l, BEGIN)))
+}
+
+/// A marker is a whole line. A row's line can hold a marker's text inside a host's name, and
+/// never matches.
+fn is_marker(line: &str, marker: &str) -> bool {
+    line.trim() == marker
 }
 
 pub fn enable() -> Result<(), String> {
@@ -95,8 +101,8 @@ fn write_rows(path: &Path, rows: Option<&str>) -> Result<(), String> {
 /// reaps the child: every known-hosts save lands here, and a dropped `Child` is a zombie.
 fn refresh() {
     let mut cmd = std::process::Command::new("omarchy-menu");
-    // Login sessions export OMARCHY_PATH; ssh and a bare TTY do not, and the
-    // wrapper dies on the missing var. Seed the packaged default.
+    // A process started outside an Omarchy shell or the uwsm session (`ssh host cmd`)
+    // may lack OMARCHY_PATH, and `omarchy-shell` exits without it. Seed the packaged default.
     if std::env::var_os("OMARCHY_PATH").is_none() {
         cmd.env("OMARCHY_PATH", "/usr/share/omarchy");
     }
@@ -110,15 +116,16 @@ fn refresh() {
     }
 }
 
+/// `text` without our block: the lines from a [`BEGIN`] line through the next [`END`] line.
 fn strip_block(text: &str) -> String {
     let mut out = Vec::new();
     let mut skip = false;
     for l in text.lines() {
-        if l.contains(BEGIN) {
+        if is_marker(l, BEGIN) {
             skip = true;
         }
         if skip {
-            if l.contains(END) {
+            if is_marker(l, END) {
                 skip = false;
             }
             continue;
@@ -231,7 +238,14 @@ fn slug(name: &str) -> String {
     }
 }
 
-/// Store values go through JSON escaping — a host may be named `"};evil`.
+/// One argument for the shell the menu runs an action in: inside single quotes only `'` is
+/// special, so each one closes the quote, writes `\'` and opens it again.
+fn sh_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', r"'\''"))
+}
+
+/// Store values go through JSON escaping, and an address in an action through [`sh_quote`]:
+/// a host may be named `"};evil` or addressed `x';evil`.
 fn rows_for(known: &KnownHosts) -> String {
     let j = |s: &str| serde_json::to_string(s).unwrap_or_else(|_| "\"\"".into());
     let mut out = String::new();
@@ -260,14 +274,17 @@ fn rows_for(known: &KnownHosts) -> String {
             "  \"punktfunk.connect-{id}\": {{\"icon\":\"\u{f0318}\",\"label\":{},\"description\":{},\"aliases\":[\"connect\"],\"action\":{}}},\n",
             j(label),
             j(&format!("Connect and stream — {target}")),
-            j(&format!("uwsm-app -- punktfunk-client --connect '{target}'")),
+            j(&format!(
+                "uwsm-app -- punktfunk-client --connect {}",
+                sh_quote(&target)
+            )),
         ));
         // Wake row only when a MAC is known: a row that cannot work is worse than none.
         if !h.mac.is_empty() {
             out.push_str(&format!(
                 "  \"punktfunk.wake-{id}\": {{\"icon\":\"\u{f0425}\",\"label\":{},\"description\":\"Send Wake-on-LAN\",\"action\":{}}},\n",
                 j(&format!("Wake {label}")),
-                j(&format!("punktfunk-client --wake '{target}'")),
+                j(&format!("punktfunk-client --wake {}", sh_quote(&target))),
             ));
         }
     }
@@ -295,6 +312,7 @@ mod tests {
             os: String::new(),
             mgmt_port: None,
             clipboard_sync: false,
+            keep_addr: false,
             preset_id: None,
             pinned_presets: vec![],
             game_presets: Default::default(),
@@ -353,6 +371,42 @@ mod tests {
         .unwrap();
         let v = jsonc_parse(&doc).expect("a URL-ish name still parses");
         assert_eq!(v["punktfunk.connect-x-y"]["label"].as_str(), Some(commenty));
+    }
+
+    /// A name holding a marker's text stays inside its row: a rewrite replaces the block, and
+    /// the file is the same after one write as after three.
+    #[test]
+    fn a_name_with_a_marker_cannot_split_the_block() {
+        let theirs = "{\n  \"personal.notes\": {\"label\":\"Notes\"},\n}\n";
+        let hosts = known(vec![
+            host(&format!("x {END}"), "10.0.0.9", false),
+            host(&format!("y {BEGIN}"), "10.0.0.8", false),
+            host("Desk", "10.0.0.7", false),
+        ]);
+        let write = |text: &str| insert_block(&strip_block(text), &rows_for(&hosts)).unwrap();
+        let once = write(theirs);
+        assert!(jsonc_valid(&once), "{once}");
+        assert_eq!(write(&write(&once)), once);
+        assert_eq!(once.lines().filter(|l| is_marker(l, END)).count(), 1);
+        assert_eq!(strip_block(&once), theirs);
+    }
+
+    /// The shell reads a hostile address back as the one argument it is.
+    #[test]
+    fn a_hostile_address_stays_one_shell_argument() {
+        let addr = "x';echo pwned;'";
+        let doc =
+            insert_block("{\n}\n", &rows_for(&known(vec![host("Desk", addr, true)]))).unwrap();
+        let v = jsonc_parse(&doc).expect("parses");
+        for (row, flag) in [("connect-desk", "--connect "), ("wake-desk", "--wake ")] {
+            let action = v[format!("punktfunk.{row}")]["action"].as_str().unwrap();
+            let arg = action.split_once(flag).unwrap().1;
+            let out = std::process::Command::new("sh")
+                .args(["-c", &format!("printf %s {arg}")])
+                .output()
+                .unwrap();
+            assert_eq!(String::from_utf8_lossy(&out.stdout), format!("{addr}:9777"));
+        }
     }
 
     #[test]

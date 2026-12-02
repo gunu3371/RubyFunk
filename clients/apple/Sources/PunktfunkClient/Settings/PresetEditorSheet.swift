@@ -1,11 +1,9 @@
-// Creating, duplicating, renaming, recolouring and deleting a settings preset — one sheet for
-// all five (design/client-settings-profiles.md §5.1).
+// Creating, duplicating, renaming and recolouring a settings preset — one sheet for all four
+// (design/client-settings-profiles.md §5.1). Delete is confirmed by the alert in
+// `SettingsView.presetPrompts` (SettingsView+Scope).
 //
-// It replaced a menu of four separate actions, three of which raised their own bare text alert
-// and the fourth a submenu of colour NAMES with no colour anywhere on it. Making a preset then
-// meant: name it in an alert, find it again in the scope menu, open a submenu, and pick "Amber"
-// on faith. The two things a preset has — a name and a colour — are decided together here, with
-// a live chip showing exactly what the host cards will render.
+// The two things a preset has — a name and a colour — are decided together here, with a live
+// chip showing exactly what the host cards will render.
 
 import PunktfunkKit
 import SwiftUI
@@ -13,6 +11,9 @@ import SwiftUI
 /// What the sheet was opened to do. Carrying the seed values rather than an id keeps the sheet
 /// free of "which store do I read to find out what I'm editing" — the caller already knows.
 struct PresetDraft: Identifiable {
+    enum Kind: String { case create, edit, duplicate }
+
+    let kind: Kind
     /// nil = creating (a blank preset, or a duplicate); set = editing that preset.
     var editingID: String?
     var name: String
@@ -23,22 +24,27 @@ struct PresetDraft: Identifiable {
     var title: String
     var accept: String
 
-    var id: String { editingID ?? "new-\(title)" }
+    /// A sheet of each kind is its own sheet: the kind keys a new one, never its title.
+    var id: String { editingID ?? "new-\(kind.rawValue)" }
 
     static func create() -> PresetDraft {
-        PresetDraft(name: "", accent: nil, title: "New Preset", accept: "Create")
+        PresetDraft(
+            kind: .create, name: "", accent: nil, title: String(localized: L10n.presetNewTitle),
+            accept: String(localized: L10n.commonCreate))
     }
 
     static func edit(_ preset: StreamPreset) -> PresetDraft {
         PresetDraft(
-            editingID: preset.id, name: preset.name, accent: preset.accent,
-            title: "Edit Preset", accept: "Save")
+            kind: .edit, editingID: preset.id, name: preset.name, accent: preset.accent,
+            title: String(localized: L10n.presetEditTitle),
+            accept: String(localized: L10n.commonSave))
     }
 
     static func duplicate(_ preset: StreamPreset, name: String) -> PresetDraft {
         PresetDraft(
-            name: name, accent: preset.accent, overrides: preset.overrides,
-            title: "Duplicate Preset", accept: "Duplicate")
+            kind: .duplicate, name: name, accent: preset.accent, overrides: preset.overrides,
+            title: String(localized: L10n.applePresetDuplicateTitle),
+            accept: String(localized: L10n.commonDuplicate))
     }
 }
 
@@ -53,6 +59,7 @@ struct PresetEditorSheet: View {
 
     @State private var name: String
     @State private var accent: String?
+    @FocusState private var nameFocused: Bool
     #if os(tvOS)
     /// The system keyboard for the name, full screen as tvOS text entry is.
     @State private var editingName = false
@@ -70,7 +77,7 @@ struct PresetEditorSheet: View {
         VStack(spacing: 0) {
             form
             HStack {
-                Button("Cancel", role: .cancel) { dismiss() }
+                Button(L10n.commonCancel, role: .cancel) { dismiss() }
                     .keyboardShortcut(.cancelAction)
                 Spacer()
                 Button(draft.accept) { commit() }
@@ -93,7 +100,7 @@ struct PresetEditorSheet: View {
                 #endif
                 .toolbar {
                     ToolbarItem(placement: .cancellationAction) {
-                        Button("Cancel") { dismiss() }
+                        Button(L10n.commonCancel) { dismiss() }
                     }
                     ToolbarItem(placement: .confirmationAction) {
                         Button(draft.accept) { commit() }
@@ -108,6 +115,8 @@ struct PresetEditorSheet: View {
 
     // MARK: - Form
 
+    /// A new preset's name field takes focus on appear and Return commits, so it needs no
+    /// pointer. An edit opens with the swatches in view.
     private var form: some View {
         Form {
             Section {
@@ -118,7 +127,11 @@ struct PresetEditorSheet: View {
                     .listRowBackground(Color.clear)
             }
             Section {
-                TextField("Name", text: $name, prompt: Text("Name — e.g. Game, Work, Travel"))
+                TextField(L10n.presetName, text: $name, prompt: Text(L10n.presetNamePlaceholder))
+                    .focused($nameFocused)
+                    .submitLabel(.done)
+                    .onSubmit { commit() }
+                    .onAppear { nameFocused = draft.editingID == nil }
                     #if os(iOS) || os(visionOS)
                     .textInputAutocapitalization(.words)
                     #endif
@@ -131,9 +144,9 @@ struct PresetEditorSheet: View {
                 swatches
                     .listRowInsets(EdgeInsets(top: 12, leading: 16, bottom: 12, trailing: 16))
             } header: {
-                Text("Color")
+                Text(L10n.presetColor)
             } footer: {
-                Text("Tints this preset's chip on host cards and in the stream overlay.")
+                Text(L10n.presetColorHint)
                     .font(.geist(12, relativeTo: .caption))
                     .foregroundStyle(.secondary)
             }
@@ -144,12 +157,13 @@ struct PresetEditorSheet: View {
         #endif
     }
 
-    /// The preset exactly as a host card will show it — the answer to "what am I choosing?",
-    /// which a list of colour names never gave.
+    /// The preset exactly as a host card will show it.
     private var preview: some View {
         let shown = name.trimmingCharacters(in: .whitespaces)
         return PresetChip(
-            preset: StreamPreset(name: shown.isEmpty ? "Preset" : shown, accent: accent),
+            preset: StreamPreset(
+                name: shown.isEmpty ? String(localized: L10n.applePresetPreviewName) : shown,
+                accent: accent),
             size: Self.chipSize, prominent: true)
             .opacity(shown.isEmpty ? 0.5 : 1)
             .animation(.easeOut(duration: 0.15), value: accent)
@@ -168,7 +182,7 @@ struct PresetEditorSheet: View {
             columns: [GridItem(.adaptive(minimum: 44), spacing: 14, alignment: .center)],
             spacing: 14
         ) {
-            swatch(nil, label: "Default")
+            swatch(nil, label: String(localized: L10n.presetColorNone))
             ForEach(PresetAccent.palette) { option in
                 swatch(option.hex, label: option.name)
             }
@@ -215,21 +229,24 @@ struct PresetEditorSheet: View {
             Text(draft.title)
                 .font(.geist(40, .bold, relativeTo: .title))
             preview
-            TVFieldRow(label: "Name", value: name, placeholder: "e.g. Game, Work, Travel") {
+            TVFieldRow(
+                label: String(localized: L10n.presetName), value: name,
+                placeholder: String(localized: L10n.presetNamePlaceholder)
+            ) {
                 editingName = true
             }
             Text(nameFootnote)
                 .font(.geist(22, relativeTo: .caption))
                 .foregroundStyle(duplicateName ? Color.red : Color.secondary)
             HStack(spacing: 24) {
-                tvSwatch(nil, label: "Default")
+                tvSwatch(nil, label: String(localized: L10n.presetColorNone))
                 ForEach(PresetAccent.palette) { option in
                     tvSwatch(option.hex, label: option.name)
                 }
             }
             .focusSection()
             HStack(spacing: 32) {
-                Button("Cancel", role: .cancel) { dismiss() }
+                Button(L10n.commonCancel, role: .cancel) { dismiss() }
                 Button(draft.accept) { commit() }
                     .disabled(!isNameAcceptable)
             }
@@ -237,7 +254,7 @@ struct PresetEditorSheet: View {
         .frame(maxWidth: 1100)
         .padding(60)
         .fullScreenCover(isPresented: $editingName) {
-            TVTextEntry(title: "Name", text: name) { typed in
+            TVTextEntry(title: String(localized: L10n.presetName), text: name) { typed in
                 name = typed
                 editingName = false
             }
@@ -282,10 +299,10 @@ struct PresetEditorSheet: View {
     private var isNameAcceptable: Bool { !trimmedName.isEmpty && !duplicateName }
 
     private var nameFootnote: String {
-        if duplicateName { return "Another preset is already called “\(trimmedName)”." }
+        if duplicateName { return L10n.presetNameTaken(name: trimmedName) }
         return draft.editingID == nil
-            ? "A new preset inherits every setting. Change one here and only that one is overridden."
-            : "Hosts and pinned cards follow this preset by id, so renaming keeps them attached."
+            ? String(localized: L10n.presetNewHint)
+            : String(localized: L10n.applePresetEditHint)
     }
 
     private func commit() {

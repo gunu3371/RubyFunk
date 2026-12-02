@@ -1,7 +1,7 @@
 //! `punktfunk-setup-pack`: the console-subsystem sibling that assembles the D3 sandwich
 //! (`pack`), the payload-less uninstaller (`pack-uninstaller`, D6) and reads one back
 //! (`inspect`). Console on purpose: PowerShell's `&` neither waits for nor captures a
-//! GUI-subsystem exe (S2). Cross-platform so the step and its tests run anywhere.
+//! GUI-subsystem exe. Cross-platform so the step and its tests run anywhere.
 //!
 //! The runtime set is whatever `windows_reactor_setup::as_self_contained` staged next to the
 //! built wizard: every non-cargo file and every locale dir in the wizard's target dir — which
@@ -190,6 +190,23 @@ pub fn deploy_tree(from: &Path, to: &Path, deferred: &mut Vec<PathBuf>) -> Resul
     Ok(count)
 }
 
+/// Whether the host's app dir `dest` needs a DACL of its own: anywhere but below
+/// `program_files`, whose ACL already lets only administrators write. A `.` or `..` component
+/// counts as outside. Any case, either slash.
+pub fn needs_own_acl(dest: &str, program_files: Option<&str>) -> bool {
+    let parts = |p: &str| -> Vec<String> {
+        p.split(['\\', '/'])
+            .filter(|c| !c.is_empty())
+            .map(str::to_lowercase)
+            .collect()
+    };
+    let dest = parts(dest);
+    let below = program_files
+        .map(parts)
+        .is_some_and(|root| !root.is_empty() && dest.len() > root.len() && dest.starts_with(&root));
+    !below || dest.iter().any(|c| c == "." || c == "..")
+}
+
 pub fn copy_tree(from: &Path, to: &Path) -> Result<usize, String> {
     std::fs::create_dir_all(to).map_err(|e| format!("{}: {e}", to.display()))?;
     let mut count = 0;
@@ -312,7 +329,7 @@ mod tests {
         payload::extract(overlay::extract(&data).unwrap(), dst.path()).unwrap();
         assert!(dst.path().join("runtime/microsoft.ui.xaml.dll").is_file());
         assert!(!dst.path().join("app").exists());
-        // The installer is bigger than its uninstaller by exactly the app tree's worth.
+        // The installer carries the app tree, so it is bigger than its uninstaller.
         assert!(std::fs::metadata(&setup).unwrap().len() > data.len() as u64);
     }
 
@@ -335,5 +352,24 @@ mod tests {
         .map(|s| s.to_string())
         .collect();
         assert!(run(&args).unwrap_err().contains("--app"));
+    }
+
+    /// Program Files and below keep the ACL they inherit; any other dir, a look-alike or a
+    /// path that climbs out gets its own.
+    #[test]
+    fn only_a_dir_below_program_files_keeps_its_inherited_acl() {
+        let pf = Some(r"C:\Program Files");
+        assert!(!needs_own_acl(r"C:\Program Files\punktfunk", pf));
+        assert!(!needs_own_acl(r"c:\program files\Games\Punktfunk\", pf));
+        for own in [
+            r"C:\Program Files",
+            r"C:\Program Files\..\punktfunk",
+            r"C:\Program FilesX\punktfunk",
+            r"C:\punktfunk",
+            r"D:\Games\Punktfunk",
+        ] {
+            assert!(needs_own_acl(own, pf), "{own}");
+        }
+        assert!(needs_own_acl(r"C:\Program Files\punktfunk", None));
     }
 }

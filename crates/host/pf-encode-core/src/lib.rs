@@ -4,7 +4,7 @@
 //! the slot-RFI policy, the loss-recovery env knobs, and the PyroWave wire
 //! framing.
 //!
-//! Speaks `pf-frame` only, so the IddCx driver can host it through
+//! Speaks `pf-frame` and `pf-driver-proto` only, so the IddCx driver can host it through
 //! `pf-encode-win` without QUIC or GPU inventory. Backend selection stays in
 //! `pf-encode`. Evidence: `design/windows-video-plane-overhaul.md` §2.6.
 
@@ -12,6 +12,10 @@ mod codec;
 /// The encoder knobs (`host.env` via the driver request, or the environment).
 pub mod knobs;
 pub use codec::*;
+mod au_wake;
+pub use au_wake::{AuWake, DoneWaiter};
+// Spent AU buffers, handed from the send side back to the encoders.
+pub mod au_pool;
 
 // `NVENCSTATUS` → cause for both direct-NVENC backends. Splits the two
 // opposite failures the driver reports as the same `INVALID_VERSION`.

@@ -38,11 +38,16 @@ Not a poem. `// SAFETY:` is a proof, not how the bug was found.
   backstop, not the style. A four-line war story is still wrong.
 - Keep lifetime, weak-ref, why this number. One to three lines.
 - A comment never enforces a trust boundary.
+- A stranger can read it. Every possessive keeps its noun, every sentence its subject. A name
+  says what the thing is, not a figure of speech. One word, one meaning. A coined word is
+  defined in `CONTEXT.md` before it is used. Short never beats plain.
 
 Bad: `A v2 host never stamps the field, so a v3 driver would refuse every attach…`
 Good: `A host that leaves this field zero fails the bind.`
 Bad: `Field 2026-08-28, iPad Pro / iOS 27 over Tailscale: …`
 Good: `250 ms ≈ 30 refreshes at 120 Hz. A miss freezes the picture.`
+Bad: `A made seat's alone: a person's pads come from the broker.`
+Good: `Only a made seat has a uinput proxy. A person's seat gets its pads from the pad broker.`
 
 ### Error messages
 
@@ -64,6 +69,19 @@ the cause once — ` — ` in prose, `: ` in operator lines. Never a bare code.
 Do not add a player-facing setting without the maintainer's yes. First make it automatic, follow
 the OS, or fix the detection. Automatic means automatic; never override what the player picked.
 Rules and examples: `docs/settings.md`.
+
+## Localization
+
+Text a person reads is a message in `l10n/messages`, never a new literal. How, and what stays
+English: `docs/l10n.md`. Wording rules: `docs/writing.md` §4d.
+
+- Add messages; never reword or rename one that exists without the maintainer's yes. A key is
+  unique across every part, `web` included: search them all first.
+- Text is never identity. Do not compare, parse or key a map on a message; give it an id.
+- One message is one whole sentence. A count is a plural message. No button, key chord or device
+  in prose.
+- `cargo run -p pf-l10n -- check` and `python3 scripts/l10n-census.py . --check` stay green. The
+  census only falls: after moving text, run it with `--update`.
 
 ## Identifiers
 

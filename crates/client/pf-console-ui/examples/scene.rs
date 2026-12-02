@@ -1,4 +1,4 @@
-//! The console shell in an SDL window on a Mac, with a scripted scene: one host, eight pads
+//! The console shell in an SDL window on a Mac, with a scripted scene: one host, nine pads
 //! and a TV remote. For looking at a screen without a device.
 //!
 //! `cargo run --release -p pf-console-ui --example scene --no-default-features --features metal`
@@ -96,7 +96,7 @@ mod draw {
                 surface.canvas().clear(skia_safe::Color::BLACK);
                 paint(surface.canvas(), w as u32, h as u32);
                 drop(surface);
-                self.context.flush_and_submit();
+                let _ = self.context.flush_and_submit();
                 let cb = self.queue.new_command_buffer();
                 cb.present_drawable(drawable);
                 cb.commit();
@@ -206,6 +206,7 @@ mod scene {
             detail: detail.into(),
             forwarded: true,
             rumble: true,
+            audio: false,
         }
     }
 
@@ -288,6 +289,7 @@ mod scene {
             // A pad no family claims: Automatic falls back to the Xbox 360 build and drawing.
             PadInfo {
                 rumble: false,
+                audio: false,
                 ..pad(
                     "USB Gamepad",
                     "0079:0006:USB Gamepad",
@@ -307,6 +309,7 @@ mod scene {
         };
         let create = CreateOptions {
             device_name: "Mac".into(),
+            device_code: None,
             gpu_cache_bytes: 64 << 20,
             fallback_ui: false,
             tv: !matches!(platform, Platform::Desktop),
@@ -315,14 +318,17 @@ mod scene {
             spatial: false,
             av1_ok: true,
             pyrowave_ok: true,
+            hdr_no_headroom: false,
             profiles: false,
             prompts_unlock: false,
+            hides: false,
             settings: Settings::default(),
             presets: Vec::new(),
             known_hosts: Default::default(),
             entry: Default::default(),
             screen: None,
             safe_area: None,
+            languages: Vec::new(),
         };
         let (opts, entry, _store) = create.into_console(platform);
         let mut console = Console::new(opts, entry, &handles)?;

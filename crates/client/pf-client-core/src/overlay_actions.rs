@@ -1,11 +1,13 @@
 //! In-stream quick-action ring: the `overlay_actions` JSON blob (schema `v: 2`).
-//! Six slots clockwise from 12 o'clock, custom shortcuts, and the virtual pad
-//! preset. Design: `design/touch-client-overlay.md`.
+//! Six slots clockwise from 12 o'clock, key combinations (`shortcut:`), the
+//! virtual pad preset, and the keyboard row ([`RowSlot`]). Design:
+//! `design/touch-client-overlay.md`.
 //!
 //! [`OverlayConfig::parse`] never fails. Short rings pad empty, long ones
-//! truncate; unknown ids and dangling `shortcut:` refs become empty slots;
-//! absent fields take defaults; unparseable blobs take the platform default.
-//! Presets sync across client versions, so a newer ring must degrade quietly.
+//! truncate; unknown ids and dangling `shortcut:` refs become empty slots, and
+//! leave the row; absent fields take defaults; unparseable blobs take the
+//! platform default. Presets sync across client versions, so a newer ring must
+//! degrade quietly.
 //!
 //! Swift (`OverlayActions.swift`) and Kotlin (`OverlayActions.kt`) mirror this
 //! file. All three replay `clients/shared/overlay-actions-vectors.json`; a new
@@ -44,6 +46,16 @@ pub enum SlotId {
     StreamMute,
     /// A dual-screen handheld's two screens trade the picture and the companion panel.
     SwapScreens,
+    /// Release the captured mouse and keyboard, or capture them again.
+    ReleaseInput,
+    /// Switch the mouse between capture (relative) and desktop (absolute) mode.
+    MouseMode,
+    /// Toggle the window between fullscreen and windowed.
+    Fullscreen,
+    /// Minimize the window; the stream keeps running.
+    Minimize,
+    /// Start or stop sharing the clipboard with the host, mid-stream.
+    Clipboard,
     Host(String),
     Shortcut(String),
 }
@@ -67,6 +79,11 @@ impl SlotId {
             SlotId::PadType => "pad_type".into(),
             SlotId::StreamMute => "stream_mute".into(),
             SlotId::SwapScreens => "swap_screens".into(),
+            SlotId::ReleaseInput => "release_input".into(),
+            SlotId::MouseMode => "mouse_mode".into(),
+            SlotId::Fullscreen => "fullscreen".into(),
+            SlotId::Minimize => "minimize".into(),
+            SlotId::Clipboard => "clipboard".into(),
             SlotId::Host(id) => format!("host:{id}"),
             SlotId::Shortcut(id) => format!("shortcut:{id}"),
         }
@@ -90,6 +107,11 @@ impl SlotId {
             "pad_type" => SlotId::PadType,
             "stream_mute" => SlotId::StreamMute,
             "swap_screens" => SlotId::SwapScreens,
+            "release_input" => SlotId::ReleaseInput,
+            "mouse_mode" => SlotId::MouseMode,
+            "fullscreen" => SlotId::Fullscreen,
+            "minimize" => SlotId::Minimize,
+            "clipboard" => SlotId::Clipboard,
             _ => {
                 if let Some(id) = s.strip_prefix("host:").filter(|id| !id.is_empty()) {
                     SlotId::Host(id.into())
@@ -100,6 +122,34 @@ impl SlotId {
                 }
             }
         })
+    }
+}
+
+/// One button of the keyboard row, the strip a touch client shows above its
+/// on-screen keyboard. `Key` is one key by a [`key_vk`] name, kept as written;
+/// its id is `key:<name>`, which only the row reads. No Rust shell draws a row:
+/// this is the reference parser for the Kotlin and Swift ones.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RowSlot {
+    Key(String),
+    Action(SlotId),
+}
+
+impl RowSlot {
+    /// Inverse of [`RowSlot::parse`].
+    pub fn id(&self) -> String {
+        match self {
+            RowSlot::Key(name) => format!("key:{name}"),
+            RowSlot::Action(slot) => slot.id(),
+        }
+    }
+
+    /// `None` leaves the row: an id or a key name unknown to this build.
+    pub fn parse(s: &str) -> Option<RowSlot> {
+        match s.strip_prefix("key:") {
+            Some(name) => key_vk(name).map(|_| RowSlot::Key(name.into())),
+            None => SlotId::parse(s).map(RowSlot::Action),
+        }
     }
 }
 
@@ -157,8 +207,9 @@ pub fn key_legend(k: &str) -> String {
 /// The shortcut editors' modifier toggles, in host send order.
 pub const CHORD_MODIFIERS: [&str; 4] = ["ctrl", "alt", "shift", "win"];
 
-/// Every name [`key_vk`] knows that is not a modifier, row by row as a keyboard lays them
-/// out. The console, GTK and WinUI shortcut editors all draw these rows.
+/// The keys the editors offer besides the modifiers, row by row as a keyboard lays them out;
+/// each is a name [`key_vk`] knows, which also takes aliases and `f13`-`f24`. The console, GTK
+/// and WinUI shortcut editors all draw these rows.
 pub const KEY_GRID: [&[&str]; 6] = [
     &[
         "escape", "f1", "f2", "f3", "f4", "f5", "f6", "f7", "f8", "f9", "f10", "f11", "f12",
@@ -196,8 +247,8 @@ pub const KEY_GRID: [&[&str]; 6] = [
     ],
 ];
 
-/// A shortcut's chord as an editor holds it: one toggle per [`CHORD_MODIFIERS`] entry and
-/// one [`KEY_GRID`] key.
+/// A key combination as an editor holds it: one toggle per [`CHORD_MODIFIERS`] entry and at
+/// most one [`KEY_GRID`] key. Modifiers alone are a combination: `win` opens the Start menu.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Chord {
     pub mods: [bool; 4],
@@ -206,7 +257,7 @@ pub struct Chord {
 
 impl Chord {
     /// Read stored keys: modifier aliases (`control`, `option`, `cmd`, `super`, `meta`) fold
-    /// onto their toggle, and the last grid key wins.
+    /// onto their toggle, and the last grid key wins. No grid key leaves `key` empty.
     pub fn parse(keys: &[String]) -> Chord {
         let has = |names: &[&str]| keys.iter().any(|k| names.contains(&k.as_str()));
         Chord {
@@ -234,6 +285,26 @@ impl Chord {
             .collect();
         v.extend(self.key.clone());
         v
+    }
+}
+
+/// A key combination as the desktop editors hold it while it is edited. `id` is `None` for a
+/// new one; [`OverlayConfig::upsert_shortcut`] saves it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ShortcutDraft {
+    pub id: Option<String>,
+    pub label: String,
+    pub chord: Chord,
+}
+
+impl ShortcutDraft {
+    /// `sc` read back the way the editor wrote it.
+    pub fn of(sc: &Shortcut) -> ShortcutDraft {
+        ShortcutDraft {
+            id: Some(sc.id.clone()),
+            label: sc.label.clone(),
+            chord: Chord::parse(&sc.keys),
+        }
     }
 }
 
@@ -298,6 +369,9 @@ pub struct OverlayConfig {
     pub ring: [Option<SlotId>; RING_SLOTS],
     pub shortcuts: Vec<Shortcut>,
     pub pad: PadConfig,
+    /// The keyboard row in order. `None` is a row the player never edited, which
+    /// follows the client's default set; an empty list is no row.
+    pub row: Option<Vec<RowSlot>>,
 }
 
 /// On-disk blob. Every field defaults so parse stays lenient.
@@ -308,6 +382,8 @@ struct Raw {
     ring: Vec<Option<String>>,
     shortcuts: Vec<Shortcut>,
     pad: PadConfig,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    row: Option<Vec<Option<String>>>,
 }
 
 impl OverlayConfig {
@@ -336,6 +412,7 @@ impl OverlayConfig {
             ring,
             shortcuts: Vec::new(),
             pad: PadConfig::default(),
+            row: None,
         }
     }
 
@@ -353,17 +430,26 @@ impl OverlayConfig {
             .into_iter()
             .filter(|s| !s.id.is_empty())
             .collect();
+        let known = |s: &SlotId| match s {
+            SlotId::Shortcut(id) => shortcuts.iter().any(|sc| &sc.id == id),
+            _ => true,
+        };
         let mut ring: [Option<SlotId>; RING_SLOTS] = Default::default();
         for (slot, id) in ring.iter_mut().zip(raw.ring) {
-            *slot = id.as_deref().and_then(SlotId::parse).filter(|s| match s {
-                SlotId::Shortcut(id) => shortcuts.iter().any(|sc| &sc.id == id),
-                _ => true,
-            });
+            *slot = id.as_deref().and_then(SlotId::parse).filter(known);
         }
+        let row = raw.row.map(|ids| {
+            ids.iter()
+                .flatten()
+                .filter_map(|id| RowSlot::parse(id))
+                .filter(|b| !matches!(b, RowSlot::Action(s) if !known(s)))
+                .collect()
+        });
         OverlayConfig {
             ring,
             shortcuts,
             pad: raw.pad,
+            row,
         }
     }
 
@@ -377,6 +463,10 @@ impl OverlayConfig {
                 .collect(),
             shortcuts: self.shortcuts.clone(),
             pad: self.pad.clone(),
+            row: self
+                .row
+                .as_ref()
+                .map(|row| row.iter().map(|b| Some(b.id())).collect()),
         };
         serde_json::to_string(&raw).expect("plain data serializes")
     }
@@ -413,14 +503,17 @@ impl OverlayConfig {
         id
     }
 
-    /// Drop the shortcut and empty the ring slot that pointed at it (`parse`
-    /// would on the next read; doing it here shows it at once).
+    /// Drop the shortcut, empty the ring slot that pointed at it and take it out
+    /// of the row (`parse` would on the next read; doing it here shows it at once).
     pub fn remove_shortcut(&mut self, id: &str) {
         self.shortcuts.retain(|s| s.id != id);
         for slot in self.ring.iter_mut() {
             if matches!(slot, Some(SlotId::Shortcut(s)) if s == id) {
                 *slot = None;
             }
+        }
+        if let Some(row) = &mut self.row {
+            row.retain(|b| !matches!(b, RowSlot::Action(SlotId::Shortcut(s)) if s == id));
         }
     }
 }
@@ -434,87 +527,139 @@ pub struct CatalogueEntry {
     pub note: String,
 }
 
+/// Which editor group: the identity, where [`CatalogueGroup::title`] is only its words.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GroupId {
+    Session,
+    Input,
+    View,
+    Audio,
+    Host,
+    Shortcuts,
+    Empty,
+}
+
 /// Editor group, in display order.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CatalogueGroup {
+    pub id: GroupId,
     pub title: &'static str,
     pub entries: Vec<CatalogueEntry>,
 }
 
-/// One table every editor renders. Notes are the platform's: desktop has no
-/// virtual pad and no typed-text path; a phone has both. Empty last.
+/// One table every editor renders, worded when it is built. Notes are the platform's:
+/// desktop has no virtual pad, typed-text path or live clipboard switch; a phone has those
+/// and no window to fullscreen or minimize. Empty last.
 pub fn catalogue(cfg: &OverlayConfig, platform: RingPlatform) -> Vec<CatalogueGroup> {
+    use pf_l10n::client as c;
     let e = |id: &str, label: &str, note: &str| CatalogueEntry {
         id: id.into(),
         label: label.into(),
         note: note.into(),
     };
+    let group = |id, title, entries| CatalogueGroup { id, title, entries };
     let desktop = platform == RingPlatform::Desktop;
-    let host = "Only where the host offers it";
+    let host = c::ring_host_note();
+    let windowed = if desktop { "" } else { c::ring_no_window() };
     let mut g = vec![
-        CatalogueGroup {
-            title: "Session",
-            entries: vec![
-                e("end_stream", "End stream", ""),
-                e("end_game", "End game", "Only a game this device launched"),
-                e("disconnect_linger", "Disconnect, keep the game running", ""),
+        group(
+            GroupId::Session,
+            c::ring_group_session(),
+            vec![
+                e("end_stream", c::ring_end_stream(), ""),
+                e("end_game", c::ring_end_game(), c::ring_end_game_note()),
+                e("disconnect_linger", c::ring_disconnect_linger(), ""),
             ],
-        },
-        CatalogueGroup {
-            title: "Input",
-            entries: vec![
-                e("touch_mode", "Touch mode", ""),
-                e("keyboard", "Keyboard", ""),
+        ),
+        group(
+            GroupId::Input,
+            c::ring_group_input(),
+            vec![
+                e("touch_mode", c::ring_touch_mode(), ""),
+                e("keyboard", c::ring_keyboard(), ""),
                 e(
                     "pad",
-                    "Virtual controller",
+                    c::ring_pad(),
                     if desktop {
-                        "Phones and tablets only"
+                        c::ring_pad_note_touch_only()
                     } else {
                         ""
                     },
                 ),
                 e(
                     "send_text",
-                    "Send text",
+                    c::ring_send_text(),
                     if desktop {
-                        "Not on this client yet"
+                        c::ring_send_text_note()
                     } else {
                         ""
                     },
                 ),
-                e("guide", "Guide button", ""),
-                e("qam", "Quick access menu", "Where the host runs Steam"),
-                e("pad_mouse", "Controller mouse", ""),
-                e("pad_type", "Controller type", "For this stream"),
+                e("guide", c::ring_guide(), ""),
+                e("qam", c::ring_qam(), c::ring_qam_note()),
+                e("pad_mouse", c::ring_pad_mouse(), ""),
+                e("pad_type", c::ring_pad_type(), c::ring_pad_type_note()),
+                e("release_input", c::ring_release_input(), ""),
+                e("mouse_mode", c::ring_mouse_mode(), ""),
+                e(
+                    "clipboard",
+                    c::ring_clipboard(),
+                    if desktop {
+                        c::ring_clipboard_unavailable()
+                    } else {
+                        ""
+                    },
+                ),
             ],
-        },
-        CatalogueGroup {
-            title: "View",
-            entries: vec![
-                e("stats", "Statistics", ""),
-                e("swap_screens", "Swap screens", "Dual-screen handhelds only"),
+        ),
+        group(
+            GroupId::View,
+            c::ring_group_view(),
+            vec![
+                e("stats", c::ring_stats(), ""),
+                e(
+                    "swap_screens",
+                    c::ring_swap_screens(),
+                    c::ring_swap_screens_note(),
+                ),
+                e("fullscreen", c::ring_fullscreen(), windowed),
+                e("minimize", c::ring_minimize(), windowed),
             ],
-        },
-        CatalogueGroup {
-            title: "Audio",
-            entries: vec![
-                e("mic", "Microphone", ""),
-                e("stream_mute", "Mute this stream", "This device only"),
+        ),
+        group(
+            GroupId::Audio,
+            c::ring_group_audio(),
+            vec![
+                e("mic", c::ring_mic(), ""),
+                e(
+                    "stream_mute",
+                    c::ring_stream_mute(),
+                    c::ring_stream_mute_note(),
+                ),
             ],
-        },
-        CatalogueGroup {
-            title: "Host",
-            entries: vec![
-                e("host:power.sleep", "Sleep host", host),
-                e("host:power.reboot", "Restart host", host),
-                e("host:power.shutdown", "Shut down host", host),
+        ),
+        group(
+            GroupId::Host,
+            c::ring_group_host(),
+            vec![
+                e("host:power.sleep", pf_l10n::host::host_power_sleep(), host),
+                e(
+                    "host:power.reboot",
+                    pf_l10n::host::host_power_reboot(),
+                    host,
+                ),
+                e(
+                    "host:power.shutdown",
+                    pf_l10n::host::host_power_shutdown(),
+                    host,
+                ),
             ],
-        },
+        ),
     ];
     if !cfg.shortcuts.is_empty() {
         g.push(CatalogueGroup {
-            title: "Shortcuts",
+            id: GroupId::Shortcuts,
+            title: c::ring_group_shortcuts(),
             entries: cfg
                 .shortcuts
                 .iter()
@@ -530,17 +675,63 @@ pub fn catalogue(cfg: &OverlayConfig, platform: RingPlatform) -> Vec<CatalogueGr
         });
     }
     g.push(CatalogueGroup {
-        title: "Empty",
-        entries: vec![e("", "Empty slot", "")],
+        id: GroupId::Empty,
+        title: pf_l10n::client::ring_group_empty(),
+        entries: vec![e("", pf_l10n::client::ring_empty_slot(), "")],
     });
     g
 }
 
-/// Lucide name for a wire id. `mic` swaps to `mic-off` while muted; `more` is
+/// A slot's full name and its [`catalogue`] note on `platform`. A slot the catalogue does not
+/// list reads as its id, with no note.
+pub fn describe(cfg: &OverlayConfig, platform: RingPlatform, slot: &SlotId) -> (String, String) {
+    let id = slot.id();
+    catalogue(cfg, platform)
+        .into_iter()
+        .flat_map(|g| g.entries)
+        .find(|e| e.id == id)
+        .map(|e| (e.label, e.note))
+        .unwrap_or((id, String::new()))
+}
+
+/// The word a disc carries in the desktop editors: the slot's short label, which the console's
+/// ring draws too, or a shortcut's chord. A shortcut the blob does not hold reads empty.
+pub fn short_label(cfg: &OverlayConfig, slot: &SlotId) -> String {
+    use pf_l10n::client as c;
+    match slot {
+        SlotId::EndStream => c::ring_end_stream_short().into(),
+        SlotId::EndGame => c::ring_end_game_short().into(),
+        SlotId::DisconnectLinger => c::ring_disconnect_linger_short().into(),
+        SlotId::TouchMode => c::ring_touch_mode_short().into(),
+        SlotId::Keyboard => c::ring_keyboard_short().into(),
+        SlotId::Stats => c::ring_stats_short().into(),
+        SlotId::Mic => c::ring_mic_short().into(),
+        SlotId::Pad => c::ring_pad_short().into(),
+        SlotId::SendText => c::ring_send_text_short().into(),
+        SlotId::Guide => c::ring_guide_short().into(),
+        SlotId::Qam => c::ring_qam_short().into(),
+        SlotId::PadMouse => c::ring_pad_mouse_short().into(),
+        SlotId::PadType => c::ring_pad_type_short().into(),
+        SlotId::StreamMute => c::ring_stream_mute_short().into(),
+        SlotId::SwapScreens => c::ring_swap_screens_short().into(),
+        SlotId::ReleaseInput => c::ring_release_input_short().into(),
+        SlotId::MouseMode => c::ring_mouse_mode_short().into(),
+        SlotId::Fullscreen => c::ring_fullscreen_short().into(),
+        SlotId::Minimize => c::ring_minimize_short().into(),
+        SlotId::Clipboard => c::ring_clipboard_short().into(),
+        SlotId::Host(_) => c::ring_host_short().into(),
+        SlotId::Shortcut(id) => cfg
+            .shortcut(id)
+            .map(|s| chord_chip(&s.keys))
+            .unwrap_or_default(),
+    }
+}
+
+/// Lucide name for a wire id. `mic` swaps to `mic-off` while `muted`; `more` is
 /// the ring centre. `None` for a shortcut (the chord is the face) and any host
 /// action beyond the three powers. One table so stream and editor cannot
 /// disagree; Rust shells key [`crate::lucide`], Windows keys a baked PNG.
-pub fn slot_icon(id: &str, state: &str) -> Option<&'static str> {
+pub fn slot_icon(id: &str, muted: bool) -> Option<&'static str> {
     Some(match id {
         "end_stream" => "square",
         "end_game" => "x",
@@ -548,7 +739,7 @@ pub fn slot_icon(id: &str, state: &str) -> Option<&'static str> {
         "touch_mode" => "pointer",
         "keyboard" => "keyboard",
         "stats" => "chart-column",
-        "mic" if state == "Muted" => "mic-off",
+        "mic" if muted => "mic-off",
         "mic" => "mic",
         "pad" => "gamepad-2",
         "send_text" => "send",
@@ -558,6 +749,11 @@ pub fn slot_icon(id: &str, state: &str) -> Option<&'static str> {
         "pad_type" => "gamepad-2",
         "stream_mute" => "volume-2",
         "swap_screens" => "arrow-up-down",
+        "release_input" => "lock",
+        "mouse_mode" => "mouse",
+        "fullscreen" => "maximize",
+        "minimize" => "chevron-down",
+        "clipboard" => "copy",
         "more" => "ellipsis",
         "host:power.sleep" => "moon",
         "host:power.reboot" => "rotate-cw",
@@ -566,7 +762,7 @@ pub fn slot_icon(id: &str, state: &str) -> Option<&'static str> {
     })
 }
 
-/// What the Controller type slot steps through: Automatic, then the pads every host builds.
+/// What the Controller type slot steps through: Automatic, then five pads both host OSes build.
 pub const PAD_TYPE_CYCLE: [GamepadPref; 6] = [
     GamepadPref::Auto,
     GamepadPref::Xbox360,
@@ -585,16 +781,18 @@ pub fn next_pad_type(current: GamepadPref) -> GamepadPref {
     })
 }
 
-/// `(name, short)` for the Controller type slot: the sheet's value and the dial's face.
+/// `(name, short)` for the Controller type slot: the sheet's value and the dial's face. A
+/// pad's name is a brand; a type outside the cycle reads "Other".
 pub fn pad_type_label(pref: GamepadPref) -> (&'static str, &'static str) {
+    use pf_l10n::client as c;
     match pref {
-        GamepadPref::Auto => ("Automatic", "Pad type"),
+        GamepadPref::Auto => (c::ring_pad_type_automatic(), c::ring_pad_type_short()),
         GamepadPref::Xbox360 => ("Xbox 360", "Xbox 360"),
         GamepadPref::XboxOne => ("Xbox One", "Xbox One"),
         GamepadPref::DualSense => ("DualSense", "DualSense"),
         GamepadPref::DualShock4 => ("DualShock 4", "DS4"),
         GamepadPref::SteamDeck => ("Steam Deck", "Deck"),
-        other => (other.as_str(), other.as_str()),
+        _ => (c::ring_pad_type_other(), c::ring_pad_type_other()),
     }
 }
 
@@ -607,19 +805,20 @@ mod tests {
         let blob = r#"{"v":2,"ring":[],"shortcuts":[{"id":"s1","label":"Task Manager","keys":["ctrl","shift","escape"]},{"id":"s2","keys":["alt","f4"]}]}"#;
         let cfg = OverlayConfig::parse(blob, RingPlatform::Desktop);
         let groups = catalogue(&cfg, RingPlatform::Desktop);
-        let titles: Vec<&str> = groups.iter().map(|g| g.title).collect();
+        let ids: Vec<GroupId> = groups.iter().map(|g| g.id).collect();
         assert_eq!(
-            titles,
+            ids,
             [
-                "Session",
-                "Input",
-                "View",
-                "Audio",
-                "Host",
-                "Shortcuts",
-                "Empty"
+                GroupId::Session,
+                GroupId::Input,
+                GroupId::View,
+                GroupId::Audio,
+                GroupId::Host,
+                GroupId::Shortcuts,
+                GroupId::Empty
             ]
         );
+        assert_eq!((groups[0].title, groups[6].title), ("Session", "Empty"));
         let pad = &groups[1].entries[2];
         assert_eq!(
             (pad.id.as_str(), pad.note.as_str()),
@@ -641,7 +840,54 @@ mod tests {
             &OverlayConfig::parse("", RingPlatform::Desktop),
             RingPlatform::Desktop,
         );
-        assert!(none.iter().all(|g| g.title != "Shortcuts"));
+        assert!(none.iter().all(|g| g.id != GroupId::Shortcuts));
+    }
+
+    /// A slot reads as its catalogue name and its platform's note; a host action the
+    /// catalogue does not list reads as its id.
+    #[test]
+    fn a_slot_is_described_by_the_catalogue() {
+        let cfg = OverlayConfig::platform_default(RingPlatform::Desktop);
+        let (label, note) = describe(&cfg, RingPlatform::Desktop, &SlotId::Pad);
+        assert_eq!(
+            (label.as_str(), note.as_str()),
+            ("Virtual controller", "Phones and tablets only")
+        );
+        assert_eq!(describe(&cfg, RingPlatform::Touch, &SlotId::Pad).1, "");
+        let odd = SlotId::Host("lights.off".into());
+        let unlisted = describe(&cfg, RingPlatform::Desktop, &odd);
+        assert_eq!(unlisted, ("host:lights.off".to_string(), String::new()));
+    }
+
+    /// A draft reads a shortcut back the way the editor wrote it.
+    #[test]
+    fn a_draft_reads_a_shortcut_back() {
+        let sc = Shortcut {
+            id: "s1".into(),
+            label: "Tasks".into(),
+            keys: vec!["ctrl".into(), "shift".into(), "escape".into()],
+        };
+        let d = ShortcutDraft::of(&sc);
+        assert_eq!((d.id.as_deref(), d.label.as_str()), (Some("s1"), "Tasks"));
+        assert_eq!(d.chord.mods, [true, false, true, false]);
+        assert_eq!(d.chord.key.as_deref(), Some("escape"));
+        assert_eq!(d.chord.keys(), sc.keys);
+    }
+
+    /// A disc carries the slot's short word, a shortcut its chord, and a shortcut the blob
+    /// lost nothing.
+    #[test]
+    fn a_disc_carries_its_short_word_or_its_chord() {
+        let blob = r#"{"v":2,"ring":[],"shortcuts":[{"id":"s1","label":"Tasks","keys":["ctrl","shift","escape"]}]}"#;
+        let cfg = OverlayConfig::parse(blob, RingPlatform::Desktop);
+        assert_eq!(short_label(&cfg, &SlotId::EndStream), "End");
+        assert_eq!(
+            short_label(&cfg, &SlotId::Host("power.sleep".into())),
+            "Power"
+        );
+        let chord = short_label(&cfg, &SlotId::Shortcut("s1".into()));
+        assert_eq!(chord, "Ctrl+Shift+Esc");
+        assert_eq!(short_label(&cfg, &SlotId::Shortcut("gone".into())), "");
     }
 
     #[test]
@@ -665,10 +911,13 @@ mod tests {
         let second = cfg.upsert_shortcut(None, "", vec!["alt".into(), "f4".into()]);
         assert_eq!(second, "s2");
         assert_eq!(cfg.ring[2], Some(SlotId::Shortcut("s2".into())));
+        let combo = |id: &str| RowSlot::Action(SlotId::Shortcut(id.into()));
+        cfg.row = Some(vec![combo("s1"), RowSlot::Key("tab".into()), combo("s2")]);
         cfg.remove_shortcut("s1");
         assert_eq!(cfg.shortcuts.len(), 1);
         assert_eq!(cfg.ring[1], None);
         assert_eq!(cfg.ring[2], Some(SlotId::Shortcut("s2".into())));
+        assert_eq!(cfg.row, Some(vec![RowSlot::Key("tab".into()), combo("s2")]));
     }
 
     /// `clients/shared/overlay-actions-vectors.json`, which the Swift and Kotlin twins replay.
@@ -702,6 +951,12 @@ mod tests {
             let id = id.as_str().unwrap();
             assert_eq!(SlotId::parse(id).map(|s| s.id()).as_deref(), Some(id));
         }
+        let default_row = file["default_row"].as_array().expect("default_row");
+        assert_eq!(default_row.len(), 27);
+        for id in default_row {
+            let id = id.as_str().unwrap();
+            assert_eq!(RowSlot::parse(id).map(|b| b.id()).as_deref(), Some(id));
+        }
         let cases = file["cases"].as_array().expect("cases");
         assert!(cases.len() >= 10, "the vector file is the contract");
         for case in cases {
@@ -719,6 +974,14 @@ mod tests {
                 .collect();
             let want: Vec<Option<String>> = serde_json::from_value(case["ring"].clone()).unwrap();
             assert_eq!(ring, want, "{name}: ring");
+            // A case with no `row` expects a row the player never edited.
+            let row: Option<Vec<String>> = cfg
+                .row
+                .as_ref()
+                .map(|r| r.iter().map(RowSlot::id).collect());
+            let want_row: Option<Vec<String>> =
+                serde_json::from_value(case["row"].clone()).unwrap();
+            assert_eq!(row, want_row, "{name}: row");
             let stored: serde_json::Value = serde_json::from_str(&cfg.to_json()).unwrap();
             assert!(
                 same_json(&stored, &case["round_trip"]),
@@ -754,6 +1017,10 @@ mod tests {
             assert_eq!(next_pad_type(pref(name)), GamepadPref::Auto, "{name}");
         }
         assert_eq!(pad_type_label(GamepadPref::DualShock4).1, "DS4");
+        assert_eq!(
+            pad_type_label(GamepadPref::SteamController),
+            ("Other", "Other")
+        );
     }
 
     #[test]
@@ -801,6 +1068,44 @@ mod tests {
         assert_eq!(c.key.as_deref(), Some("a"), "the last grid key wins");
         assert_eq!(c.keys(), keys(&["ctrl", "win", "a"]));
         assert_eq!(Chord::parse(&keys(&["option", "hyper"])).key, None);
+        let win = Chord::parse(&keys(&["super"]));
+        assert_eq!(
+            (win.mods, win.key.as_deref()),
+            ([false, false, false, true], None)
+        );
+        assert_eq!(
+            win.keys(),
+            keys(&["win"]),
+            "a modifier alone is a combination"
+        );
+        assert_eq!(chord_chip(&win.keys()), "Win");
+        let two = Chord::parse(&keys(&["shift", "ctrl"]));
+        assert_eq!(two.keys(), keys(&["ctrl", "shift"]));
+        assert_eq!(chord_chip(&two.keys()), "Ctrl+Shift");
+    }
+
+    #[test]
+    fn the_window_and_capture_actions_are_noted_per_platform() {
+        let cfg = OverlayConfig::platform_default(RingPlatform::Desktop);
+        let note = |platform, id: &str| {
+            catalogue(&cfg, platform)
+                .into_iter()
+                .flat_map(|g| g.entries.into_iter().map(move |e| (g.id, e)))
+                .find(|(_, e)| e.id == id)
+                .map(|(g, e)| (g, e.note))
+                .unwrap_or_else(|| panic!("{id} is not in the catalogue"))
+        };
+        let (desk, touch) = (RingPlatform::Desktop, RingPlatform::Touch);
+        for id in ["release_input", "mouse_mode"] {
+            assert_eq!(note(desk, id), (GroupId::Input, String::new()));
+            assert_eq!(note(touch, id), (GroupId::Input, String::new()));
+        }
+        for id in ["fullscreen", "minimize"] {
+            assert_eq!(note(desk, id), (GroupId::View, String::new()));
+            assert_eq!(note(touch, id).1, "This device has no window");
+        }
+        assert_eq!(note(desk, "clipboard").1, "Not on this device yet");
+        assert_eq!(note(touch, "clipboard"), (GroupId::Input, String::new()));
     }
 
     #[test]
@@ -811,8 +1116,8 @@ mod tests {
                 if entry.id.is_empty() {
                     continue; // empty slot draws a plus, not a slot icon
                 }
-                let name =
-                    slot_icon(&entry.id, "").unwrap_or_else(|| panic!("{} has no icon", entry.id));
+                let name = slot_icon(&entry.id, false)
+                    .unwrap_or_else(|| panic!("{} has no icon", entry.id));
                 assert!(
                     crate::lucide::path(name).is_some(),
                     "{}: the set does not ship '{name}'",
@@ -820,11 +1125,15 @@ mod tests {
                 );
             }
         }
-        assert_eq!(slot_icon("more", ""), Some("ellipsis"), "the ring's centre");
-        assert_eq!(slot_icon("mic", "Muted"), Some("mic-off"));
-        assert_eq!(slot_icon("host:custom.eject", ""), None);
         assert_eq!(
-            slot_icon("shortcut:s1", ""),
+            slot_icon("more", false),
+            Some("ellipsis"),
+            "the ring's centre"
+        );
+        assert_eq!(slot_icon("mic", true), Some("mic-off"));
+        assert_eq!(slot_icon("host:custom.eject", false), None);
+        assert_eq!(
+            slot_icon("shortcut:s1", false),
             None,
             "a chord IS its own face"
         );

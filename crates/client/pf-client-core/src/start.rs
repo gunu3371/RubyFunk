@@ -42,9 +42,9 @@ impl StartIn {
     /// Settings-row label. The value line names the resolved host beside it.
     pub fn label(self) -> &'static str {
         match self {
-            StartIn::Hosts => "Host list",
-            StartIn::Library => "Library",
-            StartIn::Stream => "Stream",
+            StartIn::Hosts => pf_l10n::client::player_start_in_hosts(),
+            StartIn::Library => pf_l10n::client::player_start_in_library(),
+            StartIn::Stream => pf_l10n::client::player_start_in_stream(),
         }
     }
 
@@ -136,6 +136,19 @@ pub fn start_screen(settings: &Settings, known: &KnownHosts) -> Start {
         StartIn::Library => Start::Library(i),
         StartIn::Stream => Start::Stream(i),
     }
+}
+
+/// [`start_screen`], logged once for `surface` ("client", "console") with the default host and
+/// where it came from.
+pub fn start_screen_logged(settings: &Settings, known: &KnownHosts, surface: &str) -> Start {
+    let (default, source) = default_host_with_source(settings, known);
+    tracing::info!(
+        start_in = StartIn::parse(&settings.start_in).as_str(),
+        default = default.map_or("none", |i| known.hosts[i].name.as_str()),
+        source = source.as_str(),
+        "{surface} start"
+    );
+    start_screen(settings, known)
 }
 
 /// Clear an explicit default that names `id`. `true` = the caller must save. Called from

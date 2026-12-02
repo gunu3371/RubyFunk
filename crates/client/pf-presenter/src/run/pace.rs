@@ -122,14 +122,23 @@ impl Shell {
         Ok(true)
     }
 
-    /// The 1 Hz close: the HUD window, the adaptive slot margin, and the presenter line.
+    /// The 1 Hz close: the HUD window, the adaptive slot margin, the presenter line, and the
+    /// running cache the ring's End game reads.
     fn close_present_window(&mut self, st: &mut StreamState) {
+        if let Some(c) = &st.connector {
+            // TTL-gated: this asks the host only when the last answer has expired.
+            pf_client_core::library::refresh_running(
+                &st.params.host,
+                c.mgmt_port(),
+                st.params.port,
+                &st.fp_hex,
+            );
+        }
         let [import, submit, fence, acquire, queue_present] = st.win.take_timings();
         // Drained once per window and shared by the HUD and the log line — a
         // second `take_counters` would read zeros.
         let (replaced, q_drop) = st.store.take_counters();
         let (gated, forced) = st.gate.take_counters();
-        let forwarded = st.forwarder_drops.swap(0, Ordering::Relaxed);
         let cadence_err = hud::Summary::of(&mut st.win.cadence_err_us);
         st.win.cadence_err_us.clear();
         let grid_err = hud::Summary::of(&mut st.win.grid_err_us);
@@ -155,7 +164,6 @@ impl Shell {
             q_drop,
             gated,
             forced,
-            forwarded,
             scanout,
         };
         let (pace_ms, latch_ms) = close_window(
@@ -195,8 +203,8 @@ impl Shell {
                 "slot margin widened (missed or replaced latches)"
             );
         }
-        // The 1 Hz presenter line, always: the field bundle's only record of where a
-        // frame went after decode and how evenly the glass stepped.
+        // The 1 Hz presenter line at any HUD tier: the field bundle's only record of where
+        // a frame went after decode and how evenly the glass stepped.
         if self.pacing_active {
             let cadence_health = st.pacer.health();
             let shown: u32 = st.win.steps.iter().sum();
@@ -220,7 +228,6 @@ impl Shell {
                 scanout = ?present.scanout,
                 replaced,
                 q_drop,
-                forwarded = present.forwarded,
                 repeats = st.win.repeats,
                 // Loop passes this second: far above the frame rate is a spin.
                 ticks = st.win.ticks,
@@ -312,7 +319,7 @@ impl StreamState {
                 );
             }
             // Latch miss: the frame landed past the slot it was aimed at (half a period
-            // of stamp slack). Smoothing without an aim: past one period plus the lead from
+            // of stamp slack). Smoothing without an aim: past one period plus the margin from
             // submit. Store evictions happen whenever the stream out-runs the panel and say
             // nothing about the latch.
             let target_ns = self
@@ -321,6 +328,8 @@ impl StreamState {
                 .position(|&(pts, _)| pts == s.pts_ns)
                 .and_then(|i| self.aimed.remove(i))
                 .map_or(0, |(_, t)| t);
+            self.cadence
+                .note_aimed(s.displayed_ns, target_ns, s.exact, self.mode_period_ns);
             if target_ns > 0 || self.store.is_smoothing() {
                 let missed = if target_ns > 0 {
                     s.displayed_ns > target_ns + period / 2
@@ -376,7 +385,7 @@ impl StreamState {
     /// plane-ring retirement assumes the newest-wins hand-off, and all-intra frames
     /// make buffering moot.
     pub(super) fn intake(&mut self) {
-        while let Ok(f) = self.frames.try_recv() {
+        while let Some(f) = self.frames.try_recv() {
             let repeat = f.repeat;
             self.win.repeats += u32::from(repeat);
             #[cfg(all(any(target_os = "linux", windows), feature = "pyrowave"))]
@@ -641,8 +650,8 @@ pub(super) struct PresentWindow {
     present_us: Vec<u32>,
     /// The overlay window (`NativeClient::hud`) closes here once a second.
     start: Instant,
-    /// This window's latch misses (glass later than one panel period past submit plus
-    /// the applied lead). Adaptive margin's error signal.
+    /// This window's latch misses, as `fold_glass` counts them. Adaptive margin's error
+    /// signal.
     misses: u32,
     /// This window's frames shown before the latch they were aimed at.
     early: u32,
@@ -939,8 +948,8 @@ impl StreamState {
     }
 }
 
-/// One frame at `refresh_hz`, in ns — the source's nominal interval, and the cadence
-/// cushion's ceiling.
+/// One frame at `refresh_mhz` millihertz, in ns — the source's nominal interval, and the
+/// cadence cushion's ceiling.
 ///
 /// The negotiated stream mode's refresh is the only source-rate signal a client has.
 /// Measured fps sags when the transport is struggling, which is when a ceiling
@@ -948,13 +957,13 @@ impl StreamState {
 ///
 /// `0` = "native", which the host resolves to this client's reported display rate.
 /// Neither known falls back to 60 Hz, the same last resort [`native_mode`]'s caller takes.
-pub(super) fn frame_interval_ns(refresh_hz: u32, fallback_hz: u32) -> i64 {
-    let hz = match (refresh_hz, fallback_hz) {
-        (0, 0) => 60,
+pub(super) fn frame_interval_ns(refresh_mhz: u32, fallback_mhz: u32) -> i64 {
+    let mhz = match (refresh_mhz, fallback_mhz) {
+        (0, 0) => 60_000,
         (0, f) => f,
         (r, _) => r,
     };
-    1_000_000_000 / i64::from(hz)
+    punktfunk_core::config::millihz_period_ns(mhz) as i64
 }
 
 /// Whether a present error is `VK_ERROR_DEVICE_LOST` in its chain. A lost device is
@@ -1026,10 +1035,8 @@ pub(super) struct PresentCounters {
     pub(super) q_drop: u32,
     pub(super) gated: u32,
     pub(super) forced: u32,
-    /// Wake-forwarder displacements: the loop stalled two frame intervals.
-    pub(super) forwarded: u32,
     /// (flipped without a copy, shown) this window, by the compositor's own word; `None`
-    /// where it never says (KWin before 6.8, Windows, macOS).
+    /// where it never says (KWin before 6.8 once the native lane retires, Windows, macOS).
     pub(super) scanout: Option<(u32, u32)>,
 }
 
@@ -1045,15 +1052,12 @@ pub(super) fn close_window(
     let Some(c) = st.connector.clone() else {
         return (0.0, 0.0);
     };
-    // Replaced before display, dropped from a full smoothing queue, or displaced in the
-    // wake forwarder: decoded, never shown.
-    c.hud().note_skipped(
-        replaced
-            .saturating_add(present.q_drop)
-            .saturating_add(present.forwarded),
-        0,
-    );
+    // Replaced before display or dropped from a full smoothing queue: decoded, never shown.
+    // The pump counts what its own channel displaced.
+    c.hud()
+        .note_skipped(replaced.saturating_add(present.q_drop), 0);
     let mut snap = c.hud_snapshot();
+    snap.picture = st.last_video;
     snap.decoder = st.facts.decoder.to_string();
     snap.hdr = hdr_shown(st.hdr, presenter.hdr_active(), st.hdr_untonemapped);
     snap.preset = st.preset.clone();
@@ -1087,8 +1091,8 @@ pub(super) fn render_osd(st: &mut StreamState, tier: StatsVerbosity) {
     };
 }
 
-/// How the stream reaches the screen. No present arm sets `untonemapped` today; the tag
-/// stays so a lane that bypasses CSC can say so rather than claim a tone-map.
+/// How the stream reaches the screen. No present arm sets `untonemapped`; the tag stays
+/// so a lane that bypasses CSC can say so rather than claim a tone-map.
 pub(super) fn hdr_shown(stream_hdr: bool, display_hdr: bool, untonemapped: bool) -> hud::Hdr {
     match (stream_hdr, display_hdr, untonemapped) {
         (false, ..) => hud::Hdr::Sdr,
@@ -1108,26 +1112,34 @@ pub(super) fn desktop_extras(
 ) -> Vec<hud::Extra> {
     let mut out = Vec::new();
     if !p.mode.is_empty() {
-        let mut t = format!("present: {}", p.mode);
+        use pf_l10n::desktop as d;
+        let mut t = d::desktop_overlay_present(p.mode);
         // Only once measured: an unproven "vrr no" would be a claim, not a reading.
-        if p.vrr != Cadence::Unknown {
-            t.push_str(&format!(" · vrr {}", p.vrr.label()));
+        match p.vrr {
+            Cadence::Unknown => {}
+            Cadence::Fixed => t.push_str(&format!(" · {}", d::desktop_overlay_vrr_no())),
+            Cadence::Variable => t.push_str(&format!(" · {}", d::desktop_overlay_vrr_yes())),
         }
         if p.smoothing {
-            t.push_str(" · smoothing");
+            t.push_str(&format!(" · {}", d::desktop_overlay_smoothing()));
         }
         // The compositor's word, only where it gives one.
-        match p.scanout {
-            Some((zc, shown)) if shown > 0 && zc == shown => t.push_str(" · scanout"),
-            Some((0, shown)) if shown > 0 => t.push_str(" · composited"),
-            Some((zc, shown)) if shown > 0 => {
-                t.push_str(&format!(" · scanout {}%", zc * 100 / shown));
+        let path: Option<String> = match p.scanout {
+            Some((zc, shown)) if shown > 0 && zc == shown => {
+                Some(d::desktop_overlay_scanout().into())
             }
-            _ => {}
+            Some((0, shown)) if shown > 0 => Some(d::desktop_overlay_composited().into()),
+            Some((zc, shown)) if shown > 0 => Some(d::desktop_overlay_scanout_share(format!(
+                "{}%",
+                zc * 100 / shown
+            ))),
+            _ => None,
+        };
+        if let Some(path) = path {
+            t.push_str(&format!(" · {path}"));
         }
         for (name, n) in [
             ("qdrop", p.q_drop),
-            ("fwd", p.forwarded),
             ("gated", p.gated),
             ("forced", p.forced),
         ] {
@@ -1285,13 +1297,15 @@ mod tests {
     /// Cadence cushion is bounded by the source's frame interval, not the panel's.
     #[test]
     fn the_cadence_interval_comes_from_the_stream_mode_not_the_panel() {
-        assert_eq!(frame_interval_ns(120, 60), 8_333_333);
-        assert_eq!(frame_interval_ns(60, 165), 16_666_666);
+        assert_eq!(frame_interval_ns(120_000, 60_000), 8_333_333);
+        assert_eq!(frame_interval_ns(60_000, 165_000), 16_666_667);
+        // A stream at the panel's exact rate: 59.94 Hz frames are 16.68 ms apart.
+        assert_eq!(frame_interval_ns(59_940, 60_000), 16_683_350);
         // A `0 = native` request is resolved by the host to the display this client
         // reported, so that display's rate is what it will produce.
-        assert_eq!(frame_interval_ns(0, 165), 6_060_606);
+        assert_eq!(frame_interval_ns(0, 165_000), 6_060_606);
         // Neither known: 60 Hz, never an unbounded ceiling.
-        assert_eq!(frame_interval_ns(0, 0), 16_666_666);
+        assert_eq!(frame_interval_ns(0, 0), 16_666_667);
     }
 
     fn counters() -> PresentCounters {
@@ -1302,7 +1316,6 @@ mod tests {
             q_drop: 0,
             gated: 0,
             forced: 0,
-            forwarded: 0,
             scanout: None,
         }
     }

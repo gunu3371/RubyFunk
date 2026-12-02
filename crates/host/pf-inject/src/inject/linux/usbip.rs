@@ -5,7 +5,8 @@
 //! preconnects and accepts only that TCP 4-tuple before handing the socket to `vhci_hcd`. A
 //! seat host can't write `attach`; the supervisor's pad server serves its device instead and
 //! the seat keeps only the relay. `PUNKTFUNK_USBIP_ATTACH=cli` is an unauthenticated debug
-//! override. Callers degrade to UHID on failure.
+//! override. The Deck, SC1, SC2 and DualSense callers degrade to UHID on failure; Switch 2
+//! has no UHID transport.
 
 use crate::usbip_relay::{
     served, Hello, Incoming, Output, Outputs, Served, MAX_IDENTITY, MAX_MESSAGE,
@@ -278,8 +279,10 @@ pub(crate) struct UsbipAttachment {
 }
 
 impl UsbipAttachment {
-    /// Starts the thread that reads `relay`: outputs queue for [`outputs`](Self::outputs),
-    /// audio goes straight to `audio`, so neither waits for the input loop.
+    /// Starts the thread that reads `relay`, raised by the [`crate::set_thread_boost`] hook:
+    /// outputs queue for [`outputs`](Self::outputs) and wake the input thread that built the pad
+    /// ([`crate::pad_wake::Ring`]); audio goes straight to `audio`, so neither waits for the
+    /// input loop.
     fn linked(
         vhci_port: u16,
         client_sock: Option<TcpStream>,
@@ -293,10 +296,12 @@ impl UsbipAttachment {
         let reader = {
             let relay = relay.try_clone().context("clone the pad relay")?;
             let (pending, alive) = (pending.clone(), alive.clone());
+            let ring = crate::pad_wake::Ring::here();
             std::thread::Builder::new()
                 .name("pf-usbip-pad".into())
                 .spawn(move || {
-                    read_outputs(&relay, &pending, audio.as_ref());
+                    crate::boost_this_thread();
+                    read_outputs(&relay, &pending, audio.as_ref(), ring.as_ref());
                     alive.store(false, Ordering::Relaxed);
                 })
                 .context("spawn the usbip pad reader")?
@@ -346,11 +351,13 @@ impl UsbipAttachment {
     }
 }
 
-/// The pad's side of the relay, until the server hangs up.
+/// The pad's side of the relay, until the server hangs up. `ring` sounds after each queued
+/// output.
 fn read_outputs(
     relay: &UnixDatagram,
     pending: &Mutex<VecDeque<Output>>,
     audio: Option<&SyncSender<Vec<f32>>>,
+    ring: Option<&crate::pad_wake::Ring>,
 ) {
     let mut buf = vec![0u8; MAX_MESSAGE];
     let mut dropped = 0u64;
@@ -380,11 +387,16 @@ fn read_outputs(
                 }
             }
             Some(report) => {
-                let mut q = pending.lock().unwrap_or_else(|e| e.into_inner());
-                if q.len() >= MAX_PENDING_OUTPUTS {
-                    q.pop_front();
+                {
+                    let mut q = pending.lock().unwrap_or_else(|e| e.into_inner());
+                    if q.len() >= MAX_PENDING_OUTPUTS {
+                        q.pop_front();
+                    }
+                    q.push_back(report);
                 }
-                q.push_back(report);
+                if let Some(ring) = ring {
+                    ring.sound();
+                }
             }
             None => tracing::debug!(n, "usbip relay: dropped what the server sent"),
         }
@@ -686,7 +698,7 @@ fn parse_status_row(line: &str) -> Option<(u16, bool, u32)> {
 /// Kernel `VDEV_ST_NULL`: a free vhci port.
 const VDEV_ST_NULL: u32 = 4;
 
-/// Whether `port` is in use on socket `fd`. An unreadable `status` answers yes, the old detach.
+/// Whether `port` is in use on socket `fd`. An unreadable `status` answers yes, so Drop detaches.
 pub fn vhci_port_holds(port: u16, fd: RawFd) -> bool {
     read_status().map_or(true, |s| s.lines().any(|l| row_holds(l, port, fd)))
 }
@@ -720,16 +732,28 @@ fn used_row(line: &str) -> Option<(u16, RawFd, String)> {
     Some((port, t.get(at)?.parse().ok()?, (*t.get(at + 1)?).to_owned()))
 }
 
+/// Free ports in `status` of the speed class a device at `usbip_speed` takes (`>= 5` is
+/// SuperSpeed), in order. A legacy single-hub `status` reads as all high speed.
+fn free_ports(status: &str, usbip_speed: u32) -> Vec<u16> {
+    let want_ss = usbip_speed >= 5;
+    status
+        .lines()
+        .filter_map(parse_status_row)
+        .filter(|&(_, is_ss, sta)| sta == VDEV_ST_NULL && is_ss == want_ss)
+        .map(|(port, _, _)| port)
+        .collect()
+}
+
+/// How many free ports a device at `usbip_speed` could take now.
+pub fn vhci_free_ports(usbip_speed: u32) -> Result<usize> {
+    Ok(free_ports(&read_status()?, usbip_speed).len())
+}
+
 /// Free port matching speed (`usbip_speed >= 5` is SuperSpeed).
 pub fn vhci_find_free_port(usbip_speed: u32) -> Result<u16> {
-    let want_ss = usbip_speed >= 5;
     let status = read_status()?;
-    for line in status.lines() {
-        if let Some((port, is_ss, sta)) = parse_status_row(line) {
-            if sta == VDEV_ST_NULL && is_ss == want_ss {
-                return Ok(port);
-            }
-        }
+    if let Some(&port) = free_ports(&status, usbip_speed).first() {
+        return Ok(port);
     }
     // Legacy single-hub status has no speed class: take any free port.
     for line in status.lines() {
@@ -818,25 +842,17 @@ mod tests {
         assert_eq!(used_row("hs  0001 004 000 00000000 000000 0-0"), None);
     }
 
+    /// A full- or high-speed pad counts and takes only the high-speed hub's ports.
     #[test]
     fn free_port_selection_matches_speed() {
         let status = "hub port sta spd dev      sockfd local_busid\n\
                       hs  0000 006 000 00000000 000000 0-0\n\
                       hs  0001 004 000 00000000 000000 0-0\n\
+                      hs  0002 004 000 00000000 000000 0-0\n\
                       ss  0008 004 000 00000000 000000 0-0\n";
-        // `vhci_find_free_port` reads sysfs; test the selection against a fixture.
-        let hs = status
-            .lines()
-            .filter_map(parse_status_row)
-            .find(|&(_, is_ss, sta)| sta == VDEV_ST_NULL && !is_ss)
-            .map(|(p, _, _)| p);
-        let ss = status
-            .lines()
-            .filter_map(parse_status_row)
-            .find(|&(_, is_ss, sta)| sta == VDEV_ST_NULL && is_ss)
-            .map(|(p, _, _)| p);
-        assert_eq!(hs, Some(1));
-        assert_eq!(ss, Some(8));
+        assert_eq!(free_ports(status, 2), [1, 2], "high speed");
+        assert_eq!(free_ports(status, 1), [1, 2], "full speed");
+        assert_eq!(free_ports(status, 5), [8], "SuperSpeed");
     }
 
     /// The pad's reader turns a server's S16 into `f32`, and drops rather than blocks when
@@ -865,7 +881,7 @@ mod tests {
         drop(server);
         let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<f32>>(1);
         let pending = Mutex::default();
-        read_outputs(&pad, &pending, Some(&tx));
+        read_outputs(&pad, &pending, Some(&tx), None);
         let pcm = rx.try_recv().expect("one decoded chunk");
         assert!(rx.try_recv().is_err(), "the rest were dropped");
         assert_eq!(pcm.len(), 8, "2 frames x 4 channels");

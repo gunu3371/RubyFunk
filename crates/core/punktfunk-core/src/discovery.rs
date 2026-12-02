@@ -1,10 +1,10 @@
 //! Which A record to dial when an mDNS advert resolves to several.
 //!
 //! The resolved set is a union of answers from every responder on every
-//! interface. The host advert registers one address (its routed primary;
-//! host crate `discovery.rs`), but the OS mDNS responder also answers
-//! `<host>.local.` per interface. Overlay networks add their addresses
-//! to the same set.
+//! interface. The host advert registers its routed primary address and any address it
+//! holds on a Steam Frame adapter network (host crate `hostsys/discovery.rs`,
+//! `current_addrs`), but the OS mDNS responder also answers `<host>.local.` per
+//! interface. Overlay networks add their addresses to the same set.
 //!
 //! [`rank_host_addr`] is the pure policy; [`pick_host_addr`] applies it
 //! with this machine's live context. [`advert_from_txt`] turns one resolved
@@ -18,21 +18,47 @@ fn prefix_bits(a: Ipv4Addr, b: Ipv4Addr) -> u32 {
     (u32::from(a) ^ u32::from(b)).leading_zeros()
 }
 
+/// The Steam Frame's own address on the network it hosts for its wireless adapter. The PC joins
+/// that network through the adapter; the headset's soft-AP manager fixes the subnet at /24.
+pub const FRAME_ADAPTER_HEADSET: Ipv4Addr = Ipv4Addr::new(10, 35, 78, 1);
+
+/// `ip` is on a Steam Frame adapter network.
+pub fn on_frame_adapter_net(ip: Ipv4Addr) -> bool {
+    ip.octets()[..3] == FRAME_ADAPTER_HEADSET.octets()[..3]
+}
+
+/// This device is a Steam Frame hosting its adapter network.
+pub fn hosts_frame_adapter() -> bool {
+    local_ipv4s().contains(&FRAME_ADAPTER_HEADSET)
+}
+
+/// This machine's addresses on a Steam Frame adapter network: a PC the adapter joined.
+pub fn frame_adapter_ips() -> Vec<Ipv4Addr> {
+    local_ipv4s()
+        .into_iter()
+        .filter(|&ip| on_frame_adapter_net(ip) && ip != FRAME_ADAPTER_HEADSET)
+        .collect()
+}
+
 /// Address to dial, chosen deterministically. Best score wins:
 ///
-/// 1. longest common prefix with any of this machine's unicast addresses
+/// 1. on a Steam Frame, the adapter network: a radio of its own to the PC, which Steam streams
+///    over too;
+/// 2. longest common prefix with any of this machine's unicast addresses
 ///    (on-link beats routed; overlay wins only when we have no LAN match);
-/// 2. the address the host declared (mDNS TXT `addr`);
-/// 3. longest common prefix with our default-route source;
-/// 4. numerically lowest — so a re-announce cannot flap the pick.
+/// 3. the address the host declared (mDNS TXT `addr`);
+/// 4. longest common prefix with our default-route source;
+/// 5. numerically lowest — so a re-announce cannot flap the pick.
 pub fn rank_host_addr(
     candidates: &[Ipv4Addr],
     host_declared: Option<Ipv4Addr>,
     local_ips: &[Ipv4Addr],
     routed_local: Option<Ipv4Addr>,
 ) -> Option<Ipv4Addr> {
+    let frame = local_ips.contains(&FRAME_ADAPTER_HEADSET);
     candidates.iter().copied().max_by_key(|&c| {
         (
+            frame && on_frame_adapter_net(c),
             local_ips
                 .iter()
                 .map(|&l| prefix_bits(c, l))
@@ -80,19 +106,19 @@ fn local_ipv4s() -> Vec<Ipv4Addr> {
         .unwrap_or_default()
 }
 
-/// UDP `connect` does a route lookup without sending; `local_addr` is the
-/// source the OS chose. Same as the host's `primary_local_ip`.
+/// UDP `connect` toward 192.0.2.1 (RFC 5737, on no LAN) is a route lookup that sends nothing;
+/// `local_addr` is the source the OS chose. Same as the host's `primary_local_ip`.
 fn routed_local_ipv4() -> Option<Ipv4Addr> {
     let sock = UdpSocket::bind("0.0.0.0:0").ok()?;
-    sock.connect("8.8.8.8:80").ok()?;
+    sock.connect("192.0.2.1:80").ok()?;
     match sock.local_addr().ok()?.ip() {
         IpAddr::V4(v) if !v.is_loopback() => Some(v),
         _ => None,
     }
 }
 
-/// The `proto` TXT values of a compatible host; absent is an older host. Hosts still advertise
-/// `punktfunk/1`, which every shipped client accepts; `punktfunk/2` is read so they can move.
+/// The `proto` TXT values of a compatible host; absent is an older host. A current host says
+/// `punktfunk/2`; `punktfunk/1` stays so an older host still lists.
 const PROTOS: [&str; 2] = ["punktfunk/1", "punktfunk/2"];
 
 /// One resolved `_punktfunk._udp` advert.
@@ -154,7 +180,14 @@ pub fn advert_from_txt<'a>(
     Some(DiscoveredHost {
         key: if id.is_empty() { fullname } else { id }.to_string(),
         fullname: fullname.to_string(),
-        name: fullname.split('.').next().unwrap_or("?").to_string(),
+        // A resolver that escapes a `.` inside the instance as `\.` leaves the backslash on
+        // the first label.
+        name: fullname
+            .split('.')
+            .next()
+            .unwrap_or("?")
+            .trim_end_matches('\\')
+            .to_string(),
         addr,
         port,
         fp_hex: val("fp").to_string(),
@@ -198,8 +231,7 @@ pub fn sanitize_os(raw: &str) -> String {
 
 /// Bracket a bare IPv6 literal so `SocketAddr` parse succeeds (`fd00::1` → `[fd00::1]:4770`).
 /// Without brackets the joined string never parses and the error blames the caller's input.
-/// V4, hostnames, and already-bracketed input pass through. A v6 dial still fails at connect
-/// while the sockets are IPv4-bound.
+/// V4, hostnames, and already-bracketed input pass through.
 pub fn join_host_port(host: &str, port: u16) -> String {
     if host.contains(':') && !host.starts_with('[') {
         format!("[{host}]:{port}")
@@ -267,6 +299,28 @@ mod tests {
         );
     }
 
+    /// A Frame's own adapter network beats a home LAN the headset shares more bits with. A PC
+    /// on that network is not the headset, so it ranks by prefix as before.
+    #[test]
+    fn the_frame_prefers_its_adapter_network() {
+        let candidates = [ip("192.168.0.130"), ip("10.35.78.24")];
+        let frame = [ip("192.168.0.131"), ip("10.35.78.1")];
+        assert_eq!(
+            rank_host_addr(
+                &candidates,
+                Some(ip("192.168.0.130")),
+                &frame,
+                Some(frame[0])
+            ),
+            Some(ip("10.35.78.24"))
+        );
+        let pc = [ip("192.168.0.131"), ip("10.35.78.25")];
+        assert_eq!(
+            rank_host_addr(&candidates, None, &pc, Some(pc[0])),
+            Some(ip("192.168.0.130"))
+        );
+    }
+
     #[test]
     fn no_context_is_still_deterministic() {
         let candidates = [ip("10.0.0.9"), ip("10.0.0.5")];
@@ -297,7 +351,7 @@ mod tests {
     #[test]
     fn an_advert_reads_into_the_host_record() {
         let h = advert(&[
-            ("proto", "punktfunk/1"),
+            ("proto", "punktfunk/2"),
             ("id", "id-1"),
             ("fp", "ab12"),
             ("pair", "required"),
@@ -316,6 +370,19 @@ mod tests {
         assert_eq!(h.os, "linux/fedora");
     }
 
+    /// A dotted host name reads the same whether or not the resolver escapes its dots.
+    #[test]
+    fn a_dotted_instance_names_its_first_label() {
+        for fullname in [
+            "box.lan._punktfunk._udp.local.",
+            "box\\.lan._punktfunk._udp.local.",
+        ] {
+            let h = advert_from_txt(fullname, 9777, &[ip("192.168.1.9")], |_| None).unwrap();
+            assert_eq!(h.name, "box");
+            assert_eq!(h.fullname, fullname);
+        }
+    }
+
     #[test]
     fn an_older_host_reads_with_defaults() {
         let h = advert(&[]).unwrap();
@@ -328,6 +395,7 @@ mod tests {
     #[test]
     fn another_proto_or_no_ipv4_is_no_host() {
         assert!(advert(&[("proto", "sunshine/1")]).is_none());
+        assert!(advert(&[("proto", "punktfunk/1")]).is_some());
         assert!(advert(&[("proto", "punktfunk/2")]).is_some());
         assert!(advert_from_txt("x.local.", 9777, &[], |_| None).is_none());
     }

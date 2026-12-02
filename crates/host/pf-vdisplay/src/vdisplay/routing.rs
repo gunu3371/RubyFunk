@@ -1,8 +1,8 @@
 //! Gamescope sub-mode, injector id, dedicated-session, and TV-restore routing.
 //!
 //! Decisions travel as [`GamescopeRoute`] values on the backend instance — never
-//! through process env, or a concurrent session retargets this one. Operator
-//! knobs (`PUNKTFUNK_GAMESCOPE_*`) are sampled once. Pin: tests below.
+//! through process env, or a concurrent session retargets this one. The env-only
+//! operator knobs (`_ATTACH`, `_NODE`, `_SESSION`) are sampled once. Pin: tests below.
 //! Design: `design/gamemode-and-dedicated-sessions.md`.
 
 use super::*;
@@ -11,8 +11,8 @@ use super::*;
 ///
 /// Carried on the backend instance (`VirtualDisplay::set_gamescope_route`), never
 /// through process env — two sessions connecting at once would otherwise clobber
-/// each other. Operator knobs stay operator overrides, sampled once
-/// (`operator_gamescope`); nothing writes them.
+/// each other. Operator knobs stay operator overrides, read in `operator_gamescope`
+/// (the env ones once); nothing writes them.
 ///
 /// Defined on every platform: the host's `SessionContext` carries it beside
 /// `compositor`.
@@ -169,17 +169,20 @@ pub fn input_backend_id(chosen: Compositor) -> &'static str {
         // org_kde_kwin_fake_input — no RemoteDesktop portal. Headless krdpserver
         // path; the shipped .desktop authorizes it.
         Compositor::Kwin => "kwin",
-        // Neither fake_input nor wlr virtual-input → RemoteDesktop portal via libei.
+        // Neither fake_input nor wlr virtual-input → libei via Mutter's direct RemoteDesktop API.
         Compositor::Mutter => "libei",
         // Hyprland still speaks `zwlr_virtual_pointer_v1` + `zwp_virtual_keyboard_v1`
         // — same wlr injector as sway/river.
-        // niri serves both too, on stock builds and biri alike.
-        Compositor::Wlroots | Compositor::Hyprland | Compositor::Niri => "wlr",
+        // niri 26.04 serves both too, and so does biri.
+        // mango maps the pointer onto its suggested output, as dwl does.
+        Compositor::Wlroots | Compositor::Hyprland | Compositor::Niri | Compositor::Mango => "wlr",
         // Same protocols, but Umbriel maps absolute motion over the whole layout and ignores
         // the pointer's output: the injector aims in layout space.
         Compositor::Umbriel => "wlr-layout",
-        // pf-inject ignores the id off Linux; Windows has one injector.
+        // pf-inject ignores the id off Linux; Windows and macOS have one injector each.
         Compositor::Windows => "windows",
+        #[cfg(target_os = "macos")]
+        Compositor::MacOs => "macos",
     }
 }
 
@@ -358,6 +361,10 @@ pub fn focus_streamed_output(compositor: Compositor, name: &str) -> bool {
             umbriel::focus_output(name);
             true
         }
+        Compositor::Mango if hyprland::is_managed_output(name) => {
+            mango::focus_output(name);
+            true
+        }
         // No `_` arm: a new backend must decide here. Silent "no focus" only
         // shows up as a game on the wrong screen.
         Compositor::Hyprland
@@ -367,6 +374,7 @@ pub fn focus_streamed_output(compositor: Compositor, name: &str) -> bool {
         | Compositor::Gamescope
         | Compositor::Niri
         | Compositor::Umbriel
+        | Compositor::Mango
         | Compositor::Windows => false,
     }
 }
@@ -408,6 +416,7 @@ impl WorkspaceClaim {
             Compositor::Wlroots => wlroots::focus_workspace(self.restore),
             Compositor::Niri => niri::desktop::focus_workspace(self.restore),
             Compositor::Umbriel => umbriel::desktop::focus_workspace(&self.output, self.restore),
+            Compositor::Mango => mango::desktop::focus_workspace(&self.output, self.restore),
             // No `_` arm: only a backend that claims can release.
             Compositor::Kwin | Compositor::Mutter | Compositor::Gamescope | Compositor::Windows => {
                 return
@@ -494,10 +503,14 @@ pub fn claim_workspace(
         Compositor::Umbriel if hyprland::is_managed_output(name) => {
             umbriel::desktop::claim_workspace(name, want)
         }
-        // No `_` arm: a new backend must decide here. KWin is a later step (its
-        // workspaces are a D-Bus script away); Mutter/GNOME has no per-output
-        // workspace to aim at; gamescope already gives the game the whole
-        // session; Windows has no workspaces at all.
+        // mango's tags: a launch's own tag on the streamed output.
+        Compositor::Mango if hyprland::is_managed_output(name) => {
+            mango::desktop::claim_workspace(name, want)
+        }
+        // No `_` arm: a new backend must decide here. KWin is a later step: its desktops span
+        // every output unless 6.7's per-output desktops are on. Mutter 51 has no per-output
+        // workspace; gamescope gives the game the whole session; Windows virtual desktops are
+        // not wired here.
         Compositor::Hyprland
         | Compositor::Wlroots
         | Compositor::Kwin
@@ -505,6 +518,7 @@ pub fn claim_workspace(
         | Compositor::Gamescope
         | Compositor::Niri
         | Compositor::Umbriel
+        | Compositor::Mango
         | Compositor::Windows => {
             tracing::info!(
                 compositor = compositor.id(), output = %name,
@@ -529,11 +543,15 @@ pub fn claim_workspace(
 
 /// Nested Xwayland `(DISPLAY, XAUTHORITY)` pairs for the XFixes cursor source.
 /// Gamescope can run several; the pointer is on the focused one. Empty when
-/// none are exposed — the host then leaves gamescope cursorless.
+/// none is exposed yet — the cursor source asks again on a slow cadence.
 #[cfg(target_os = "linux")]
 pub fn gamescope_xwayland_cursor_targets(seat: Option<&str>) -> Vec<(String, Option<String>)> {
     gamescope::xwayland_cursor_targets(seat)
 }
+
+/// Whether a seat's gamescope shows HDR content now.
+#[cfg(target_os = "linux")]
+pub use gamescope::HdrContent as GamescopeHdrContent;
 
 /// This seat's gamescope is presenting Steam `appid`: its focused-app atom names it. Steam's own
 /// launch screen is its client's appid, so this turns true only once the game is up.
@@ -561,6 +579,13 @@ pub fn dedicated_game_exited(_node_id: u32) -> bool {
 #[cfg(target_os = "linux")]
 pub fn launch_is_steam(cmd: &str) -> bool {
     gamescope::is_steam_launch(cmd)
+}
+
+/// Steam owns the box's own session (Game Mode): only what Steam starts is shown there.
+/// Blocking: a `/proc` scan and X round trips.
+#[cfg(target_os = "linux")]
+pub fn steam_owns_desk() -> bool {
+    gamescope::steam_owns_desk()
 }
 
 /// Steam appid a dedicated launch targets, for the exit watcher. `None` for a
@@ -614,8 +639,9 @@ pub fn managed_session_available() -> bool {
 /// Schedule a debounced TV restore after a managed takeover session ends.
 /// A reconnect inside the window reuses the warm session (no per-connect
 /// gamescope stop/relaunch). No-op when nothing was taken. Needs
-/// [`start_restore_worker`] running to fire. A box already on its desktop gets
-/// back what our session held at once, whatever the keep-alive. `quit` says the
+/// [`start_restore_worker`] running to fire. A box that left our session for its
+/// desktop gets back what the session held at once, whatever the keep-alive; a
+/// session started beside that desktop is kept like any other. `quit` says the
 /// last session was stopped on purpose, `slept` how long the box slept under it.
 #[cfg(target_os = "linux")]
 pub fn restore_managed_session(quit: bool, slept: std::time::Duration) {
@@ -776,9 +802,66 @@ pub fn release_autologin_mask(switched_to: crate::ActiveKind) {
 #[cfg(not(target_os = "linux"))]
 pub fn release_autologin_mask(_switched_to: crate::ActiveKind) {}
 
+/// The box session a launch found: what it showed, and which compositor instance.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SessionMark {
+    kind: crate::ActiveKind,
+    pid: Option<u32>,
+}
+
+/// The session the box shows now, for [`session_left`].
+pub fn mark_session() -> SessionMark {
+    let now = crate::detect_active_session();
+    SessionMark {
+        kind: now.kind,
+        pid: now.compositor_pid,
+    }
+}
+
+/// `mark`'s session is no longer what the box shows: another compositor, another instance of
+/// it, or none. Or the box ended the Game Mode login a takeover idled, on its way to a desktop
+/// whose compositor is not up yet. What ran in that session went down with it.
+#[cfg(target_os = "linux")]
+pub fn session_left(mark: SessionMark) -> bool {
+    mark_session() != mark || gamescope::box_left_idled_session()
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn session_left(_mark: SessionMark) -> bool {
+    false
+}
+
+/// The box ended the Game Mode login a takeover idled: its user switched it to another
+/// session, which a stream on the takeover's session has yet to follow.
+#[cfg(target_os = "linux")]
+pub fn box_left_game_mode() -> bool {
+    gamescope::box_left_idled_session()
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn box_left_game_mode() -> bool {
+    false
+}
+
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
+
+    /// A launch's session is left once the box shows another compositor, or another instance
+    /// of the same one: what ran in it went down with it.
+    #[test]
+    fn a_session_is_left_once_the_box_shows_another() {
+        let now = mark_session();
+        assert!(!session_left(now), "what the box shows now is not left");
+        let restarted = SessionMark {
+            pid: Some(now.pid.map_or(1, |p| p.wrapping_add(1))),
+            ..now
+        };
+        assert!(
+            session_left(restarted),
+            "another instance of the compositor"
+        );
+    }
 
     #[test]
     fn gamescope_mode_ladder() {
@@ -846,6 +929,7 @@ mod tests {
         assert_eq!(input_backend_id(Compositor::Hyprland), "wlr");
         assert_eq!(input_backend_id(Compositor::Niri), "wlr");
         assert_eq!(input_backend_id(Compositor::Umbriel), "wlr-layout");
+        assert_eq!(input_backend_id(Compositor::Mango), "wlr");
         assert_eq!(input_backend_id(Compositor::Windows), "windows");
     }
 
@@ -927,6 +1011,8 @@ mod tests {
         assert!(claim_workspace(Compositor::Niri, "DP-1", None).is_none());
         assert!(!focus_streamed_output(Compositor::Umbriel, "DP-1"));
         assert!(claim_workspace(Compositor::Umbriel, "DP-1", None).is_none());
+        assert!(!focus_streamed_output(Compositor::Mango, "DP-1"));
+        assert!(claim_workspace(Compositor::Mango, "DP-1", None).is_none());
     }
 
     /// The console's Force managed switch is a next-session row: a toggle reaches the next

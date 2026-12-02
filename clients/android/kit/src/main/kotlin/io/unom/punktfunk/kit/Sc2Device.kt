@@ -7,7 +7,7 @@ package io.unom.punktfunk.kit
  * button word for the typed mirror + exit chord, and sticks/triggers for the degrade path.
  *
  * Protocol ground truth: SDL's `SDL_hidapi_steam_triton.c` + `steam/controller_structs.h`
- * (Valve-maintained), mirrored host-side in `punktfunk-host`'s `triton_proto.rs`.
+ * (Valve-maintained), mirrored host-side in `pf-inject`'s `triton_proto.rs`.
  */
 object Sc2Device {
     const val VID_VALVE = 0x28DE
@@ -49,7 +49,7 @@ object Sc2Device {
 
     /**
      * Declared STRIPPED payload length per output report id (wire length = stripped + 1), or null
-     * for an id with no declared length: clamp to what arrived, never guess-trim past it.
+     * for an id outside the output block, which [outputWrite] never writes.
      *
      * The host's `pf_driver_proto::triton::out_report_len` holds the same table id-INCLUDED;
      * `clients/shared/sc2-vectors.json` holds it, the Apple table and this one to the same rows.
@@ -119,12 +119,13 @@ object Sc2Device {
      * Outgoing OUTPUT (`kind` 0): the frame arrives id-first, the id selects the characteristic
      * and is stripped, and the payload is trimmed to [strippedOutputLen] clamped to what arrived.
      * The clamp earns its keep — an older host pads every frame to 64 B, and the write must carry
-     * exactly the declared length either way. Null for a frame too short to carry a payload.
+     * exactly the declared length either way. Null for a frame too short to carry a payload, and
+     * for an id outside `0x80..0x89`: `0xFF` would select [BLE_FEATURE_CHAR].
      */
     fun outputWrite(frame: ByteArray): OutputWrite? {
         if (frame.size < 2) return null
         val id = frame[0].toInt() and 0xFF
-        val n = (strippedOutputLen(id) ?: (frame.size - 1)).coerceAtMost(frame.size - 1)
+        val n = strippedOutputLen(id)?.coerceAtMost(frame.size - 1) ?: return null
         return OutputWrite(bleOutputChar(id), frame.copyOfRange(1, 1 + n))
     }
 
@@ -132,10 +133,15 @@ object Sc2Device {
      * Outgoing FEATURE (`kind` 1): strip the leading `0x01` channel report-id and write the rest
      * to [BLE_FEATURE_CHAR] whole, zero padding included. The characteristic value carries no
      * channel byte, so the firmware reads byte 0 as the command id: unstripped it parses as
-     * command `0x01` and lizard-off fails silently. Null for a frame with no command.
+     * command `0x01` and lizard-off fails silently. Null for a frame with no command, and for a
+     * command in [TRITON_HELD_BACK], judged on the byte the firmware reads.
      */
     fun featurePayload(frame: ByteArray): ByteArray? =
-        if (frame.size < 2) null else frame.copyOfRange(1, frame.size)
+        if (frame.size < 2 || (frame[1].toInt() and 0xFF) in TRITON_HELD_BACK) {
+            null
+        } else {
+            frame.copyOfRange(1, frame.size)
+        }
 
     // Input report ids (`ETritonReportIDTypes`). State layouts share every offset the client
     // reads (seq/buttons/triggers/sticks); 0x47 only diverges from byte 18 (trackpad timestamp).
@@ -172,7 +178,10 @@ object Sc2Device {
     const val L4 = 0x00020000
     const val L5 = 0x00040000
     const val LB = 0x00080000
+    const val RPAD_TOUCH = 0x00200000
     const val RPAD_CLICK = 0x00400000
+    const val LPAD_TOUCH = 0x02000000
+    const val LPAD_CLICK = 0x04000000
 
     /**
      * The feature report that turns lizard mode (built-in keyboard/mouse emulation) off:
@@ -258,17 +267,25 @@ object Sc2Device {
         return out
     }
 
-    /** The typed-mirror fields of one state report (buttons/sticks/triggers only). */
-    class State {
-        var buttons = 0 // SC2 bit layout
-        var lsX = 0; var lsY = 0 // i16, +y = up (device convention = wire convention)
-        var rsX = 0; var rsY = 0
-        var lt = 0; var rt = 0 // 0..255 (device 0..32767 scaled down)
-    }
+    /**
+     * The fields of one state report the client reads: the typed mirror's buttons, sticks and
+     * triggers, and the trackpads the input test draws. A pad's x/y holds a finger only while
+     * its `*PAD_TOUCH` bit is set.
+     */
+    data class State(
+        var buttons: Int = 0, // SC2 bit layout
+        var lsX: Int = 0, var lsY: Int = 0, // i16, +y = up (device convention = wire convention)
+        var rsX: Int = 0, var rsY: Int = 0,
+        var lt: Int = 0, var rt: Int = 0, // 0..255 (device 0..32767 scaled down)
+        var lpadX: Int = 0, var lpadY: Int = 0, // i16, +y = up
+        var rpadX: Int = 0, var rpadY: Int = 0,
+    )
 
     /**
-     * Parse the client-consumed fields out of a state report (`0x42`/`0x45`/`0x47` — identical
-     * offsets for everything read here) into [out]. Returns false for non-state / short reports.
+     * Parse the client-consumed fields out of a state report (`0x42`/`0x45`/`0x47`) into [out].
+     * Returns false for non-state / short reports. Buttons u32 @2, triggers @6/@8, sticks
+     * @10…@16, then the left pad's x/y and the right pad's x/y 6 bytes on, from @18 — @20 on
+     * `0x47`, whose trackpad timestamp comes first (SDL `TritonMTUNoQuat32TS_t`).
      */
     fun parseState(report: ByteArray, len: Int, out: State): Boolean {
         if (len < 18) return false
@@ -285,6 +302,11 @@ object Sc2Device {
         out.rt = (i16(8).coerceIn(0, 32767)) shr 7
         out.lsX = i16(10); out.lsY = i16(12)
         out.rsX = i16(14); out.rsY = i16(16)
+        val pads = if (report[0].toInt() and 0xFF == ID_STATE_TIMESTAMP) 20 else 18
+        if (len >= pads + 10) {
+            out.lpadX = i16(pads); out.lpadY = i16(pads + 2)
+            out.rpadX = i16(pads + 6); out.rpadY = i16(pads + 8)
+        }
         return true
     }
 }

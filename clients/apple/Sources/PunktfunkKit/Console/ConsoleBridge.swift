@@ -1,6 +1,7 @@
 // The shared console's C ABI as Swift sees it (`clients/apple/native/src/console.rs`). One class
-// owns the handle; every call but the model pushes belongs to the thread that built it, which is
-// the main thread — `ConsoleView` drives frames from the display link there.
+// owns the handle; the calls that reach the shell belong to the thread that built it (the module
+// doc there lists them), which is the main thread — `ConsoleView` drives frames from the display
+// link there.
 //
 // The JSON on this boundary is the console's own model (`pf_console_ui::bridge`), the same the
 // Android client speaks, so there is no Swift mirror type to drift.
@@ -36,6 +37,8 @@ public final class ConsoleBridge {
         case padTest = 18
         case libraryDownloads = 19
         case profiles = 20
+        case hidden = 21
+        case hide = 22
     }
 
     /// A discrete menu event, as the shell numbers them.
@@ -83,9 +86,11 @@ public final class ConsoleBridge {
         case fetchAvatar = "FetchAvatar"
         case wakeProfile = "WakeProfile", setProfile = "SetProfile", bindPreset = "BindPreset"
         case setClipboard = "SetClipboard", unpairHost = "UnpairHost", savePreset = "SavePreset"
+        case setKeepAddress = "SetKeepAddress"
         case deletePreset = "DeletePreset", padTest = "PadTest", loadLicenses = "LoadLicenses"
         case promptAnswer = "PromptAnswer", padAction = "PadAction", hostAction = "HostAction"
-        case endGame = "EndGame", install = "Install"
+        case setScreen = "SetScreen", endGame = "EndGame", install = "Install"
+        case setHidden = "SetHidden", fetchHidden = "FetchHidden"
     }
 
     /// Where the session the console asked for stands. `profileLocked` is a failure the host
@@ -105,10 +110,9 @@ public final class ConsoleBridge {
         self.handle = handle
     }
 
-    deinit {
-        // `free` belongs to this thread, and a @MainActor class is only ever released on it.
-        MainActor.assumeIsolated { punktfunk_console_free(handle) }
-    }
+    /// `free` belongs to the main thread. The deinit runs there even when another thread drops
+    /// the last reference.
+    isolated deinit { punktfunk_console_free(handle) }
 
     /// Draw into `texture` and submit. `false` = nothing drawn (idle, or the texture was
     /// refused): present nothing this tick.
@@ -118,6 +122,12 @@ public final class ConsoleBridge {
         punktfunk_console_frame(
             handle, Unmanaged.passUnretained(texture).toOpaque(), UInt32(width), UInt32(height),
             insets, scale)
+    }
+
+    /// Whether `frame` at this size would draw now. `false` while an idle console holds its
+    /// last frame: the tick then takes no drawable.
+    public func wantsFrame(width: Int, height: Int) -> Bool {
+        punktfunk_console_wants_frame(handle, UInt32(width), UInt32(height))
     }
 
     /// Whether a Back would leave the console rather than pop a screen. A TV host binds the
@@ -189,11 +199,20 @@ public final class ConsoleBridge {
         return String(cString: raw)
     }
 
-    /// Every `ConsoleCmd` queued since the last call, as a JSON array.
-    public func drainCmds() -> String {
-        guard let raw = punktfunk_console_drain_cmds(handle) else { return "[]" }
+    /// Every `ConsoleCmd` queued since the last call, as a JSON array, or nil when none.
+    public func drainCmds() -> String? {
+        guard let raw = punktfunk_console_drain_cmds(handle) else { return nil }
         defer { punktfunk_console_string_free(raw) }
         return String(cString: raw)
+    }
+
+    /// Words the text Rust writes with no console built (the palette names, the PyroWave
+    /// warning) in the OS languages. The app calls it once at start, before any of it is read.
+    public nonisolated static func setLanguages() {
+        guard let json = try? JSONEncoder().encode(Locale.preferredLanguages),
+            let tags = String(data: json, encoding: .utf8)
+        else { return }
+        punktfunk_console_set_languages(tags)
     }
 
     /// The console's background palettes in cycle order: the `ui_palette` choices.

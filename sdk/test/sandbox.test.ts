@@ -1,18 +1,24 @@
 // What a plugin can reach is decided entirely by this argv, so it is worth pinning: an empty home,
 // its own state and token, the paths it declared — and nothing that was not asked for.
-import { describe, expect, test } from "bun:test";
+import { describe, expect, setDefaultTimeout, test } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import {
 	bwrapArgv,
+	DNS_FORWARD,
 	expandHome,
+	grantedPorts,
 	grantedRoots,
 	homeLink,
 	netlinkFilter,
+	optionalBinds,
 	type PluginManifest,
+	pastaArgv,
 	readManifest,
 	refusedRoot,
+	resolverFile,
+	sandboxCommand,
 	sandboxEnv,
 	sandboxProbe,
 } from "../src/sandbox.js";
@@ -44,6 +50,9 @@ const binds = (argv: string[], flag: string): Array<[string, string]> => {
 	return out;
 };
 
+// The refusal tests resolve paths under `/home`, which macOS 27 automounts: each lookup is slow.
+setDefaultTimeout(60_000);
+
 describe("refusedRoot", () => {
 	test("keeps the host's processes, sockets, keys and credentials out of every sandbox", () => {
 		for (const p of [
@@ -67,13 +76,189 @@ describe("refusedRoot", () => {
 			"/home/u/.config/punktfunk-extra",
 			"/home/u/Games/../.ssh",
 		]) {
-			expect([p, refusedRoot(p, "/home/u", paths.configDir)]).toEqual([p, true]);
+			for (const write of [false, true]) {
+				expect([p, write, refusedRoot(p, "/home/u", paths.configDir, write)]).toEqual([
+					p,
+					write,
+					true,
+				]);
+			}
 		}
+	});
+
+	test("keeps login and session start-up files, and their parents, out of every writable bind", () => {
+		for (const p of [
+			"/home/u/.config/systemd",
+			"/home/u/.config/systemd/user",
+			"/home/u/.local/share/systemd/user",
+			"/home/u/.config/autostart",
+			"/home/u/.config/autostart-scripts",
+			"/home/u/.config/environment.d",
+			"/home/u/.config/fish/conf.d",
+			"/home/u/.config/plasma-workspace/env",
+			"/home/u/.local/bin",
+			"/home/u/.local/share/applications",
+			"/home/u/.bashrc",
+			"/home/u/.bash_profile",
+			"/home/u/.bash_login",
+			"/home/u/.bash_logout",
+			"/home/u/.profile",
+			"/home/u/.zshrc",
+			"/home/u/.zshenv",
+			"/home/u/.zprofile",
+			"/home/u/.zlogin",
+			"/home/u/.pam_environment",
+			"/home/u/.xprofile",
+			"/home/u/.xinitrc",
+			"/home/u/.xsession",
+			"/home/u/.config/hypr",
+			"/home/u/.local/share/gnome-shell/extensions",
+			"/home/u/.local/share/dbus-1/services",
+			"/home/u/.local/share/kwin/scripts",
+			// A parent binds its child with it.
+			"/home/u/.config/plasma-workspace",
+			"/home/u/.config/autostart/../systemd/user",
+		]) {
+			for (const config of [paths.configDir, "/var/lib/punktfunk"]) {
+				// Even through the owner's grant.
+				expect([p, config, refusedRoot(p, "/home/u", config, true, true)]).toEqual([
+					p,
+					config,
+					true,
+				]);
+				// A launcher reads them (the desktop-entry plugin scans `~/.local/share/applications`).
+				expect([p, config, refusedRoot(p, "/home/u", config, false)]).toEqual([
+					p,
+					config,
+					false,
+				]);
+			}
+		}
+	});
+
+	test("keeps browser profiles, keyrings and cloud credentials, and their parents, out of every bind", () => {
+		for (const p of [
+			"/home/u/.mozilla/firefox",
+			"/home/u/.config/google-chrome/Default",
+			"/home/u/.var/app/org.mozilla.firefox",
+			"/home/u/snap/firefox/common",
+			"/home/u/.local/share/keyrings",
+			"/home/u/.aws",
+			"/home/u/.config/gh",
+			// A parent binds its child with it.
+			"/home/u/.local",
+			"/home/u/.local/share",
+			"/home/u/.var/app",
+			"/home/u/snap",
+		]) {
+			for (const write of [false, true]) {
+				for (const operator of [false, true]) {
+					expect([p, write, operator, refusedRoot(p, "/home/u", paths.configDir, write, operator)])
+						.toEqual([p, write, operator, true]);
+				}
+			}
+		}
+	});
+
+	test("a write binds only through the owner's grant, except under /tmp", () => {
+		for (const p of [
+			"/home/u/Emu",
+			"/home/u/.local/share/punktfunk/emulators/ryujinx/app",
+			"/mnt/games",
+			"/run/media/u/SD",
+			"/tmpx/games",
+		]) {
+			expect([p, refusedRoot(p, "/home/u", paths.configDir, true)]).toEqual([p, true]);
+			expect([p, refusedRoot(p, "/home/u", paths.configDir, true, true)]).toEqual([p, false]);
+			expect([p, refusedRoot(p, "/home/u", paths.configDir, false)]).toEqual([p, false]);
+		}
+		expect(refusedRoot("/tmp/vhclient", "/home/u", paths.configDir, true)).toBe(false);
+		const declared = manifest({ writes: ["~/Emu", "/mnt/games", "/tmp/vhclient"] });
+		const vh: [string, string] = ["/tmp/vhclient", "/tmp/vhclient"];
+		expect(binds(bwrapArgv(declared, paths), "--bind-try")).toEqual([vh]);
+		const granted = bwrapArgv(declared, paths, [
+			{ path: "/home/u/Emu", write: true },
+			{ path: "/mnt/games", write: true },
+		]);
+		expect(binds(granted, "--bind-try")).toEqual([
+			vh,
+			["/home/u/Emu", "/home/u/Emu"],
+			["/mnt/games", "/mnt/games"],
+		]);
+	});
+
+	test("binds neither /tmp nor a desktop's sockets there, but a plugin's own FIFO", () => {
+		for (const p of [
+			"/tmp",
+			"/tmp/.X11-unix",
+			"/tmp/.X11-unix/X0",
+			"/tmp/.ICE-unix/1234",
+			"/tmp/tmux-1000/default",
+			"/tmp/ssh-abc/agent.1",
+			"/tmp/.wine-1000",
+			"/home/u/.Xauthority",
+		]) {
+			for (const [write, operator] of [
+				[false, false],
+				[true, false],
+				[true, true],
+			] as const) {
+				expect([p, write, operator, refusedRoot(p, "/home/u", paths.configDir, write, operator)])
+					.toEqual([p, write, operator, true]);
+			}
+		}
+		const argv = bwrapArgv(
+			manifest({
+				reads: ["/tmp/.X11-unix", "/tmp/tmux-1000", "~/.Xauthority"],
+				writes: ["/tmp", "/tmp/vhclient", "/tmp/vhclient_response"],
+			}),
+			paths,
+		);
+		expect(binds(argv, "--bind-try")).toEqual([
+			["/tmp/vhclient", "/tmp/vhclient"],
+			["/tmp/vhclient_response", "/tmp/vhclient_response"],
+		]);
+		const read = binds(argv, "--ro-bind-try").map(([src]) => src);
+		expect(read.filter((p) => p.startsWith("/tmp") || p.startsWith("/home"))).toEqual([]);
+	});
+
+	test("binds nothing spelled with `..`, which the kernel resolves past a planted link", () => {
+		const argv = bwrapArgv(
+			manifest({
+				reads: ["/home/u/Games/l/..", "~/Games/../Emu"],
+				writes: ["/home/u/Games/l/..", "~/x/.."],
+			}),
+			paths,
+			[
+				{ path: "/mnt/games/l/..", write: true },
+				{
+					path: "/mnt/ssd",
+					write: false,
+					links: [{ path: "/home/u/Games/SteamLibrary", target: "/mnt/ssd/../../home/u/.ssh" }],
+				},
+			],
+		);
+		const placed = [
+			...binds(argv, "--bind-try"),
+			...binds(argv, "--ro-bind-try"),
+			...binds(argv, "--symlink"),
+		].flat();
+		expect(placed.filter((p) => p.split("/").includes(".."))).toEqual([]);
+		expect(binds(argv, "--bind-try")).toEqual([]);
+		const ro = binds(argv, "--ro-bind-try").map(([src]) => src);
+		expect(ro).toContain("/mnt/ssd");
+		expect(ro.filter((p) => p.startsWith("/home/"))).toEqual([]);
 	});
 
 	test("lets launcher, media and temp paths through", () => {
 		for (const p of [
 			"/home/u/.local/share/Steam",
+			"/home/u/.local/share/lutris",
+			"/home/u/.local/share/systemd-extra",
+			"/home/u/.local/binx",
+			"/home/u/.config/heroic",
+			"/home/u/.config/autostartx",
+			"/home/u/.config/plasma-workspace-extra",
 			"/home/u/.config/retroarch",
 			"/home/u/Emu",
 			"/run/media/u/SD",
@@ -81,12 +266,20 @@ describe("refusedRoot", () => {
 			"/tmp/vhclient_response",
 			"/usr/share/applications",
 		]) {
-			expect([p, refusedRoot(p, "/home/u", paths.configDir)]).toEqual([p, false]);
+			for (const write of [false, true]) {
+				// A write under the home binds through the owner's grant.
+				expect([p, write, refusedRoot(p, "/home/u", paths.configDir, write, true)]).toEqual([
+					p,
+					write,
+					false,
+				]);
+			}
 		}
 	});
 
 	test("sees the home behind a link, as on Fedora Atomic", () => {
-		const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "pf-linkhome-")));
+		// Not os.tmpdir(): on macOS that is under /var/folders, which no root may lie in.
+		const root = fs.realpathSync(fs.mkdtempSync(path.join("/tmp", "pf-linkhome-")));
 		const real = path.join(root, "var/home/u");
 		fs.mkdirSync(path.join(real, ".ssh"), { recursive: true });
 		fs.mkdirSync(path.join(real, "Games"), { recursive: true });
@@ -94,29 +287,42 @@ describe("refusedRoot", () => {
 		const home = path.join(root, "home/u");
 		try {
 			const config = path.join(home, ".config", "punktfunk");
-			expect(refusedRoot(real, home, config)).toBe(true);
-			expect(refusedRoot(path.join(real, ".ssh"), home, config)).toBe(true);
-			expect(refusedRoot(path.join(real, "Games"), home, config)).toBe(false);
+			expect(refusedRoot(real, home, config, false)).toBe(true);
+			expect(refusedRoot(path.join(real, ".ssh"), home, config, false)).toBe(true);
+			expect(refusedRoot(path.join(real, "Games"), home, config, false)).toBe(false);
+			// A start-up file is seen through the linked home as well.
+			expect(refusedRoot(path.join(real, ".bashrc"), home, config, true)).toBe(true);
+			expect(refusedRoot(path.join(real, ".bashrc"), home, config, false)).toBe(false);
 		} finally {
 			fs.rmSync(root, { recursive: true, force: true });
 		}
 	});
 
-	test("refuses what the host's refusal_rule refuses, wherever the config dir is", () => {
+	test("refuses what the host's bind_refusal refuses, wherever the config dir is", () => {
 		const file = path.join(
 			import.meta.dir,
 			"../../crates/host/punktfunk-host/testdata/path-refusal-vectors.json",
 		);
 		const { vectors } = JSON.parse(fs.readFileSync(file, "utf8")) as {
-			vectors: { path: string; home: string; config_dir: string; refused: boolean }[];
+			vectors: {
+				path: string;
+				home: string;
+				config_dir: string;
+				write: boolean;
+				operator: boolean;
+				refused: boolean;
+			}[];
 		};
 		expect(vectors.some((v) => v.config_dir !== paths.configDir)).toBe(true);
-		// No row has `~/.config` under a non-default config dir: the host binds it there, the
-		// sandbox still refuses it. Stricter on purpose, as defense in depth.
+		expect(vectors.some((v) => v.write)).toBe(true);
+		expect(vectors.some((v) => v.operator)).toBe(true);
 		for (const v of vectors) {
-			expect([v.path, v.config_dir, refusedRoot(v.path, v.home, v.config_dir)]).toEqual([
+			const got = refusedRoot(v.path, v.home, v.config_dir, v.write, v.operator);
+			expect([v.path, v.config_dir, v.write, v.operator, got]).toEqual([
 				v.path,
 				v.config_dir,
+				v.write,
+				v.operator,
 				v.refused,
 			]);
 		}
@@ -133,6 +339,88 @@ describe("refusedRoot", () => {
 		expect(bound).not.toContain("/proc");
 		expect(bound).not.toContain("/home/u/.config/punktfunk/plugin-run");
 		expect(bound).not.toContain("/run/user/1000");
+	});
+
+	test("binds nothing through a link in /tmp, which any account may have made", () => {
+		const root = fs.mkdtempSync("/tmp/pf-links-");
+		try {
+			fs.mkdirSync(`${root}/d`);
+			fs.writeFileSync(`${root}/secret`, "x");
+			fs.symlinkSync(`${root}/secret`, `${root}/l`);
+			const m = manifest({ reads: [`${root}/l`, `${root}/d`] });
+			const dropped: string[] = [];
+			const kept = optionalBinds(m, paths, [], (p) => dropped.push(p));
+			expect(kept.map((b) => [b.path, b.real])).toEqual([[`${root}/d`, `${fs.realpathSync(root)}/d`]]);
+			expect(dropped).toEqual([`${root}/l`]);
+			const bound = binds(bwrapArgv(m, paths), "--ro-bind-try").map(([src]) => src);
+			expect(bound).toContain(`${root}/d`);
+			expect(bound).not.toContain(`${root}/l`);
+		} finally {
+			fs.rmSync(root, { recursive: true, force: true });
+		}
+	});
+
+	test("steps a link's `..` back from where the kernel stands, and counts other plugins' write grants", () => {
+		// Outside /tmp, where no other rule refuses these links.
+		const root = fs.mkdtempSync(path.join(import.meta.dir, "..", ".links-fixtures-"));
+		const tmp = fs.mkdtempSync("/tmp/pf-links-");
+		try {
+			fs.writeFileSync(`${root}/secret`, "x");
+			// `a` leads into /tmp, so `a/../data` is /tmp's `data`, never `${root}/data`.
+			fs.mkdirSync(`${tmp}/x/y`, { recursive: true });
+			fs.symlinkSync(`${root}/secret`, `${tmp}/x/data`);
+			fs.mkdirSync(`${root}/data`);
+			fs.symlinkSync(`${tmp}/x/y`, `${root}/a`);
+			fs.symlinkSync("a/../data", `${root}/l`);
+			// Another plugin writes `emu`, so the link in it is that plugin's to choose.
+			const config = `${root}/cfg`;
+			fs.mkdirSync(`${config}/plugin-run`, { recursive: true });
+			fs.writeFileSync(
+				`${config}/plugin-run/plugin-grants.json`,
+				JSON.stringify({ other: { grants: [{ path: `${root}/emu`, write: true }] } }),
+			);
+			fs.mkdirSync(`${root}/emu`);
+			fs.symlinkSync(`${root}/secret`, `${root}/emu/l`);
+			const dropped: string[] = [];
+			const kept = optionalBinds(
+				manifest({ reads: [`${root}/l`, `${root}/emu/l`, `${root}/data`] }),
+				{ ...paths, configDir: config },
+				[],
+				(p) => dropped.push(p),
+			);
+			expect(kept.map((b) => b.path)).toEqual([`${root}/data`]);
+			expect(dropped).toEqual([`${root}/l`, `${root}/emu/l`]);
+		} finally {
+			fs.rmSync(root, { recursive: true, force: true });
+			fs.rmSync(tmp, { recursive: true, force: true });
+		}
+	});
+
+	test("a start-up location is bound read-only and never read-write", () => {
+		const argv = bwrapArgv(
+			manifest({
+				reads: ["~/.config/heroic", "~/.local/share/applications", "~/.local/bin"],
+				writes: ["~/.config/systemd/user", "~/.config/autostart", "~/.bashrc", "~/.local", "/tmp/x"],
+			}),
+			paths,
+			[
+				{ path: "/home/u/.config/environment.d", write: true },
+				{ path: "/home/u/.config/fish", write: false },
+			],
+		);
+		const writable = binds(argv, "--bind-try").map(([src]) => src);
+		expect(writable).toContain("/tmp/x");
+		expect(writable.filter((p) => p.startsWith("/home/u"))).toEqual([]);
+		const readable = binds(argv, "--ro-bind-try").map(([src]) => src);
+		expect(readable).toEqual(
+			expect.arrayContaining([
+				"/home/u/.config/heroic",
+				"/home/u/.local/share/applications",
+				"/home/u/.local/bin",
+				"/home/u/.config/fish",
+			]),
+		);
+		expect(readable).not.toContain("/home/u/.config/environment.d");
 	});
 });
 
@@ -213,19 +501,42 @@ describe("bwrapArgv", () => {
 		expect(all.map(([src]) => src)).not.toContain("/home/u/.config/punktfunk");
 	});
 
-	test("no network unless the manifest asked for one", () => {
-		expect(bwrapArgv(manifest(), paths)).not.toContain("--share-net");
-		expect(bwrapArgv(manifest({ network: true }), paths)).toContain("--share-net");
+	test("no plugin shares the host's network namespace", () => {
+		for (const network of [false, true]) {
+			expect(bwrapArgv(manifest({ network }), paths)).not.toContain("--share-net");
+		}
+		const [cmd, args] = sandboxCommand(manifest(), bwrapArgv(manifest(), paths));
+		expect(cmd).toBe("bwrap");
+		expect(args).not.toContain("--share-net");
+		// A network plugin's bwrap shares the namespace `unshare --net` made: bare, it would get
+		// every loopback listener and abstract socket on the box.
+		const net = manifest({ network: true });
+		const [holder, wrapped] = sandboxCommand(net, bwrapArgv(net, paths), "/usr/bin/unshare");
+		expect(holder).toBe("/usr/bin/unshare");
+		const bwrap = wrapped.indexOf("bwrap");
+		expect(wrapped.slice(0, bwrap)).toEqual(["--map-current-user", "--net", "--"]);
+		expect(wrapped.lastIndexOf("--share-net")).toBeGreaterThan(wrapped.indexOf("--unshare-all"));
+		// It waits on fd 5 until pasta has connected the namespace bwrap reports on fd 4.
+		expect(wrapped.join(" ")).toContain("--info-fd 4 --block-fd 5");
+		expect(args.join(" ")).not.toContain("--block-fd");
 	});
 
-	test("without network the UI gets the runner's socket dir and port", () => {
+	test("every plugin's UI gets the runner's socket dir and port", () => {
 		const ui = { dir: "/run/user/1000/punktfunk/ui-demo-ab12", port: 41234 };
-		const argv = bwrapArgv(manifest(), { ...paths, ui }).join(" ");
-		expect(argv).toContain(`--bind ${ui.dir} /run/punktfunk/ui`);
-		expect(argv).toContain("--setenv PUNKTFUNK_UI_PORT 41234");
-		// A plugin on the host's network serves its UI on the host's loopback itself.
-		const shared = bwrapArgv(manifest({ network: true }), { ...paths, ui }).join(" ");
-		expect(shared).not.toContain("PUNKTFUNK_UI_PORT");
+		for (const network of [false, true]) {
+			const argv = bwrapArgv(manifest({ network }), { ...paths, ui }).join(" ");
+			expect(argv).toContain(`--bind ${ui.dir} /run/punktfunk/ui`);
+			expect(argv).toContain("--setenv PUNKTFUNK_UI_PORT 41234");
+		}
+	});
+
+	test("a network plugin resolves through pasta's DNS forward", () => {
+		const resolvConf = "/run/user/1000/punktfunk/net-demo-ab12/resolv.conf";
+		const argv = bwrapArgv(manifest({ network: true }), { ...paths, resolvConf });
+		// After the base's own bind of the host's file, so this one is what the plugin reads.
+		const at = argv.findIndex((a, i) => a === "--ro-bind" && argv[i + 1] === resolvConf);
+		expect(argv[at + 2]).toBe("/etc/resolv.conf");
+		expect(at).toBeGreaterThan(argv.indexOf("/etc/resolv.conf"));
 	});
 
 	test("grants bind read-only by default and writable only when they say so", () => {
@@ -381,7 +692,7 @@ describe("expandHome", () => {
 
 describe("sandboxProbe", () => {
 	test("says which of the two ways it is unavailable", () => {
-		expect(sandboxProbe(() => ({ status: 0 }), "darwin").ok).toBe(false);
+		expect(sandboxProbe(() => ({ status: 0 }), "freebsd").ok).toBe(false);
 		expect(sandboxProbe(() => ({ status: 0 }), "linux")).toEqual({ ok: true });
 		// The probe must ask for what bwrapArgv asks for, or it calls a box capable that then
 		// refuses every plugin.
@@ -415,6 +726,59 @@ describe("sandboxProbe", () => {
 			"linux",
 		);
 		expect(!execFail.ok && execFail.reason).toContain("execvp");
+	});
+});
+
+describe("pastaArgv", () => {
+	test("forwards no port and maps no address to the host's loopback", () => {
+		const argv = pastaArgv(4242, "/run/user/1000/punktfunk/net-demo-ab12/pasta.pid");
+		expect(argv).toContain("--no-map-gw");
+		for (const flag of ["-t", "-u", "-T", "-U"]) {
+			expect(argv[argv.indexOf(flag) + 1]).toBe("none");
+		}
+		expect(argv.join(" ")).toContain(`--dns-forward ${DNS_FORWARD}`);
+		expect(argv.at(-1)).toBe("4242");
+	});
+
+	test("forwards only the granted ports to this computer's loopback", () => {
+		const forwarded = (ports?: number[]) => {
+			const argv = pastaArgv(4242, "/run/user/1000/punktfunk/net-demo-ab12/pasta.pid", ports);
+			return argv[argv.indexOf("-T") + 1];
+		};
+		expect(forwarded()).toBe("none");
+		expect(forwarded([])).toBe("none");
+		expect(forwarded([8080, 5000])).toBe("8080,5000");
+	});
+});
+
+describe("grantedPorts", () => {
+	test("reads the granted ports, and never one of Punktfunk's own", () => {
+		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ports-"));
+		try {
+			fs.mkdirSync(path.join(dir, "plugin-run"));
+			const write = (v: unknown) =>
+				fs.writeFileSync(path.join(dir, "plugin-run", "plugin-grants.json"), JSON.stringify(v));
+			expect(grantedPorts(dir, "demo")).toEqual([]);
+			write({ demo: { grants: [], ports: [8080, 47990, 47992, 0, 70000, "22", 1.5, 5000] } });
+			expect(grantedPorts(dir, "demo")).toEqual([8080, 5000]);
+			expect(grantedPorts(dir, "other")).toEqual([]);
+			write({ demo: ["/mnt/old"] });
+			expect(grantedPorts(dir, "demo")).toEqual([]);
+			write({ demo: { ports: "8080" } });
+			expect(grantedPorts(dir, "demo")).toEqual([]);
+		} finally {
+			fs.rmSync(dir, { recursive: true, force: true });
+		}
+	});
+});
+
+describe("resolverFile", () => {
+	test("keeps the host's search domains and names only the forward", () => {
+		const host = "# resolved\nnameserver 127.0.0.53\noptions edns0 trust-ad\nsearch lan tail1.ts.net\n";
+		expect(resolverFile(host)).toBe(
+			`options edns0 trust-ad\nsearch lan tail1.ts.net\nnameserver ${DNS_FORWARD}\n`,
+		);
+		expect(resolverFile("")).toBe(`nameserver ${DNS_FORWARD}\n`);
 	});
 });
 

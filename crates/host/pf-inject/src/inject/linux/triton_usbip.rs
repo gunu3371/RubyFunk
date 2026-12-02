@@ -125,8 +125,9 @@ impl Default for InputReport {
 const STALE: Duration = Duration::from_millis(500);
 
 /// Sparse reports (battery/RSSI/wireless) queue; `0x42`/`0x45` state is newest-wins and served
-/// once. An id the descriptor lacks (`0x47`) is dropped. A poll with nothing new waits, as on the real pad; after [`STALE`] without state
-/// the pad reads neutral once, so a stalled client does not hold a stick or a gyro rate.
+/// once. An id the descriptor lacks (`0x47`) is dropped. A poll with nothing new waits, as on
+/// the real pad; after [`STALE`] without a write the pad reads neutral once. The host
+/// heartbeat keeps writing, so a quiet client is [`TritonState::report`]'s to neutralize.
 #[derive(Debug)]
 struct InputReports {
     latest_state: InputReport,
@@ -837,14 +838,16 @@ impl Drop for TritonUsbip {
 }
 
 impl TritonUsbip {
-    /// Attach a wired SC2 via `vhci_hcd` (root + module; [`super::usbip::attach_device`]).
-    /// `index` varies only the serial.
+    /// Attach a wired SC2 via `vhci_hcd` ([`super::usbip::attach_device`]). `index` picks the
+    /// staged identity ([`identity_for`]) and the canned serial and unit id.
     pub fn open(index: u8) -> Result<TritonUsbip> {
         let hello = Hello {
             kind: UsbKind::SteamController2,
             index,
             slot: 0,
+            seat: 0,
             identity: identity_for(index).map(|i| i.blob()).unwrap_or_default(),
+            gamepad_only: false,
         };
         let attach = attach_device(hello, None, &format!("virtual Steam Controller 2 {index}"))?;
         Ok(TritonUsbip {
@@ -871,7 +874,9 @@ impl TritonUsbip {
             kind: UsbKind::SteamController2Puck,
             index,
             slot: slot as u8,
+            seat: 0,
             identity: identity.map(|i| i.blob()).unwrap_or_default(),
+            gamepad_only: false,
         };
         let attach = attach_device(
             hello,
@@ -895,7 +900,7 @@ impl TritonUsbip {
 
     /// Push one interrupt-IN report. Continuous state newest-wins; sparse reports queue.
     pub fn write_state(&mut self, st: &TritonState) {
-        let (data, len) = st.report(&mut self.seq);
+        let (data, len) = st.report(&mut self.seq, Instant::now());
         match &self.owner {
             Owner::Wired(attach) => attach.input(0, &data[..len]),
             Owner::Puck { hub, slot } => hub
@@ -933,7 +938,7 @@ impl TritonUsbip {
     }
 }
 
-/// Idle `0x42` state — what the wired endpoint streams before the first write.
+/// Idle `0x42` state: what a pad serves before its first write, and once after [`STALE`].
 fn neutral_report() -> InputReport {
     let mut report = InputReport {
         len: TRITON_STATE_LEN as u8,
@@ -1411,8 +1416,14 @@ mod tests {
         let mut pad = TritonUsbip::open(0).expect("open TritonUsbip (root + vhci_hcd?)");
         let mut st = TritonState::neutral();
         let raw: &[u8] = &[0x42, 1, 0x01, 0, 0, 0]; // A held; truncated length is accepted
-        st.raw[..raw.len()].copy_from_slice(raw);
-        st.raw_len = raw.len() as u8;
+        let mut data = [0u8; 64];
+        data[..raw.len()].copy_from_slice(raw);
+        let hid = punktfunk_core::quic::RichInput::HidReport {
+            pad: 0,
+            len: raw.len() as u8,
+            data,
+        };
+        st.apply_rich(hid, Instant::now());
         let start = std::time::Instant::now();
         let mut found = None;
         while start.elapsed() < std::time::Duration::from_millis(1500) {

@@ -1,8 +1,9 @@
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { toast } from "@unom/ui/toast";
 import { type FC, useEffect, useState } from "react";
-import { apiFetch } from "@/api/fetcher";
+import { ApiError, apiFetch } from "@/api/fetcher";
 import { useGetHostInfo } from "@/api/gen/host/host";
+import type { DeskPad } from "@/api/gen/model/deskPad";
 import type { DoorChange } from "@/api/gen/model/doorChange";
 import type { ProfileAdmin } from "@/api/gen/model/profileAdmin";
 import type { ProfileCreate } from "@/api/gen/model/profileCreate";
@@ -12,6 +13,7 @@ import {
 	endProfileSession,
 	getGetSeatingQueryKey,
 	getGetSeatsDoctorQueryKey,
+	getListDeskPadsQueryKey,
 	getListProfilesQueryKey,
 	getWindowsAccountsQueryKey,
 	setDoor,
@@ -22,20 +24,28 @@ import {
 	useDeleteProfileAvatar,
 	useGetSeating,
 	useGetSeatsDoctor,
+	useListDeskPads,
 	useListProfiles,
+	useSetDeskPadHolder,
+	useSetDeskPadLabel,
 	useSetSeating,
 	useUpdateProfile,
 	useWindowsAccounts,
 } from "@/api/gen/profiles/profiles";
+import { isFullSeat } from "@/api/seat";
 import { useDialogs } from "@/components/dialogs";
 import { apiErrorMessage } from "@/lib/errors";
+import { doorUnavailable, seatCheckText } from "@/lib/host-messages";
 import { useLocale } from "@/lib/i18n";
 import { m } from "@/paraglide/messages";
 import { SignedInDevices } from "./devices";
+import { useProfileLocks } from "./lock";
+import { GameExitPreference } from "./session";
 import {
 	AddProfileDialog,
 	DoctorDialog,
 	DoorDialog,
+	EditProfileDialog,
 	ProfilesView,
 	RemoveProfileDialog,
 	SeatPasswordDialog,
@@ -66,6 +76,17 @@ export const SectionProfiles: FC = () => {
 					: 15_000,
 		},
 	});
+	// A plug or a seat start moves a controller within seconds. The poll pauses in a hidden tab
+	// (react-query's default) and stops for a host that can't lend or doesn't know the route.
+	const deskPads = useListDeskPads({
+		query: {
+			refetchInterval: (q) =>
+				q.state.data?.supported === false ||
+				(q.state.error instanceof ApiError && q.state.error.status < 500)
+					? false
+					: 3_000,
+		},
+	});
 	// The state a door switch was asked for, until the host that answers says it took.
 	const [switching, setSwitching] = useState<boolean | null>(null);
 	const host = useGetHostInfo({
@@ -74,6 +95,9 @@ export const SectionProfiles: FC = () => {
 	const linux = host.data?.os?.startsWith("linux") ?? false;
 	const windows = host.data?.os?.startsWith("windows") ?? false;
 	const door = host.data?.door === true;
+	// An off that didn't hand everything back leaves the switch on: the next off finishes it.
+	const doorUnfinished = host.data?.door_off_unfinished === true;
+	const doorOn = door || doorUnfinished;
 	// Seats are the box's own on Windows, and a Linux door's.
 	const seatHost = windows || door;
 	const seating = useGetSeating({ query: { enabled: seatHost } });
@@ -91,11 +115,11 @@ export const SectionProfiles: FC = () => {
 			setSwitching(null);
 			return;
 		}
-		if (host.data?.door !== switching) return;
+		if (doorOn !== switching) return;
 		setSwitching(null);
 		// Every list now answers from the other host.
 		void qc.invalidateQueries();
-	}, [host.data?.door, host.data?.door_switch_failed, switching, qc]);
+	}, [doorOn, host.data?.door_switch_failed, switching, qc]);
 	useEffect(() => {
 		if (switching === null) return;
 		const slow = setTimeout(() => {
@@ -107,9 +131,12 @@ export const SectionProfiles: FC = () => {
 	const [seatsOpen, setSeatsOpen] = useState(false);
 	const [doctorOpen, setDoctorOpen] = useState(false);
 	const ownerName = profiles.data?.find((p) => p.owner)?.display_name ?? "";
+	const ownerId = profiles.data?.find((p) => p.owner)?.id;
 	const [adding, setAdding] = useState(false);
 	const [removing, setRemoving] = useState<ProfileAdmin | null>(null);
+	const [editing, setEditing] = useState<ProfileAdmin | null>(null);
 	const [passwordFor, setPasswordFor] = useState<ProfileAdmin | null>(null);
+	const locks = useProfileLocks(profiles.data ?? []);
 	const refresh = () =>
 		qc.invalidateQueries({ queryKey: getListProfilesQueryKey() });
 	const failed = (fallback: string) => (e: unknown) =>
@@ -163,6 +190,34 @@ export const SectionProfiles: FC = () => {
 			setDoor({ on: v.on, password: v.password } as DoorChange),
 		onSuccess: (_done, v) => setSwitching(v.on),
 	});
+	// The answer is the list after the change; a poll that was on its way would say the old one.
+	const lend = useSetDeskPadHolder({
+		mutation: {
+			onMutate: () => qc.cancelQueries({ queryKey: getListDeskPadsQueryKey() }),
+			onSuccess: (next) => qc.setQueryData(getListDeskPadsQueryKey(), next),
+			onError: failed(m.profiles_pads_failed()),
+		},
+	});
+	const name = useSetDeskPadLabel({
+		mutation: {
+			onMutate: () => qc.cancelQueries({ queryKey: getListDeskPadsQueryKey() }),
+			onSuccess: (next) => qc.setQueryData(getListDeskPadsQueryKey(), next),
+			onError: failed(m.profiles_pads_rename_failed()),
+		},
+	});
+	// An empty name gives the controller its own back; cancel (`null`) changes nothing.
+	const onRenamePad = async (pad: DeskPad) => {
+		const next = await promptText({
+			title: m.profiles_pads_rename_title(),
+			description: m.profiles_pads_rename_body(),
+			label: m.profiles_pads_rename_label(),
+			defaultValue: pad.label ?? "",
+			placeholder: pad.name,
+			confirmLabel: m.action_rename(),
+		});
+		if (next === null) return;
+		name.mutate({ key: pad.key, data: { label: next.trim() || null } });
+	};
 	const act = (p: ProfileAdmin, a: SeatAct) =>
 		seatAct.mutate({ id: p.id, act: a });
 	const firstError = doctor.data?.diagnostics.find((d) => d.level === "error");
@@ -172,7 +227,11 @@ export const SectionProfiles: FC = () => {
 	const doctorLine =
 		seatsOn && (doctor.data || doctor.error)
 			? {
-					message: doctor.data ? (firstError?.message ?? null) : doctorError,
+					message: doctor.data
+						? firstError
+							? seatCheckText(firstError)
+							: null
+						: doctorError,
 					notes:
 						doctor.data?.diagnostics.filter((d) => d.level === "warning")
 							.length ?? 0,
@@ -206,19 +265,20 @@ export const SectionProfiles: FC = () => {
 			},
 		);
 
-	const onRename = async (p: ProfileAdmin) => {
-		const next = await promptText({
-			title: m.profiles_rename_title(),
-			label: m.profiles_name(),
-			defaultValue: p.display_name,
-			confirmLabel: m.action_rename(),
-		});
-		if (!next?.trim() || next.trim() === p.display_name) return;
+	const onRename = (p: ProfileAdmin, name: string) =>
 		update.mutate(
-			{ id: p.id, data: { display_name: next.trim() } },
+			{ id: p.id, data: { display_name: name } },
 			{ onSuccess: refresh, onError: failed(m.profiles_rename_failed()) },
 		);
-	};
+	// A seat with a host of its own keeps what a game's exit does per profile.
+	const exitOf = (p: ProfileAdmin) =>
+		!p.owner && isFullSeat(p, host.data?.os, door) ? (
+			<GameExitPreference
+				profile={p}
+				{...(door && ownerId ? { via: ownerId } : {})}
+				fixed={linux && door && !!p.seat?.account}
+			/>
+		) : undefined;
 
 	const onRemove = async (id: string, erase: boolean, password: string) => {
 		await remove.mutateAsync({ id, erase, password });
@@ -252,10 +312,11 @@ export const SectionProfiles: FC = () => {
 				door={
 					linux
 						? {
-								on: door,
+								on: doorOn,
+								unfinished: doorUnfinished,
 								changing: switching !== null,
-								unavailable: host.data?.door_unavailable,
-								onChange: () => setDoorAsk(!door),
+								unavailable: host.data ? doorUnavailable(host.data) : undefined,
+								onChange: () => setDoorAsk(!doorOn),
 							}
 						: undefined
 				}
@@ -264,7 +325,7 @@ export const SectionProfiles: FC = () => {
 					void qc.invalidateQueries({ queryKey: getWindowsAccountsQueryKey() });
 					setAdding(true);
 				}}
-				onRename={onRename}
+				onRename={setEditing}
 				onPicture={(p, file) => upload(p.id, file)}
 				onRemovePicture={(p) =>
 					clearPicture.mutate(
@@ -280,7 +341,37 @@ export const SectionProfiles: FC = () => {
 				devices={
 					linux && door ? (p) => <SignedInDevices profile={p} /> : undefined
 				}
+				onLock={locks.onLock}
+				// A transient failure keeps the last list; a 4xx says this host has no such list.
+				pads={
+					!(
+						deskPads.error instanceof ApiError && deskPads.error.status < 500
+					) &&
+					deskPads.data?.supported &&
+					deskPads.data.pads.length > 0
+						? {
+								pads: deskPads.data.pads,
+								busyKey:
+									(lend.isPending ? lend.variables?.key : undefined) ??
+									(name.isPending ? name.variables?.key : undefined) ??
+									null,
+								onGive: (pad, id) =>
+									lend.mutate({ key: pad.key, data: { profile: id } }),
+								onRename: onRenamePad,
+							}
+						: undefined
+				}
 			/>
+			{locks.dialogs}
+			{editing && (
+				<EditProfileDialog
+					key={editing.id}
+					profile={editing}
+					exit={exitOf(editing)}
+					onRename={(name) => onRename(editing, name)}
+					onClose={() => setEditing(null)}
+				/>
+			)}
 			<AddProfileDialog
 				open={adding}
 				ownerName={ownerName}

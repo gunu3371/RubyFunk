@@ -1,11 +1,10 @@
 // The About page — the app's identity card, on the shape every Mac user already knows from an
 // About panel: the icon, the name, the version, and then the ways out (documentation, community,
-// source, licenses). It replaced a bare header over an 885 KB wall of license text, which answered
-// the one question nobody opens About to ask.
+// source, licenses).
 //
-// The license wall itself is still `AcknowledgementsView`; About opens it as a sheet — pushed
-// only on tvOS, where this page really is inside a navigation stack. The iPad settings detail
-// column deliberately isn't one, so a push there had no way back.
+// The license wall is `AcknowledgementsView`; About opens it as a sheet — pushed only on tvOS,
+// where this page really is inside a navigation stack. The iPad settings detail column
+// deliberately isn't one, so a push there would have no way back.
 //
 // Wording note: this page says the SOURCE is open, never that the app is "free software". The
 // term means liberty, but it is read as price — and this app is sold on the App Store, so to the
@@ -23,14 +22,9 @@ struct AboutView: View {
         static let source = URL(string: "https://git.unom.io/unom/punktfunk")!
     }
 
-    private static let tagline =
-        "Low-latency desktop and game streaming with first-class Linux and Windows hosts."
-
     #if !os(tvOS)
     @State private var showAcknowledgements = false
-    /// The in-session controls. They used to announce themselves in a 6-second banner at the start
-    /// of every stream; that banner is gone, so this page is where they live now — including for
-    /// touch users on a Mac, who saw it too.
+    /// The in-session controls reference (`ShortcutsView`), opened from its row.
     @State private var showShortcuts = false
     #endif
 
@@ -52,32 +46,33 @@ struct AboutView: View {
                 shortcutsRow
             }
             Section {
-                linkRow("Documentation", systemImage: "book", url: Destination.docs)
-                linkRow("Community", systemImage: "bubble.left.and.bubble.right",
+                linkRow(L10n.aboutDocs, systemImage: "book", url: Destination.docs)
+                linkRow(L10n.appleAboutCommunity, systemImage: "bubble.left.and.bubble.right",
                         url: Destination.community)
-                linkRow("Source Code", systemImage: "chevron.left.forwardslash.chevron.right",
+                linkRow(L10n.aboutSource, systemImage: "chevron.left.forwardslash.chevron.right",
                         url: Destination.source)
             }
             Section {
                 acknowledgementsRow
             } footer: {
-                Text("Punktfunk's source is open under MIT or Apache-2.0.")
+                Text(L10n.appleAboutSourceLicense)
                     .font(.geist(12, relativeTo: .caption))
                     .foregroundStyle(.secondary)
             }
         }
         .formStyle(.grouped)
-        // A SHEET, not a push — on iPad the settings detail column is deliberately not a
+        // Sheets, not pushes: on iPad the settings detail column is deliberately not a
         // NavigationStack (an inner one doubles the title bar), so a NavigationLink from here
-        // pushed into a context with no back button and stranded the licenses on screen.
-        // A sheet for the same reason Acknowledgements is one — see that modifier's note on the
-        // iPad detail column not being a NavigationStack.
+        // would push into a context with no back button.
         .sheet(isPresented: $showShortcuts) {
             NavigationStack {
                 ShortcutsView(micAvailable: ShortcutsCatalog.micPlausible)
                     .toolbar {
                         ToolbarItem(placement: .confirmationAction) {
-                            Button("Done") { showShortcuts = false }
+                            Button(L10n.commonDone) { showShortcuts = false }
+                                #if os(macOS)
+                                .keyboardShortcut(.defaultAction)
+                                #endif
                         }
                     }
             }
@@ -90,7 +85,10 @@ struct AboutView: View {
                 AcknowledgementsView()
                     .toolbar {
                         ToolbarItem(placement: .confirmationAction) {
-                            Button("Done") { showAcknowledgements = false }
+                            Button(L10n.commonDone) { showAcknowledgements = false }
+                                #if os(macOS)
+                                .keyboardShortcut(.defaultAction)
+                                #endif
                         }
                     }
             }
@@ -114,7 +112,7 @@ struct AboutView: View {
                 .monospacedDigit()
                 .foregroundStyle(.secondary)
                 .modifier(SelectableIfPossible())
-            Text(Self.tagline)
+            Text(L10n.appleAboutTagline)
                 .font(.geist(Self.taglineFont, relativeTo: .footnote))
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
@@ -130,14 +128,18 @@ struct AboutView: View {
         let info = Bundle.main.infoDictionary
         let short = info?["CFBundleShortVersionString"] as? String ?? "—"
         let build = info?["CFBundleVersion"] as? String
-        guard let build, !build.isEmpty, build != short else { return "Version \(short)" }
-        return "Version \(short) (\(build))"
+        guard let build, !build.isEmpty, build != short else {
+            return L10n.aboutVersionLine(version: short)
+        }
+        return L10n.appleAboutVersionBuild(version: short, build: build)
     }
 
     // MARK: - Rows
 
     #if !os(tvOS)
-    private func linkRow(_ title: String, systemImage: String, url: URL) -> some View {
+    private func linkRow(
+        _ title: LocalizedStringResource, systemImage: String, url: URL
+    ) -> some View {
         Link(destination: url) {
             HStack {
                 Label(title, systemImage: systemImage)
@@ -162,7 +164,7 @@ struct AboutView: View {
             showShortcuts = true
         } label: {
             HStack {
-                Label("Shortcuts", systemImage: "command")
+                Label(L10n.aboutStreamControls, systemImage: "command")
                 Spacer(minLength: 8)
                 Image(systemName: "chevron.right")
                     .font(.footnote.weight(.semibold))
@@ -180,7 +182,7 @@ struct AboutView: View {
             showAcknowledgements = true
         } label: {
             HStack {
-                Label("Acknowledgements", systemImage: "text.document")
+                Label(L10n.aboutLicenses, systemImage: "text.document")
                 Spacer(minLength: 8)
                 Image(systemName: "chevron.right")
                     .font(.footnote.weight(.semibold))
@@ -197,24 +199,24 @@ struct AboutView: View {
     // MARK: - tvOS
 
     #if os(tvOS)
-    /// tvOS has no browser and no `openURL`, so the addresses are text to read off the screen
+    /// tvOS has no browser to open a link in, so the addresses are text to read off the screen
     /// rather than links to nowhere. Acknowledgements still pushes — that one is in the app.
     private var tvBody: some View {
         ScrollView {
             VStack(spacing: 28) {
                 identity
                 VStack(spacing: 10) {
-                    tvAddress("Documentation", Destination.docs)
-                    tvAddress("Community", Destination.community)
-                    tvAddress("Source code", Destination.source)
+                    tvAddress(L10n.aboutDocs, Destination.docs)
+                    tvAddress(L10n.appleAboutCommunity, Destination.community)
+                    tvAddress(L10n.aboutSource, Destination.source)
                 }
                 // Both push here: this page really is inside a navigation stack on tvOS, which is
                 // the case the sheets above exist to work around elsewhere.
-                NavigationLink("Shortcuts") {
-                    ShortcutsView(micAvailable: false) // tvOS has no app-accessible mic
+                NavigationLink(L10n.aboutStreamControls) {
+                    ShortcutsView(micAvailable: false) // the tvOS app opens no mic
                 }
-                NavigationLink("Acknowledgements") { AcknowledgementsView() }
-                Text("Punktfunk's source is open under MIT or Apache-2.0.")
+                NavigationLink(L10n.aboutLicenses) { AcknowledgementsView() }
+                Text(L10n.appleAboutSourceLicense)
                     .font(.geist(20, relativeTo: .caption))
                     .foregroundStyle(.secondary)
             }
@@ -224,7 +226,7 @@ struct AboutView: View {
         }
     }
 
-    private func tvAddress(_ title: String, _ url: URL) -> some View {
+    private func tvAddress(_ title: LocalizedStringResource, _ url: URL) -> some View {
         VStack(spacing: 2) {
             Text(title)
                 .font(.geist(22, .semibold, relativeTo: .headline))
@@ -323,7 +325,8 @@ struct AppIconView: View {
         #if os(macOS)
         return (Image(nsImage: NSApplication.shared.applicationIconImage), false)
         #elseif os(iOS)
-        // The last entry is the largest — `CFBundleIconFiles` is ordered small to large.
+        // The last entry is the largest: actool (Xcode 27.1) writes `CFBundleIconFiles` small
+        // to large.
         guard let icons = Bundle.main.infoDictionary?["CFBundleIcons"] as? [String: Any],
               let primary = icons["CFBundlePrimaryIcon"] as? [String: Any],
               let files = primary["CFBundleIconFiles"] as? [String],
@@ -341,8 +344,8 @@ struct AppIconView: View {
     }
 }
 
-/// `textSelection(.enabled)` doesn't exist on tvOS, and a version string is the one thing here
-/// worth copying into a bug report.
+/// `textSelection(.enabled)` is unavailable on tvOS (tvOS 27.0 SDK), and a version string is the
+/// one thing here worth copying into a bug report.
 private struct SelectableIfPossible: ViewModifier {
     func body(content: Content) -> some View {
         #if os(tvOS)

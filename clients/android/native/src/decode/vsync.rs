@@ -5,18 +5,17 @@
 //! On API 33+ the thread rides `AChoreographer_postVsyncCallback`, whose callback payload carries
 //! the platform's FRAME TIMELINES — for each upcoming refresh, when SurfaceFlinger expects to
 //! present and the deadline by which a frame must be submitted to make it. That pair is exactly
-//! what `AMediaCodec_releaseOutputBufferAtTime` wants as its target. On 31/32 the older
-//! `postFrameCallback64` supplies only the vsync instant; the presenter then releases ASAP
-//! (identical to the legacy path) and uses the measured period purely to predict the latch for
-//! its glass budget.
+//! what `AMediaCodec_releaseOutputBufferAtTime` wants as its target. Below API 33 the older
+//! `postFrameCallback64` (API 29) supplies only the vsync instant; the presenter then releases
+//! ASAP (identical to the legacy path) and uses the measured period purely to predict the latch
+//! for its glass budget.
 //!
 //! Every `AChoreographer_*` symbol is dlsym-resolved from `libandroid.so` (mirrors
 //! [`super::setup::try_set_frame_rate`]): several sit above the crate's API floor, and one hard
 //! import of a too-new symbol fails `System.loadLibrary` on every older device.
 //!
-//! Started LAZILY on the first decoded frame (the Apple deadline presenter's bootstrap lesson:
-//! an eagerly started clock ticks uselessly for the whole connect window), stopped + joined via
-//! [`VsyncClock`]'s `Drop`.
+//! Started lazily, on the first decoded output (an eagerly started clock ticks uselessly
+//! through the connect window); stopped + joined via [`VsyncClock`]'s `Drop`.
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
@@ -24,14 +23,10 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crate::sys::now_monotonic_ns;
-
-/// One upcoming frame timeline (API 33+ payload): when SurfaceFlinger expects to present the
-/// frame, and the last instant it can be submitted to make that present. Monotonic ns.
-#[derive(Clone, Copy)]
-pub(super) struct FrameTimeline {
-    pub expected_present_ns: i64,
-    pub deadline_ns: i64,
-}
+use crate::vsync_grid::{
+    grid_aim, next_vsync, onto_panel_grid, pick_timeline, smoothed_period, Aim, FrameTimeline,
+    GridFacts,
+};
 
 /// State the choreographer thread publishes and the decode loop reads. All monotonic ns.
 pub(super) struct VsyncShared {
@@ -42,9 +37,8 @@ pub(super) struct VsyncShared {
     ///
     /// ⚠ This is the APP's render rate, not necessarily the panel's: Android down-rates a
     /// process's vsync stream (frame-rate categories / per-uid overrides), so a quiet UI can be
-    /// served 60 Hz callbacks while the panel scans at 120 (observed on-glass, A024). Pacing
-    /// video to THIS rate would cap the stream — hence `panel_period_ns` + the subdivision in
-    /// [`Self::next_target`].
+    /// served 60 Hz callbacks while the panel scans at 120. Pacing video to THIS rate would cap
+    /// the stream — hence `panel_period_ns` + the subdivision in [`Self::next_target`].
     period_ns: AtomicI64,
     /// The panel's own refresh period — the grid SurfaceFlinger actually latches on (0 = unknown).
     /// Seeded from the display mode Kotlin resolved at stream start and then corrected by
@@ -53,8 +47,12 @@ pub(super) struct VsyncShared {
     panel_period_ns: AtomicI64,
     /// Callback count, for the one-shot cadence diagnostic log.
     ticks: std::sync::atomic::AtomicU32,
-    /// The latest callback's upcoming timelines, soonest first. Empty on the 31/32 fallback.
+    /// The latest callback's upcoming timelines, soonest first. Empty on the
+    /// `postFrameCallback64` fallback.
     timelines: Mutex<Vec<FrameTimeline>>,
+    /// The display's stated facts on the `postFrameCallback64` fallback, where a release is
+    /// aimed on the callback grid. `None` where the platform sends timelines.
+    grid: Option<GridFacts>,
 }
 
 impl VsyncShared {
@@ -63,76 +61,69 @@ impl VsyncShared {
         self.period_ns.load(Ordering::Relaxed)
     }
 
-    /// The panel's own refresh period (0 = unknown) — for the pf-present line's decomposition.
+    /// The panel's own refresh period (0 = unknown) — for the pf.present line's decomposition.
     pub(super) fn panel_period_ns(&self) -> i64 {
         self.panel_period_ns.load(Ordering::Relaxed)
     }
 
-    /// The release target for a frame that must not be presented before `not_before_ns`: the
-    /// earliest stored timeline whose EXPECTED PRESENT is past that instant, extrapolated forward
-    /// by whole periods once the stored set has aged out (timelines refresh once per vsync
-    /// callback; a frame can decode anywhere inside that window). `None` on the 31/32 fallback —
-    /// the caller releases ASAP.
-    ///
-    /// The floor is the CALLER's to compose because two constraints meet in it and only the
-    /// caller knows the second: SurfaceFlinger's latch lead (`now + margin`, always) and, under
-    /// cadence targeting, the frame's own due time on the source's timeline. Adding the submit
-    /// lead here to a due time that is already an absolute present instant would push a frame due
-    /// just under a grid point onto the next one for some phases and not others — judder rather
-    /// than latency, which is the defect the due time exists to remove.
-    ///
-    /// Gated on `expected_present`, NOT the timeline's `deadline`, on purpose: the deadline
-    /// budgets for GPU rendering the app has yet to submit (`presDeadline` — 11.3 ms on the
-    /// A024, more than a full 120 Hz period), but a video buffer is already fully rendered —
-    /// the only real constraint is SurfaceFlinger's own latch lead, which is what the caller
-    /// folds into the floor. Targeting by deadline cost every frame an extra refresh of waiting
-    /// (measured: latch p50 ~21 ms vs the ~2-interval floor); a mis-gamble here just means the
-    /// frame presents one vsync later — exactly what the conservative gate always paid.
-    ///
-    /// The picked target is then SUBDIVIDED onto the panel grid: the platform reports timelines
-    /// at the app's assigned render rate, but the panel latches at its own — when the app is
-    /// down-rated (60 Hz callbacks on a 120 Hz panel) the reported timelines are a whole panel
-    /// period apart or more, and pacing to them would cap the video. Pulling the target earlier
-    /// by whole panel periods (while its present still clears the floor) restores the true grid;
-    /// when callbacks run at the panel rate the pull condition is never true and this is a no-op.
-    pub(super) fn next_target(&self, not_before_ns: i64) -> Option<FrameTimeline> {
-        let mut t = {
+    /// The first vsync past `after_ns` on the callback grid, `None` while it is unmeasured:
+    /// where a release without a timeline frees its slot.
+    pub(super) fn next_vsync_ns(&self, after_ns: i64) -> Option<i64> {
+        next_vsync(
+            self.last_vsync_ns.load(Ordering::Relaxed),
+            self.period_ns(),
+            after_ns,
+        )
+    }
+
+    /// SurfaceFlinger's own lead: the latest timeline's expected present minus its deadline,
+    /// which is when the compositor wakes to latch for that present. 0 before a timeline and on
+    /// the `postFrameCallback64` fallback.
+    pub(super) fn sf_lead_ns(&self) -> i64 {
+        self.timelines
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .first()
+            .map_or(0, |t| t.expected_present_ns - t.deadline_ns)
+    }
+
+    /// Where to aim a frame that must not be presented before `not_before_ns`: [`pick_timeline`]
+    /// over the stored set, then [`onto_panel_grid`]. Without a platform timeline it is
+    /// [`grid_aim`] on the callback grid, stepped by the panel's period where the callbacks run
+    /// at least one and a half times slower. `None` before the grid is measured; the caller
+    /// then releases as soon as possible.
+    pub(super) fn next_target(&self, not_before_ns: i64) -> Option<Aim> {
+        let picked = {
             let g = self
                 .timelines
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let found = g
-                .iter()
-                .find(|t| t.expected_present_ns > not_before_ns)
-                .copied();
-            match found {
-                Some(t) => t,
-                None => {
-                    let last = g.last().copied()?;
-                    let period = self.period_ns();
-                    if period <= 0 {
-                        return None;
-                    }
-                    // All stored timelines have passed — step the last one forward whole
-                    // periods until its present clears the floor again.
-                    let behind = not_before_ns.saturating_sub(last.expected_present_ns);
-                    let k = behind / period + 1;
-                    FrameTimeline {
-                        expected_present_ns: last.expected_present_ns + k * period,
-                        deadline_ns: last.deadline_ns + k * period,
-                    }
-                }
-            }
+            pick_timeline(&g, self.period_ns(), not_before_ns)
         };
         let panel = self.panel_period_ns.load(Ordering::Relaxed);
-        if panel > 0 {
-            while t.expected_present_ns - panel > not_before_ns {
-                t.deadline_ns -= panel;
-                t.expected_present_ns -= panel;
-            }
+        if let Some(t) = picked {
+            return Some(Aim::at(onto_panel_grid(t, panel, not_before_ns)));
         }
-        Some(t)
+        let facts = self.grid?;
+        let period = self.period_ns();
+        let step = if panel > 0 && period * 2 >= panel * 3 {
+            panel
+        } else {
+            period
+        };
+        grid_aim(
+            self.last_vsync_ns.load(Ordering::Relaxed),
+            step,
+            facts.offset_on(step),
+            not_before_ns,
+        )
     }
+}
+
+/// Whether releases are aimed on the callback grid: vsync callbacks without frame timelines
+/// (API 29 to 32). Decided by the same two symbols the clock starts on.
+pub(super) fn aims_on_grid() -> bool {
+    ChoreoApi::resolve().is_some_and(|api| api.post_vsync.is_none())
 }
 
 // ---- dlsym'd AChoreographer surface ----
@@ -218,17 +209,15 @@ struct CallbackCtx {
 
 impl CallbackCtx {
     /// Common tail of both callback flavours: update the grid estimate, publish, pulse, re-arm.
-    fn tick(&self, frame_time_ns: i64, timelines: Vec<FrameTimeline>) {
+    fn tick(&self, frame_time_ns: i64, timelines: &[FrameTimeline]) {
         let prev = self
             .shared
             .last_vsync_ns
             .swap(frame_time_ns, Ordering::Relaxed);
-        // Panel-grid learner: timeline spacing is SurfaceFlinger's own grid, and therefore the
-        // only honest witness to what the panel is doing — the configured mode is not (under a
-        // per-uid frame-rate override `Display.getRefreshRate` REPORTS THE OVERRIDE, observed
-        // on-glass: a 120 Hz panel read back as 60 while its timelines ran at 8.28 ms), and
-        // neither is the mode Kotlin *requested* (`preferredDisplayModeId` is a hint the system
-        // may refuse). Both directions matter and the asymmetry lives in `PanelGrid`.
+        // Panel-grid learner: timeline spacing is SurfaceFlinger's own grid, the only honest
+        // witness to what the panel is doing. `Display.getRefreshRate` reports any per-uid
+        // override, and the mode Kotlin *requested* (`preferredDisplayModeId`) may be refused.
+        // Both directions matter and the asymmetry lives in `PanelGrid`.
         if timelines.len() >= 2 {
             let spacing = timelines[1].expected_present_ns - timelines[0].expected_present_ns;
             let mut grid = self.panel.get();
@@ -263,22 +252,9 @@ impl CallbackCtx {
                 self.shared.panel_period_ns.load(Ordering::Relaxed) as f64 / 1e6,
             );
         }
-        // Period: prefer timeline spacing (exact, straight from the platform), else the delta of
-        // successive callbacks (jittery — EMA'd), clamped to sane panel rates (24..500 Hz).
-        let mut period = 0i64;
-        if timelines.len() >= 2 {
-            period = timelines[1].expected_present_ns - timelines[0].expected_present_ns;
-        } else if prev > 0 {
-            period = frame_time_ns - prev;
-        }
-        if (2_000_000..=42_000_000).contains(&period) {
-            let old = self.shared.period_ns.load(Ordering::Relaxed);
-            let smoothed = if old > 0 {
-                (old * 7 + period) / 8
-            } else {
-                period
-            };
-            self.shared.period_ns.store(smoothed, Ordering::Relaxed);
+        let old = self.shared.period_ns.load(Ordering::Relaxed);
+        if let Some(period) = smoothed_period(old, timelines, frame_time_ns, prev) {
+            self.shared.period_ns.store(period, Ordering::Relaxed);
         }
         if !timelines.is_empty() {
             let mut g = self
@@ -286,7 +262,8 @@ impl CallbackCtx {
                 .timelines
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            *g = timelines;
+            g.clear();
+            g.extend_from_slice(timelines);
         }
         (self.on_tick)();
         if !self.shared.stop.load(Ordering::Relaxed) {
@@ -308,13 +285,18 @@ impl CallbackCtx {
     }
 }
 
-/// API 33+ trampoline: harvest the frame timelines, then the common tick. Panic-free (an unwind
-/// out of an `extern "C"` fn aborts).
+/// API 33+ trampoline: harvest up to eight frame timelines onto the stack, then the common tick.
+/// Panic-free (an unwind out of an `extern "C"` fn aborts).
 unsafe extern "C" fn on_vsync(data: *const c_void, ud: *mut c_void) {
     // SAFETY: `ud` is the thread's `CallbackCtx`, alive for the whole poll loop (see struct doc).
     let ctx = unsafe { &*(ud as *const CallbackCtx) };
     let api = &ctx.api;
-    let (mut frame_time, mut timelines) = (now_monotonic_ns(), Vec::new());
+    let mut frame_time = now_monotonic_ns();
+    let mut timelines = [FrameTimeline {
+        expected_present_ns: 0,
+        deadline_ns: 0,
+    }; 8];
+    let mut count = 0;
     // SAFETY: `data` is the platform's callback payload, valid for this invocation; the accessors
     // were resolved together with `post_vsync` (same API level) and are only called when present.
     unsafe {
@@ -327,26 +309,25 @@ unsafe extern "C" fn on_vsync(data: *const c_void, ud: *mut c_void) {
             api.fcd_expected_present,
             api.fcd_deadline,
         ) {
-            let len = len_f(data).min(8);
+            let len = len_f(data).min(timelines.len());
             // From the PREFERRED index on: earlier timelines are ones the platform already
             // considers missed for a frame starting now.
             let start = pref_f(data).min(len);
-            timelines = (start..len)
-                .map(|i| FrameTimeline {
-                    expected_present_ns: exp_f(data, i),
-                    deadline_ns: dl_f(data, i),
-                })
-                .collect();
+            for (slot, i) in timelines.iter_mut().zip(start..len) {
+                slot.expected_present_ns = exp_f(data, i);
+                slot.deadline_ns = dl_f(data, i);
+                count += 1;
+            }
         }
     }
-    ctx.tick(frame_time, timelines);
+    ctx.tick(frame_time, &timelines[..count]);
 }
 
 /// API 29 fallback trampoline: vsync instant only.
 unsafe extern "C" fn on_frame64(frame_time_ns: i64, ud: *mut c_void) {
     // SAFETY: `ud` is the thread's `CallbackCtx` (see `on_vsync`).
     let ctx = unsafe { &*(ud as *const CallbackCtx) };
-    ctx.tick(frame_time_ns, Vec::new());
+    ctx.tick(frame_time_ns, &[]);
 }
 
 /// The clock: a dedicated looper thread the choreographer calls back on. Dropping stops + joins.
@@ -360,10 +341,15 @@ impl VsyncClock {
     /// only do something cheap and `Send` (the decode loop passes an event-channel send).
     /// `panel_hz` SEEDS the panel-grid learner (0 = unknown) — the latch grid that
     /// [`VsyncShared::next_target`] subdivides onto. A seed, not a fact: it names the display
-    /// mode Kotlin *requested*, and the observed timeline spacing is what settles it. `None` when the platform surface is missing
-    /// (very old device) — the presenter then runs clock-less (ASAP targets, predicted-latch
-    /// budget).
-    pub(super) fn start(panel_hz: i32, on_tick: Box<dyn Fn() + Send>) -> Option<VsyncClock> {
+    /// mode Kotlin *requested*, and the observed timeline spacing is what settles it. `facts`
+    /// are the display's own, kept where callbacks carry no timeline. `None` when neither
+    /// `AChoreographer` post entry point resolves (API < 29) or the thread does not spawn — the
+    /// presenter then runs clock-less (ASAP targets, predicted-latch budget).
+    pub(super) fn start(
+        panel_hz: i32,
+        facts: GridFacts,
+        on_tick: Box<dyn Fn() + Send>,
+    ) -> Option<VsyncClock> {
         let api = ChoreoApi::resolve()?;
         let timelines_live = api.post_vsync.is_some();
         let shared = Arc::new(VsyncShared {
@@ -375,6 +361,7 @@ impl VsyncClock {
             ),
             ticks: std::sync::atomic::AtomicU32::new(0),
             timelines: Mutex::new(Vec::new()),
+            grid: (!timelines_live).then_some(facts),
         });
         let thread_shared = shared.clone();
         let join = std::thread::Builder::new()
@@ -405,14 +392,16 @@ impl VsyncClock {
                 // only ever fire inside this thread's poll).
             })
             .ok()?;
-        log::info!(
-            "vsync: choreographer clock started ({})",
-            if timelines_live {
-                "frame timelines"
-            } else {
-                "frame callback fallback"
-            }
-        );
+        if timelines_live {
+            log::info!("vsync: choreographer clock started (frame timelines)");
+        } else {
+            log::info!(
+                "vsync: choreographer clock started (frame callbacks, aimed on their grid: \
+                 app offset {:.2}ms, latch lead {:.2}ms as stated)",
+                facts.app_offset_ns as f64 / 1e6,
+                facts.lead_ns as f64 / 1e6,
+            );
+        }
         Some(VsyncClock {
             shared,
             join: Some(join),

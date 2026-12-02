@@ -107,7 +107,7 @@ pub const HID_STRING_INDEX_CHANNEL_PROOF: u32 = 0x5046;
 pub const IOCTL_PF_GET_CHANNEL_PROOF: u32 = 0x8000_3F80;
 
 /// Whether a driver serves its channel proof as its HID serial-number string.
-/// `true` for `pf_mouse` only — its serial (`PFMOUSE00`) is inert. Pad serials are what SDL
+/// `true` for `pf_mouse` only — nothing else reads its serial. Pad serials are what SDL
 /// and Steam dedup on; Steam mangles a pad's displayed name over serial format alone.
 pub const fn proof_is_serial_string(pad_kind_is_mouse: bool) -> bool {
     pad_kind_is_mouse
@@ -240,7 +240,8 @@ pub const BOOT_MAGIC: u32 = 0x5442_4650;
 pub fn xusb_boot_name(index: u8) -> String {
     alloc::format!("Global\\pfxusb-boot-{index}")
 }
-/// `Global\pfds-boot-<index>` — DualSense / DualShock 4 bootstrap mailbox ([`PadBootstrap`]).
+/// `Global\pfds-boot-<index>` — `pf_gamepad` bootstrap mailbox ([`PadBootstrap`]), whatever
+/// identity the pad serves.
 pub fn pad_boot_name(index: u8) -> String {
     alloc::format!("Global\\pfds-boot-{index}")
 }
@@ -300,7 +301,7 @@ pub struct XusbShm {
     /// static value is not an error.
     pub driver_heartbeat: u32,
     /// Pad index (host-stamped before the magic). The driver checks it against
-    /// `pszDeviceLocation` so a cross-pad delivery is rejected. Carved from v1 reserved space.
+    /// `pszDeviceLocation` so a cross-pad delivery is rejected.
     pub pad_index: u32,
     pub _reserved1: [u8; 20],
 }
@@ -343,11 +344,12 @@ pub struct OutSlot {
     pub data: [u8; 64],
 }
 
-/// DualSense / DualShock 4 shared section ([`PAD_SHM_SIZE`] = 4096). Bytes `0..256` are the
-/// v2 layout ([`PAD_SHM_LEGACY_SIZE`]); `0..1024` are v2.1 ([`PAD_SHM_V21_SIZE`]). Host writes
-/// `input`; driver publishes output into the legacy `output` slot (every host generation reads
-/// it) and, when `out_ring_ver` is stamped, into the lossless `out_ring`. The single slot
-/// coalesces — a rumble-stop overwritten inside one poll is gone (`design/rumble-root-fix.md`).
+/// `pf_gamepad` shared section, for every identity ([`PAD_SHM_SIZE`] = 4096). Bytes `0..256`
+/// are the v2 layout ([`PAD_SHM_LEGACY_SIZE`]); `0..1024` are v2.1 ([`PAD_SHM_V21_SIZE`]).
+/// Host writes `input`; driver publishes output into the legacy `output` slot (every host
+/// generation reads it) and, when `out_ring_ver` is stamped, into the lossless `out_ring`. The
+/// single slot coalesces — a rumble-stop overwritten inside one poll is gone
+/// (`design/rumble-root-fix.md`).
 ///
 /// Tail extension, not a [`GAMEPAD_PROTO_VERSION`] bump: bootstrap fails closed on a version
 /// mismatch (no pad at all), the wrong failure for a feedback-quality fix. An old host never
@@ -368,17 +370,19 @@ pub struct PadShm {
     pub out_seq: u32,
     /// Driver-written output: rumble / lightbar / player-LEDs / adaptive triggers.
     pub output: [u8; 64],
-    /// HID identity — [`DEVTYPE_DUALSENSE`] / [`DEVTYPE_DUALSHOCK4`].
+    /// HID identity: one of the `DEVTYPE_*` values.
     pub device_type: u8,
     pub _pad0: [u8; 3],
     /// [`GAMEPAD_PROTO_VERSION`] while mapped. `0` = no driver — the host health check keys off it.
     pub driver_proto: u32,
-    /// Bumped by the driver's ~125 Hz timer each tick — advances whenever loaded, game or not.
+    /// Bumped on every housekeeping pass of the driver's timer (`PUMP_EVERY_N_TICKS` in
+    /// `pf-gamepad`) — advances whenever loaded, game or not.
     pub driver_heartbeat: u32,
     /// Pad index (host-stamped before the magic) — see [`XusbShm::pad_index`].
     pub pad_index: u32,
-    /// Host-stamped `1` ⇔ this section carries `out_ring` and the host drains it. Zeroed
-    /// section + old host never writes it, so `0` tells a new driver to stay legacy-only.
+    /// Host-stamped ring version: non-zero ⇔ this section carries `out_ring` and the host
+    /// drains it; `2` is the v2.2 long ring. Zeroed section + old host never writes it, so `0`
+    /// tells a new driver to stay legacy-only.
     pub out_ring_ver: u32,
     /// Driver-bumped AFTER writing `out_ring[ring_head % len]`. Overflow is `head - tail >= len`:
     /// at `len` the next write is already landing in the reader's oldest slot.
@@ -645,15 +649,25 @@ pub fn stamp_report_clock(
 }
 
 /// Low octet of a PlayStation pad's MAC: byte 1 of its pairing reply (feature 0x09 / 0x12)
-/// and the last two hex digits of its USB serial. Each identity has its own base, so no
-/// index of one identity lands on another's octet.
+/// and the last two hex digits of its USB serial. Each identity owns the 32 octets from its
+/// base and `index` wraps inside them, so no index of one identity lands on another's octet.
 pub const fn ps_mac_low(device_type: u8, index: u8) -> u8 {
     let base: u8 = match device_type {
         DEVTYPE_DUALSHOCK4 => 0x01,
         DEVTYPE_DUALSENSE_EDGE => 0x94,
         _ => 0x74,
     };
-    base.wrapping_add(index)
+    base + index % 32
+}
+
+/// Marks a PlayStation pairing reply (feature 0x09 / 0x12) as seat `seat`'s pad: `seat` is
+/// XORed into the two MAC octets above [`ps_mac_low`]. `hid-playstation` keeps one MAC list
+/// for the whole box, so two seats' pads at one index must differ there. Seat 0, the box's own
+/// host, keeps the reply as it is.
+pub fn mark_ps_seat(reply: &mut [u8], seat: u16) {
+    let [low, high] = seat.to_le_bytes();
+    reply[2] ^= low;
+    reply[3] ^= high;
 }
 
 /// USB serial string of pad `index` presented as `device_type`. SDL and Steam dedup pads by
@@ -1119,5 +1133,58 @@ mod tests {
             dualsense::FEATURE_PAIRING
         );
         assert_eq!(dualshock4::pairing_reply(0), dualshock4::FEATURE_PAIRING);
+    }
+
+    /// No index of one PlayStation identity lands on another's MAC octet, however large.
+    #[test]
+    fn no_index_wraps_into_another_identity() {
+        let mut owner = std::collections::HashMap::new();
+        for devtype in [
+            DEVTYPE_DUALSENSE,
+            DEVTYPE_DUALSENSE_EDGE,
+            DEVTYPE_DUALSHOCK4,
+        ] {
+            for index in 0..=255u8 {
+                let low = ps_mac_low(devtype, index);
+                let first = *owner.entry(low).or_insert(devtype);
+                assert_eq!(first, devtype, "{low:#04x} at index {index}");
+            }
+        }
+    }
+
+    /// `hid-playstation` refuses a pad whose MAC another holds, box-wide: a seat's pads differ
+    /// from the box's own and from another seat's at every index. Seat 0 keeps the reply as is.
+    #[test]
+    fn a_seat_marks_its_pads_apart() {
+        let mac = |devtype: u8, index: u8, seat: u16| {
+            let mut r = if devtype == DEVTYPE_DUALSHOCK4 {
+                dualshock4::pairing_reply(index).to_vec()
+            } else {
+                dualsense::pairing_reply(devtype, index).to_vec()
+            };
+            mark_ps_seat(&mut r, seat);
+            r[1..7].to_vec()
+        };
+        let mut seen = std::collections::HashMap::new();
+        for seat in [0, 1, 0xBEEF] {
+            for devtype in [
+                DEVTYPE_DUALSENSE,
+                DEVTYPE_DUALSENSE_EDGE,
+                DEVTYPE_DUALSHOCK4,
+            ] {
+                for index in 0..16u8 {
+                    let key = (seat, devtype, index);
+                    if let Some(prev) = seen.insert(mac(devtype, index, seat), key) {
+                        panic!("{prev:?} and {key:?} share a MAC");
+                    }
+                }
+            }
+        }
+        let mut plain = dualsense::pairing_reply(DEVTYPE_DUALSENSE, 0);
+        mark_ps_seat(&mut plain, 0);
+        assert_eq!(plain, dualsense::FEATURE_PAIRING);
+        let mut plain = dualshock4::pairing_reply(0);
+        mark_ps_seat(&mut plain, 0);
+        assert_eq!(plain, dualshock4::FEATURE_PAIRING);
     }
 }

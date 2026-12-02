@@ -3,8 +3,9 @@
 //! Owns the entry table ([`EncodeApi`]), the bitstream lock guard, codec GUIDs,
 //! slice / sub-frame / split arbitration, the process-lifetime bitrate-ceiling
 //! cache, range-RFI policy, and the low-latency `NV_ENC_CONFIG` author. Library
-//! load, device bind, surface register, and Windows async retrieve stay in those
-//! backends. Sibling of [`super::nvenc_status`].
+//! load, device bind, surface register, and the retrieve thread's wait stay in those
+//! backends; the session they share is [`super::nvenc_session`]. Sibling of
+//! [`super::nvenc_status`].
 //!
 //! Union reads, borrows, and bitfield setters sit in their own `unsafe` blocks
 //! and name the codec arm they rely on. Plain union-arm writes are safe by
@@ -342,10 +343,34 @@ impl Drop for BitstreamLock {
     }
 }
 
-/// Whether the chunked sampler's `emitted` bytes (`shadow`) are not a byte-exact prefix of the
-/// finished AU. `emitted > full.len()` is checked first: the prefix slice would be ill-formed.
-pub fn prefix_diverged(shadow: &[u8], emitted: usize, full: &[u8]) -> bool {
-    emitted > full.len() || shadow != &full[..emitted]
+/// Whether the finished AU disowns what the chunked sampler saw: the `emitted` bytes (`shadow`)
+/// are not its byte-exact prefix, or it is empty after a doNotWait lock reported `seen` bytes.
+/// A sample's size alone may run past the finish, so only an empty finish counts.
+/// `emitted > full.len()` is checked first: the prefix slice would be ill-formed.
+pub fn prefix_diverged(shadow: &[u8], emitted: usize, seen: usize, full: &[u8]) -> bool {
+    emitted > full.len() || (full.is_empty() && seen > 0) || shadow != &full[..emitted]
+}
+
+/// The finished AU's length, and its bytes past `emitted`: `None` when it disowns the emitted
+/// ones ([`prefix_diverged`]).
+pub fn unsent_tail(
+    shadow: &[u8],
+    emitted: usize,
+    seen: usize,
+    full: &[u8],
+) -> (usize, Option<Vec<u8>>) {
+    let owned = !prefix_diverged(shadow, emitted, seen, full);
+    (
+        full.len(),
+        owned.then(|| crate::au_pool::copied(&full[emitted..])),
+    )
+}
+
+/// Whether a doNotWait sample holds a new slice in `tail`, its bytes past the emitted ones.
+/// A driver counts the slices as it writes them, or reports none until the AU completes
+/// (R620) while the bytes still grow a whole slice at a time: `tail` then opens a NAL.
+pub fn slice_ready(n: u32, slices_out: u32, tail: &[u8]) -> bool {
+    n > slices_out || (n == 0 && (tail.starts_with(&[0, 0, 1]) || tail.starts_with(&[0, 0, 0, 1])))
 }
 
 /// NVENC codec GUID. PyroWave never opens this backend.
@@ -374,8 +399,8 @@ pub fn preset_guid(preset: u8) -> nv::GUID {
 
 /// H.264/HEVC slice count: `PUNKTFUNK_NVENC_SLICES` (1..=32; 1 = single-slice
 /// escape) else `default_slices`. AV1 is always 1 (tiles, not slices). Shared by
-/// [`apply_low_latency_config`] and the Linux chunked-poll arm so they cannot
-/// disagree. A client that never advertised `VIDEO_CAP_MULTI_SLICE` stays at 1.
+/// [`apply_low_latency_config`] and the chunked-poll arm so they cannot disagree.
+/// Without the knob, a client that never advertised `VIDEO_CAP_MULTI_SLICE` stays at 1.
 pub fn resolve_slices(codec: Codec, default_slices: u32) -> u32 {
     if !matches!(codec, Codec::H264 | Codec::H265) {
         return 1;
@@ -439,10 +464,8 @@ pub fn resolve_split_subframe(
         if subframe_forced {
             tracing::warn!(
                 split_mode,
-                "PUNKTFUNK_NVENC_SUBFRAME=1 cannot be honoured on AV1 — its sub-frame units are \
-                 TILES and the chunked reader cuts on Annex-B slice boundaries, so arming the \
-                 writer would ship only the first tile of every frame; sub-frame readback \
-                 disabled for this session (split encode is unaffected)"
+                "PUNKTFUNK_NVENC_SUBFRAME=1 ignored on AV1: its sub-frame units are tiles, not \
+                 slices, so sub-frame readback is off for this session (split encode is unaffected)"
             );
         } else {
             tracing::debug!(
@@ -478,9 +501,9 @@ pub fn resolve_split_subframe(
     // the ceiling-cache key matches the session.
     if codec == Codec::H265 && subframe && split_mode == M::NV_ENC_SPLIT_AUTO_MODE as u32 {
         tracing::debug!(
-            "NVENC: split-encode AUTO with sub-frame readback on — the driver cannot split HEVC \
-             in this combination, so this session runs SINGLE-ENGINE (measured). Set \
-             PUNKTFUNK_NVENC_SUBFRAME=0 to trade sub-frame for a real split."
+            "NVENC: split-encode auto with sub-frame readback on — the driver can't split HEVC \
+             in this combination, so the session runs on one engine; set \
+             PUNKTFUNK_NVENC_SUBFRAME=0 for a real split"
         );
     }
     (split_mode, subframe)
@@ -612,8 +635,7 @@ mod split_subframe_tests {
     }
 }
 
-// Gated to both backends: `nvenc_core` also builds with neither, and an
-// ungated item is the item-level `dead_code` trap (see `subframe_env_forced`).
+// `lib.rs` already builds this module only on Linux and Windows; the item gates repeat it.
 #[cfg(any(target_os = "linux", windows))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ArbAction {
@@ -640,8 +662,7 @@ enum ArbState {
 /// changed `splitEncodeMode` with `resetEncoder=0` and no IDR, so both arms
 /// can be tried on the wire.
 ///
-/// Measure, do not model: a hard-coded per-architecture constant is how the
-/// previous rule went wrong (one 10-bit datapoint became a fleet veto).
+/// Measure, do not model: no hard-coded per-architecture constant.
 ///
 /// `SETTLE_FRAMES` is load-bearing. Split-encode does not reach steady state
 /// on the first frame; judging immediately after a switch reads the transient
@@ -663,8 +684,8 @@ pub struct SplitArbiter {
 /// Frames discarded after a switch before the challenger is judged.
 #[cfg(any(target_os = "linux", windows))]
 const SETTLE_FRAMES: u32 = 16;
-/// Samples per arm. Long enough to median out content, short enough that
-/// arbitration finishes in well under a second at 60 fps.
+/// Samples per arm, long enough to median out content. A whole arbitration takes
+/// `2 × SAMPLE_FRAMES + SETTLE_FRAMES` frames.
 #[cfg(any(target_os = "linux", windows))]
 const SAMPLE_FRAMES: usize = 24;
 /// Challenger must beat the incumbent by this percent. Switching is a
@@ -900,10 +921,7 @@ mod tests {
     }
 
     /// `encodeCodecConfig` is a C union: the HEVC 4:4:4 arm must be codec-gated
-    /// or it stamps `hevcConfig` bytes onto another codec. Ungated, this branch
-    /// was any `chroma_444 && full_chroma_input` and stayed non-UB only because
-    /// `lib.rs` degrades 4:4:4 for non-HEVC. It also swallowed the per-codec
-    /// bit-depth arm (`if`/`else if`).
+    /// or it stamps `hevcConfig` bytes onto another codec.
     fn low_latency_cfg(codec: Codec, chroma_444: bool, bit_depth: u8) -> LowLatencyConfig {
         LowLatencyConfig {
             codec,
@@ -970,13 +988,34 @@ mod tests {
         assert_eq!(slice_offsets_len(1, 1), 1);
     }
 
+    /// A counted slice is ready. With no count, the bytes past the cursor must open a NAL.
     #[test]
-    fn prefix_check_catches_overrun_and_mismatch() {
+    fn a_slice_is_ready_by_count_or_by_its_start_code() {
+        assert!(slice_ready(2, 1, &[9]));
+        assert!(!slice_ready(1, 1, &[0, 0, 1]));
+        assert!(slice_ready(0, 0, &[0, 0, 0, 1, 2]));
+        assert!(slice_ready(0, 0, &[0, 0, 1]));
+        assert!(!slice_ready(0, 0, &[7, 0, 0, 1]));
+    }
+
+    /// An empty finish after a sample saw bytes diverges. A sample may run past the finish.
+    #[test]
+    fn prefix_check_catches_overrun_mismatch_and_an_empty_finish() {
         let full = [1u8, 2, 3, 4];
-        assert!(!prefix_diverged(&[1, 2], 2, &full));
-        assert!(!prefix_diverged(&[], 0, &full));
-        assert!(prefix_diverged(&[1, 9], 2, &full));
-        assert!(prefix_diverged(&[1, 2, 3, 4, 5], 5, &full));
+        assert!(!prefix_diverged(&[1, 2], 2, 3, &full));
+        assert!(!prefix_diverged(&[], 0, 4, &full));
+        assert!(
+            !prefix_diverged(&[], 0, 5, &full),
+            "a sample may run past the finish"
+        );
+        assert!(prefix_diverged(&[1, 9], 2, 2, &full));
+        assert!(prefix_diverged(&[1, 2, 3, 4, 5], 5, 5, &full));
+        assert!(
+            prefix_diverged(&[], 0, 4, &[]),
+            "a sampled AU finished empty"
+        );
+        assert_eq!(unsent_tail(&[1, 2], 2, 3, &full), (4, Some(vec![3, 4])));
+        assert_eq!(unsent_tail(&[1, 9], 2, 2, &full), (4, None));
     }
 
     #[test]
@@ -1019,7 +1058,7 @@ mod tests {
             nv::NV_ENC_HEVC_PROFILE_FREXT_GUID,
             "4:4:4 on AV1 must not stamp the HEVC FREXT profile"
         );
-        // The AV1 arm must still have run; the old if/else-if skipped it.
+        // The AV1 arm must still have run.
 
         // SAFETY: an AV1 session's union arm is `av1Config`.
         unsafe {
@@ -1033,8 +1072,8 @@ mod tests {
 
     #[test]
     fn split_forces_two_way_at_4k120() {
-        // 3840×2160×120 = 995,328,000 sat 0.47% under the old `> 1_000_000_000`
-        // gate and stayed AUTO — AUTO never engages at 2160 px height.
+        // 3840×2160×120 = 995,328,000 must force the split: AUTO never engages
+        // at 2160 px height.
         let four_k_120 = 3840u64 * 2160 * 120;
         assert_eq!(
             resolve_split_mode(Codec::H265, 8, four_k_120, 2, 32),
@@ -1065,7 +1104,7 @@ mod tests {
 
     #[test]
     fn split_leaves_1440p240_auto() {
-        // 884.7 Mpix/s is single-engine; the threshold move must not drag it in.
+        // 884.7 Mpix/s is single-engine; the force bar must not drag it in.
         let qhd_240 = 2560u64 * 1440 * 240;
         assert_eq!(
             resolve_split_mode(Codec::H265, 8, qhd_240, 2, 32),
@@ -1079,8 +1118,7 @@ mod tests {
         let four_k_120 = 3840u64 * 2160 * 120;
         let hd_60 = 1920u64 * 1080 * 60;
 
-        // 10-bit over the pixel-rate bar now splits. The old Main10 veto was one
-        // sample at low bits/frame; `PUNKTFUNK_SPLIT_ENCODE=0` is the escape.
+        // 10-bit over the pixel-rate bar splits; `PUNKTFUNK_SPLIT_ENCODE=0` is the escape.
         assert_eq!(
             resolve_split_mode(Codec::H265, 10, five_k_240, 2, 32),
             M::NV_ENC_SPLIT_TWO_FORCED_MODE as u32
@@ -1096,8 +1134,7 @@ mod tests {
         );
     }
 
-    /// AV1 10-bit follows the ordinary path. The Main10 veto was an HEVC
-    /// measurement applied codec-blind.
+    /// AV1 10-bit follows the ordinary path: the Main10 veto is HEVC-only.
     #[test]
     fn av1_10bit_is_no_longer_vetoed_by_an_hevc_measurement() {
         let hd_60 = 1920u64 * 1080 * 60;
@@ -1223,13 +1260,14 @@ mod tests {
     }
 }
 
-/// RFI DPB depth (Apollo's 5). [`plan_range_recovery`] treats
-/// `next_ts - RFI_DPB` as the oldest frame still in the DPB.
+/// RFI DPB depth (Apollo's 5): short-term and long-term pictures share it, so the
+/// short-term window [`plan_range_recovery`] reaches back over is this minus the long-term slots.
 pub const RFI_DPB: u32 = 5;
 
 /// One loss event's recovery for timestamp-range RFI. The per-timestamp
 /// `nvEncInvalidateRefFrames` loop and `last_rfi_range`/`pending_anchor`
-/// stores stay in each backend. Slot-RFI (AMF/QSV/Vulkan) is `crate::rfi`.
+/// stores stay in `NvSession::invalidate_ref_frames`. Slot-RFI (AMF/QSV/Vulkan) is
+/// `crate::rfi`.
 pub enum RangePlan {
     /// Last successful invalidation already covers this range. Re-arm the recovery
     /// anchor: the client re-asking means the previous anchor AU may itself have
@@ -1243,17 +1281,16 @@ pub enum RangePlan {
     Decline,
 }
 
-/// Range-RFI policy, extracted from both backends' `invalidate_ref_frames`.
-/// Step order is load-bearing:
+/// Range-RFI policy for `NvSession::invalidate_ref_frames`. Step order is load-bearing:
 ///
 /// 1. nonsense range (`first < 0 || first > last`) → [`RangePlan::Decline`];
 /// 2. covering-range dedup with the client's `last`, before the DPB window,
 ///    so a covered re-ask never touches the driver after leaving the DPB;
-/// 3. anchor check: a frame older than `first`, still in the DPB and not already
-///    invalidated must exist, else Decline;
+/// 3. anchor check: a frame older than `first`, still in the `dpb` short-term pictures
+///    and not already invalidated must exist, else Decline;
 /// 4. `last` becomes `next_ts - 1`: every frame encoded since the loss predicts
 ///    from it, so the client decoded all of them against a hole. Invalidating
-///    only the frames the client named left NVENC anchoring on one of these.
+///    only the frames the client named would leave NVENC anchoring on one of these.
 ///    A `first` at or past the head is a prediction desync → Decline.
 ///
 /// `next_ts` is `frame_idx`: the next timestamp to assign. `teardown()` clears
@@ -1264,6 +1301,7 @@ pub fn plan_range_recovery(
     last: i64,
     next_ts: i64,
     last_rfi_range: Option<(i64, i64)>,
+    dpb: u32,
 ) -> RangePlan {
     if first < 0 || first > last {
         return RangePlan::Decline;
@@ -1273,7 +1311,7 @@ pub fn plan_range_recovery(
             return RangePlan::Covered;
         }
     }
-    let oldest_in_dpb = (next_ts - RFI_DPB as i64).max(0);
+    let oldest_in_dpb = (next_ts - i64::from(dpb)).max(0);
     let newest_anchor = first - 1;
     let prior_covers =
         last_rfi_range.is_some_and(|(pf, pl)| pf <= oldest_in_dpb && pl >= newest_anchor);
@@ -1292,7 +1330,7 @@ mod range_policy_tests {
     use super::{plan_range_recovery, RangePlan, RFI_DPB};
 
     fn plan(first: i64, last: i64, next_ts: i64) -> RangePlan {
-        plan_range_recovery(first, last, next_ts, None)
+        plan_range_recovery(first, last, next_ts, None, RFI_DPB)
     }
 
     #[test]
@@ -1349,17 +1387,17 @@ mod range_policy_tests {
         // Exact cover and sub-range stay Covered, including across a keyframe
         // (`last_rfi_range` is not cleared on IDR).
         assert!(matches!(
-            plan_range_recovery(90, 95, 100, prior),
+            plan_range_recovery(90, 95, 100, prior, RFI_DPB),
             RangePlan::Covered
         ));
         assert!(matches!(
-            plan_range_recovery(92, 94, 100, prior),
+            plan_range_recovery(92, 94, 100, prior, RFI_DPB),
             RangePlan::Covered
         ));
         // A later loss re-invalidates from its own `first` to the head: the prior
         // anchor (96) survives, so recovery is still possible.
         assert!(matches!(
-            plan_range_recovery(97, 97, 98, prior),
+            plan_range_recovery(97, 97, 98, prior, RFI_DPB),
             RangePlan::Invalidate {
                 first: 97,
                 last: 97
@@ -1373,7 +1411,7 @@ mod range_policy_tests {
     fn covered_is_checked_before_the_dpb_window() {
         let prior = Some((10i64, 12i64));
         assert!(matches!(
-            plan_range_recovery(10, 12, 100, prior),
+            plan_range_recovery(10, 12, 100, prior, RFI_DPB),
             RangePlan::Covered
         ));
         // Same range with no prior invalidation is outside the window → Decline.
@@ -1401,12 +1439,12 @@ mod range_policy_tests {
         // Loss at 100 was repaired at head 103 (100..102 invalid, anchor 103).
         // The anchor is lost; the client reports it at head 105.
         assert!(matches!(
-            plan_range_recovery(103, 103, 105, Some((100, 102))),
+            plan_range_recovery(103, 103, 105, Some((100, 102)), RFI_DPB),
             RangePlan::Decline
         ));
         // With the anchor received and a later loss, 103 anchors the repair.
         assert!(matches!(
-            plan_range_recovery(104, 104, 106, Some((100, 102))),
+            plan_range_recovery(104, 104, 106, Some((100, 102)), RFI_DPB),
             RangePlan::Invalidate {
                 first: 104,
                 last: 105
@@ -1494,8 +1532,8 @@ pub fn session_wave_cycle(codec: Codec, height: u32, fps: u32) -> u32 {
 /// Shared `NV_ENC_INITIALIZE_PARAMS` (`preset` under ULL tuning, PTD, session dims/rate)
 /// pointing at `cfg`. The returned struct borrows `cfg` as a raw pointer; keep `cfg`
 /// alive across the NVENC call. Open and in-place reconfigure must present
-/// the same init params. `enable_async` is the Windows two-thread retrieve;
-/// Linux is sync-only (`enableEncodeAsync = 0`).
+/// the same init params. `enable_async` is Windows' async mode (completion
+/// events); Linux is sync-only (`enableEncodeAsync = 0`).
 #[allow(clippy::too_many_arguments)]
 pub fn build_init_params(
     codec_guid: nv::GUID,
@@ -1553,7 +1591,7 @@ pub fn apply_low_latency_config(cfg: &mut nv::NV_ENC_CONFIG, c: LowLatencyConfig
     // Shrink VBV with bitrate (NVENC validates it against the level ceiling),
     // but only when the GPU advertises custom-VBV — else keep the preset default.
     if c.custom_vbv {
-        // ~1-frame VBV; `PUNKTFUNK_VBV_FRAMES` scales it (parity with AMF/VAAPI/QSV).
+        // ~1-frame VBV; `PUNKTFUNK_VBV_FRAMES` scales it (parity with AMF and VAAPI).
         let vbv = ((c.bitrate as f64 / c.fps.max(1) as f64) * crate::vbv_frames_env())
             .clamp(1.0, u32::MAX as f64) as u32;
         cfg.rcParams.vbvBufferSize = vbv;
@@ -1591,9 +1629,9 @@ pub fn apply_low_latency_config(cfg: &mut nv::NV_ENC_CONFIG, c: LowLatencyConfig
     }
 
     // `encodeCodecConfig` is a C union: `hevcConfig` writes are HEVC-only.
-    // 4:4:4 (FREXT, chromaFormatIDC=3) composes with 10-bit. The codec test
-    // is load-bearing — without it this was `chroma_444 && full_chroma_input`
-    // and a non-HEVC 4:4:4 session skipped its own 10-bit arm (`if`/`else if`).
+    // 4:4:4 (FREXT, chromaFormatIDC=3) composes with 10-bit. The codec test is
+    // load-bearing: without it a non-HEVC 4:4:4 session would skip its own 10-bit
+    // arm (`if`/`else if`).
     let want_444 = c.chroma_444 && c.full_chroma_input;
     if want_444 && c.codec != Codec::H265 {
         tracing::warn!(

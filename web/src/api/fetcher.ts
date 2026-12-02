@@ -5,8 +5,11 @@
 //
 // Auth: requests are same-origin to `/api/...`; the browser sends only the session cookie
 // (the server-side proxy injects the management bearer token — the token never lives in the
-// browser). The auth middleware's 401 body means the session is gone → bounce to /login.
+// browser). The auth middleware's 401 body means the session is gone → bounce to /login; in a
+// person's console it means their console closed, which the shell shows instead.
 // Password-confirmed actions also use 401, but leave the valid session in place.
+
+import { announceClosed, closedBy, personBrowser } from "@/lib/person";
 
 /** A failed API call. `status` is the HTTP code; `data` is the parsed `ApiError` body if any. */
 export class ApiError extends Error {
@@ -25,9 +28,12 @@ const V1 = "/api/v1/";
 /** The profile whose seat the call being started belongs to; `null` is this box. */
 let seat: string | null = null;
 
-/** `/api/v1/x` as the box forwards it to a seat's own host; any other URL is the box's. */
+/**
+ * `/api/v1/x` as the box forwards it to a seat's own host; any other URL is the box's. A person's
+ * console has one host behind it, theirs, and the server picks it: their URLs stay as they are.
+ */
 export function seatUrl(url: string, id: string | null): string {
-	if (!id || !url.startsWith(V1)) return url;
+	if (!id || !url.startsWith(V1) || personBrowser()) return url;
 	return `${V1}profiles/${encodeURIComponent(id)}/proxy/${url.slice(V1.length)}`;
 }
 
@@ -61,7 +67,12 @@ export async function apiFetch<T>(
 
 	const text = await res.text();
 	const body = text ? safeJson(text) : undefined;
-	if (res.status === 401 && isSessionUnauthorized(body)) redirectToLogin();
+	if (res.status === 401 && personBrowser()) {
+		// A person's console never offers the operator's login; it says it closed.
+		const why = closedBy((body as { code?: unknown } | undefined)?.code);
+		if (why) announceClosed(why);
+	} else if (res.status === 401 && isSessionUnauthorized(body))
+		redirectToLogin();
 	if (!res.ok) throw new ApiError(res.status, body, res.statusText);
 	return body as T;
 }
@@ -79,11 +90,9 @@ function isSessionUnauthorized(body: unknown): boolean {
 /**
  * On lost session, send the user to the login screen, remembering where they were.
  *
- * Deferred by a beat rather than navigating inline. This runs inside whichever call noticed the
- * 401 — very often a background poll the user never asked for — and a synchronous
- * `location.href =` there tears the page down mid-render, taking any unsaved editing state with it
- * (the Displays page models exactly such a draft). Letting the current task finish first means the
- * caller's own error handling still runs, and a `beforeunload` guard can still speak up.
+ * Deferred to its own task, so the call that noticed the 401 (often a background poll) settles
+ * first. Setting `location.href` never unloads the page synchronously: it stays until the login
+ * page loads, and a `beforeunload` guard (the library entry editor's) can still speak up.
  *
  * Guarded so a burst of parallel 401s (every card on a page polling at once) schedules one
  * navigation, not one per request.

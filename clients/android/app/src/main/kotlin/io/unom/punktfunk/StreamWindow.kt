@@ -11,6 +11,7 @@ import android.os.HandlerThread
 import android.os.SystemClock
 import android.util.Log
 import android.view.Display
+import android.view.MotionEvent
 import android.view.View
 import android.view.WindowManager
 import androidx.core.view.WindowCompat
@@ -22,6 +23,17 @@ internal const val STREAM_UNBUFFERED_SOURCES = android.view.InputDevice.SOURCE_C
     android.view.InputDevice.SOURCE_CLASS_JOYSTICK or
     android.view.InputDevice.SOURCE_CLASS_TRACKBALL or
     android.view.InputDevice.SOURCE_CLASS_POSITION
+
+/**
+ * Below API 30 there is no request for [STREAM_UNBUFFERED_SOURCES]: a touch gesture leaves the
+ * vsync batch only when its down asks, from the window's touch dispatch. That covers fingers and
+ * mouse-button drags; hover, sticks and the captured mouse stay batched there.
+ */
+internal fun View.unbufferGesture(ev: MotionEvent) {
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R && ev.actionMasked == MotionEvent.ACTION_DOWN) {
+        requestUnbufferedDispatch(ev)
+    }
+}
 
 /** The display's modes at its current resolution, which is the one the user picked. */
 internal fun Display.sameResolutionModes(): List<Display.Mode> {
@@ -36,33 +48,43 @@ internal data class PanelMode(val id: Int, val width: Int, val height: Int, val 
 
 /**
  * The mode a [hz] stream of [size] pins: the panel's own size when the stream is exactly that and
- * [current] renders below it, else [current]'s size. At that size, the exact rate, else the
- * smallest integer multiple (120 for a 60 stream: judder-free 2:1 pulldown), else the highest.
+ * [current] renders below it, else [current]'s size. At that size, the rate within a hertz that
+ * is nearest (59.94 for a 59.94 stream on a table that also lists 60), else the smallest integer
+ * multiple (120 for a 60 stream: judder-free 2:1 pulldown), else the highest.
  */
 internal fun pickStreamMode(
     modes: List<PanelMode>,
     current: PanelMode,
-    hz: Int,
+    hz: Float,
     size: Pair<Int, Int>?,
 ): PanelMode? {
-    if (hz <= 0) return null
+    if (hz <= 0f) return null
     val own = current.width to current.height
     val panel = Resolutions.panelScreens(own, own, modes.map { it.width to it.height }).first
     val at = if (size == panel) panel else own
+    fun off(rate: Float, k: Int) = kotlin.math.abs(rate - hz * k)
+    // Rounded: 119.88 over 59.94 is 2, and a float division may land a hair under it.
     fun multiple(rate: Float): Int {
-        val k = (rate / hz).toInt()
-        return if (k >= 2 && kotlin.math.abs(rate - hz * k) < 1f) k else 0
+        val k = kotlin.math.round(rate / hz).toInt()
+        return if (k >= 2 && off(rate, k) < 1f) k else 0
     }
     return modes.filter { it.width to it.height == at }.minWithOrNull(
         compareBy(
             {
                 when {
-                    kotlin.math.abs(it.hz - hz) < 1f -> 0 // exact
-                    multiple(it.hz) > 0 -> 1 // integer multiple — prefer smallest
+                    off(it.hz, 1) < 1f -> 0 // the stream's rate — prefer nearest
+                    multiple(it.hz) > 0 -> 1 // integer multiple — prefer smallest, then nearest
                     else -> 2 // no relation — prefer highest
                 }
             },
-            { if (multiple(it.hz) > 0) it.hz else -it.hz },
+            {
+                val k = multiple(it.hz)
+                when {
+                    off(it.hz, 1) < 1f -> off(it.hz, 1)
+                    k > 0 -> k * 10f + off(it.hz, k)
+                    else -> -it.hz
+                }
+            },
         ),
     )
 }
@@ -75,7 +97,7 @@ private fun Display.Mode.row() = PanelMode(
 )
 
 /** [pickStreamMode] on this display. [size] is the stream's, or null to stay at the current size. */
-internal fun Display.streamModeFor(hz: Int, size: Pair<Int, Int>? = null): Display.Mode? {
+internal fun Display.streamModeFor(hz: Float, size: Pair<Int, Int>? = null): Display.Mode? {
     val id = pickStreamMode(supportedModes.map { it.row() }, mode.row(), hz, size)?.id ?: return null
     return supportedModes.firstOrNull { it.modeId == id }
 }
@@ -85,7 +107,7 @@ internal fun Display.streamModeFor(hz: Int, size: Pair<Int, Int>? = null): Displ
  * `refreshRate` reports a per-uid frame-rate override (games get 60 on Android 15+), not the
  * panel. `0` when unresolvable.
  */
-internal fun Display.streamPanelFps(hz: Int, size: Pair<Int, Int>? = null): Int =
+internal fun Display.streamPanelFps(hz: Float, size: Pair<Int, Int>? = null): Int =
     streamModeFor(hz, size)?.refreshRate?.let { kotlin.math.round(it).toInt() } ?: 0
 
 /**
@@ -98,8 +120,8 @@ internal fun Display.streamPanelFps(hz: Int, size: Pair<Int, Int>? = null): Int 
  * `DisposableEffect`, whose lifetime it shares exactly.
  *
  * Two entry points rather than one because the order is load-bearing: [attach] runs before the
- * session's input peripherals are built, [pinDisplay] after, and both sit where they always did.
- * Nothing here reads Compose state or writes any, which is what lets it be a plain class.
+ * session's input peripherals are built, [pinDisplay] after. Nothing here reads Compose state or
+ * writes any, which is what lets it be a plain class.
  */
 internal class StreamWindow(
     private val activity: MainActivity?,
@@ -108,8 +130,8 @@ internal class StreamWindow(
     private val composeView: View,
     private val lowLatencyMode: Boolean,
     private val isTv: Boolean,
-    /** The negotiated stream refresh (0 = unknown / older native lib). */
-    private val streamHz: Int,
+    /** The stream's exact rate in hertz, 59.94 where the host delivers that; 0 = unknown. */
+    private val streamHz: Float,
     /** The negotiated stream size, landscape; null when unknown. */
     private val streamSize: Pair<Int, Int>?,
 ) {
@@ -119,15 +141,14 @@ internal class StreamWindow(
         context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
 
     /**
-     * Wi-Fi locks held for the stream's duration — BOTH of them, unconditionally (Moonlight does
-     * the same). Without an effective lock, Wi-Fi power save batches downlink delivery into
-     * beacon-interval clumps: hundreds of ms of latency mush, sawtoothing bitrate, and periodic
-     * whole-frame loss when the AP's power-save buffer overflows (all observed live on a phone).
-     *  - FULL_LOW_LATENCY (API 29+) is the only lock that actually disables power save on modern
-     *    Android; it needs the app foreground + screen on, which a stream always is.
-     *  - FULL_HIGH_PERF covers older releases — it is deprecated AND a documented no-op on recent
-     *    Android, which is exactly why it can't be the only lock (a lesson learned: holding just
-     *    HIGH_PERF left power save fully active on Android 13+).
+     * Wi-Fi locks held for the stream's duration — BOTH of them, unconditionally. Without an
+     * effective lock, Wi-Fi power save batches downlink delivery into beacon-interval clumps:
+     * latency mush, sawtoothing bitrate, and whole-frame loss when the AP's power-save buffer
+     * overflows.
+     *  - FULL_LOW_LATENCY (API 29+) turns power save off and, where supported, the radio's
+     *    low-latency mode on. It needs the app foreground + screen on, which a stream always is.
+     *  - FULL_HIGH_PERF covers API 28 and, through API 33, keeps power save off when the
+     *    low-latency lock lapses (background, screen off). API 34 serves it as FULL_LOW_LATENCY.
      * Non-reference-counted: one explicit acquire/release each.
      */
     private val wifiLocks: List<WifiManager.WifiLock> = run {
@@ -218,9 +239,8 @@ internal class StreamWindow(
     /** Window state the stream wants from its first frame, before any peripheral exists. */
     fun attach() {
         window?.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        // acquire() ENFORCES the WAKE_LOCK permission (manifest) — and a failed acquire MUST be
-        // loud: a silent runCatching hid the missing permission for weeks (dumpsys wifi showed
-        // low_latency_active_time_ms=0 across every "locked" stream).
+        // acquire() ENFORCES the WAKE_LOCK permission (manifest), so a failed acquire MUST be
+        // loud: a silent runCatching would leave power save on with nothing in the log.
         wifiLocks.forEach { lock ->
             runCatching { lock.acquire() }.onFailure { e ->
                 Log.w("punktfunk", "WifiLock acquire failed — power save stays ON: $lock", e)
@@ -229,7 +249,7 @@ internal class StreamWindow(
         wifiHandler.post(pollWifiLink)
         // HDMI Auto Low-Latency Mode: ask the display to drop its post-processing (game mode) —
         // the biggest panel-side latency win on the TV boxes. No-op where ALLM isn't supported. API
-        // 30+. Part of the experimental low-latency stack.
+        // 30+. Only in low-latency mode.
         if (lowLatencyMode && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             window?.setPreferMinimalPostProcessing(true)
         }
@@ -271,7 +291,8 @@ internal class StreamWindow(
      * own size when the stream is that size ([pickStreamMode]). [detach] and leaving the foreground
      * drop the pin. The decoder's own `ANativeWindow_setFrameRate` hint still aligns vsync, but it is
      * advisory — some OEM refresh governors ignore it outright and would leave a 120 Hz session on a
-     * 60/90 Hz panel. TV boxes skip the pin: the native side actively drives the HDMI mode there.
+     * 60/90 Hz panel. TV boxes skip the pin: the native frame-rate vote drives the HDMI mode
+     * there (a non-seamless switch only in low-latency mode).
      *
      * Also takes pointer events off the vsync batch and votes the app's render rate up, both of
      * which the stream pays a frame of latency for otherwise.
@@ -291,12 +312,12 @@ internal class StreamWindow(
         }
         // Vote the app's RENDER rate up to the stream's (API 35+). The mode pin above governs the
         // panel, but the platform separately down-rates a quiet app's choreographer stream
-        // (frame-rate categories: a non-animating UI reads as "normal" = 60) — observed on-glass
-        // as 16.6 ms vsync callbacks on a 120 Hz panel, which would pace the presenter at half
-        // rate. The native side also subdivides onto the panel grid, so this vote is the belt to
-        // that braces. Reset to no-preference on the way out.
-        if (Build.VERSION.SDK_INT >= 35 && streamHz > 0) {
-            composeView.requestedFrameRate = streamHz.toFloat()
+        // (frame-rate categories: a non-animating UI reads as "normal" = 60) — 16.6 ms vsync
+        // callbacks on a 120 Hz panel would pace the presenter at half rate. The native side
+        // also subdivides onto the panel grid, so this vote is the belt to that braces. Reset to
+        // no-preference on the way out.
+        if (Build.VERSION.SDK_INT >= 35 && streamHz > 0f) {
+            composeView.requestedFrameRate = streamHz
         }
         displayManager?.registerDisplayListener(displayListener, null)
         logPanel("pinned")

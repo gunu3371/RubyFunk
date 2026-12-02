@@ -7,19 +7,35 @@ import AppKit
 import PunktfunkCore
 import PunktfunkShared
 
-/// One screen of a session on this Mac: the record the host is asked for, and the display it
-/// stands for.
-struct DisplayScreen {
+/// One screen of a session on this Mac: the record the host is asked for, the size it is shown at
+/// when smaller (zero for none), the display it stands for and that display's frame. Two equal
+/// plans ask the host for the same screens and cover the same glass.
+struct DisplayScreen: Equatable {
     let record: PunktfunkScreen
+    let view: PunktfunkScreenView
     let display: CGDirectDisplayID
+    let frame: CGRect
+
+    static func == (a: DisplayScreen, b: DisplayScreen) -> Bool {
+        let (r, s) = (a.record, b.record)
+        return (r.index, r.primary, r.width, r.height, r.refresh_hz)
+            == (s.index, s.primary, s.width, s.height, s.refresh_hz)
+            && (r.x, r.y, a.view.width, a.view.height, a.display, a.frame)
+            == (s.x, s.y, b.view.width, b.view.height, b.display, b.frame)
+    }
 }
 
 extension ScreenAsk {
-    /// A host screen per display of this Mac, screen 0 the main one at `mode`; none with one.
+    /// A host screen per display of this Mac, screen 0 the main one at `mode`, the others at the
+    /// render `scale` under the codec's per-axis ceiling; none with one.
     @MainActor
-    public static func ofThisMac(mode: (width: UInt32, height: UInt32, hz: UInt32)) -> ScreenAsk {
+    public static func ofThisMac(
+        mode: (width: UInt32, height: UInt32, hz: UInt32),
+        scale: (factor: Double, maxDimension: Int)
+    ) -> ScreenAsk {
         guard NSScreen.screens.count > 1, let main = NSScreen.main else { return .none }
-        return ScreenAsk(records: NSScreen.sessionScreens(first: main, mode: mode).map(\.record))
+        let planned = NSScreen.sessionScreens(first: main, mode: mode, scale: scale)
+        return ScreenAsk(records: planned.map(\.record), views: planned.map(\.view))
     }
 }
 
@@ -31,30 +47,40 @@ extension NSScreen {
     }
 
     /// The session's screens on this Mac: `first` at `mode`, then each other display at its panel
-    /// pixels and top refresh, at most `PUNKTFUNK_SCREENS_MAX` in all.
+    /// pixels and top refresh, at most `PUNKTFUNK_SCREENS_MAX` in all. Above 1x a further display
+    /// asks for its panel × `scale` and is shown at its panel (`RenderScale.screenAsk`).
     @MainActor
     static func sessionScreens(
-        first: NSScreen, mode: (width: UInt32, height: UInt32, hz: UInt32)
+        first: NSScreen, mode: (width: UInt32, height: UInt32, hz: UInt32),
+        scale: (factor: Double, maxDimension: Int)
     ) -> [DisplayScreen] {
         guard let firstID = first.displayID else { return [] }
         let primary = NSScreen.screens.first?.displayID
         var head = PunktfunkScreen()
         (head.width, head.height, head.refresh_hz) = (mode.width, mode.height, mode.hz)
         head.primary = firstID == primary ? 1 : 0
-        var out = [DisplayScreen(record: head, display: firstID)]
+        var out = [DisplayScreen(
+            record: head, view: PunktfunkScreenView(), display: firstID, frame: first.frame)]
         for screen in NSScreen.screens {
             guard out.count < Int(PUNKTFUNK_SCREENS_MAX), let id = screen.displayID, id != firstID
             else { continue }
             let panel = screen.panelPixelSize
+            let ask = RenderScale.screenAsk(
+                baseWidth: panel.width, baseHeight: panel.height, scale: scale.factor,
+                maxDimension: scale.maxDimension)
             let at = offset(
-                of: screen.frame, size: panel, from: first.frame, mode: (mode.width, mode.height))
+                of: screen.frame, size: (Int(ask.mode.width), Int(ask.mode.height)),
+                from: first.frame, mode: (mode.width, mode.height))
             var r = PunktfunkScreen()
             r.index = UInt8(out.count)
-            (r.width, r.height) = (UInt32(panel.width), UInt32(panel.height))
+            r.width = ask.mode.width
+            r.height = ask.mode.height
             r.refresh_hz = UInt32(max(screen.maximumFramesPerSecond, 1))
             (r.x, r.y) = at
             r.primary = id == primary ? 1 : 0
-            out.append(DisplayScreen(record: r, display: id))
+            let view = PunktfunkScreenView(
+                width: ask.view?.width ?? 0, height: ask.view?.height ?? 0)
+            out.append(DisplayScreen(record: r, view: view, display: id, frame: screen.frame))
         }
         return out
     }
@@ -84,8 +110,8 @@ extension NSScreen {
     /// The PANEL's pixels, which are not the framebuffer's. A scaled mode ("More Space") renders
     /// into a buffer LARGER than the panel and the window server shrinks it, so
     /// `frame × backingScaleFactor` reads 3420×2224 on a 2560×1664 MacBook Air — a mode the host
-    /// would really drive, at a third more pixels than the screen can show. The mode list carries
-    /// the panel size on the modes IOKit marks native.
+    /// would really drive, at a third more pixels per axis than the screen can show. The mode
+    /// list carries the panel size on the modes IOKit marks native.
     ///
     /// Falls back to the framebuffer for a display that publishes no native mode at all (Sidecar,
     /// screen sharing, some virtual outputs), which is the best guess available there.
@@ -118,6 +144,58 @@ extension NSScreen {
         return SafeDisplay.mode(
             nativeWidth: panel.width, nativeHeight: panel.height,
             topInsetPoints: top, scale: panelScale)
+    }
+
+    /// `NSScreen.pictureSizeMM` for a stream of `mode` on this screen. In `fullscreen` the
+    /// picture covers the area `FullscreenController` takes: the whole panel when it shows
+    /// bigger there, else the part below the housing. Otherwise it covers `window`'s content;
+    /// none is unknown. Under `matchWindow` the window's size never counts.
+    public func pictureSizeMM(
+        mode: (width: UInt32, height: UInt32), fit: VideoFit, fullscreen: Bool, matchWindow: Bool,
+        window: NSWindow?
+    ) -> (width: UInt16, height: UInt16) {
+        guard let id = displayID else { return (0, 0) }
+        let (panel, safe) = (panelPixelSize, notchSafePixelSize)
+        let covered: (width: Int, height: Int)
+        if matchWindow {
+            covered = panel
+        } else if fullscreen {
+            let content = (Int(mode.width), Int(mode.height))
+            covered = SafeDisplay.coversHousing(content: content, panel: panel, safe: safe) ? panel : safe
+        } else if let size = window?.contentView?.bounds.size {
+            covered = (Int(size.width * panelScale), Int(size.height * panelScale))
+        } else {
+            return (0, 0)
+        }
+        return Self.pictureSizeMM(
+            mode: mode, covered: covered, fit: fit, panel: panel,
+            mm: CGDisplayScreenSize(id), points: CGDisplayBounds(id).size, matchWindow: matchWindow)
+    }
+
+    /// The size `mode` has on the glass in millimetres once `fit` shows it over `covered`
+    /// pixels of a panel `panel` pixels and `mm` across. Under `matchWindow` the mode follows
+    /// the window while the host keeps one size, so it is the whole panel. `(0, 0)` is
+    /// unknown: a display with no real size (0 mm, the 72-DPI guess macOS makes from `points`
+    /// for a display without EDID, or exactly 160×90 mm, the aspect ratio many TVs write as
+    /// their size), or a panel outside 40…1000 PPI.
+    static func pictureSizeMM(
+        mode: (width: UInt32, height: UInt32), covered: (width: Int, height: Int), fit: VideoFit,
+        panel: (width: Int, height: Int), mm: CGSize, points: CGSize, matchWindow: Bool
+    ) -> (width: UInt16, height: UInt16) {
+        let guessed = abs(mm.width - points.width * 25.4 / 72) < 0.5
+            && abs(mm.height - points.height * 25.4 / 72) < 0.5
+        let sides = (min(mm.width, mm.height), max(mm.width, mm.height))
+        let aspectOnly = abs(sides.0 - 90) < 0.5 && abs(sides.1 - 160) < 0.5
+        let ppi = (Double(panel.width) * 25.4 / mm.width, Double(panel.height) * 25.4 / mm.height)
+        guard !guessed, !aspectOnly, (40...1000).contains(ppi.0), (40...1000).contains(ppi.1)
+        else { return (0, 0) }
+        let side = { (mm: Double) in UInt16(clamping: Int(mm.rounded())) }
+        if matchWindow { return (side(mm.width), side(mm.height)) }
+        let shown = fit.place(view: covered, frame: (Int(mode.width), Int(mode.height)))
+        guard !shown.isEmpty else { return (0, 0) }
+        return (
+            side(Double(mode.width) * shown.scaleX * mm.width / Double(panel.width)),
+            side(Double(mode.height) * shown.scaleY * mm.height / Double(panel.height)))
     }
 }
 #endif

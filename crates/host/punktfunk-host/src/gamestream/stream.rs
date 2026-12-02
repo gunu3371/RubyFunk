@@ -1,9 +1,9 @@
 //! GameStream video data plane.
 //!
 //! On RTSP PLAY the client pings [`VIDEO_PORT`]; we learn that UDP endpoint and run
-//! capture → encode → [`VideoPacketizer`] → UDP. Source is portal PipeWire
-//! (`PUNKTFUNK_VIDEO_SOURCE=portal`), a compositor virtual output (`virtual`), or
-//! a synthetic test pattern (default).
+//! capture → encode → [`VideoPacketizer`] → UDP. Source is a compositor virtual output
+//! (`PUNKTFUNK_VIDEO_SOURCE=virtual`, the default), portal PipeWire (`portal`), or a
+//! synthetic test pattern (any other value).
 //!
 //! Runs on its own native thread. Encode, FEC packetize, and paced send are
 //! separate threads joined by depth-2 queues. Game lifetime:
@@ -48,13 +48,19 @@ pub struct StreamConfig {
     /// TV decoders wedge on multi-slice AUs they did not request. Absent ⇒ 1.
     pub slices: u32,
     /// Client echoed `SS_ENC_VIDEO`; shards are AES-128-GCM-sealed under the `/launch` rikey.
-    /// Only true when the host advertised the bit (`gs_video_encryption_offered`).
+    /// Only true when the host advertised the bit (`rtsp::gs_encryption_offer`).
     pub encrypt_video: bool,
     /// The range the client's `encoderCscMode` asked for, one bit for SDR and HDR alike.
     pub studio_asked: crate::session_plan::StudioAsk,
     /// The encode resolution ANNOUNCE negotiated against. Every capture and encoder open of the
     /// session uses it, so an Encoder-row change applies at the next session.
     pub encoder: Arc<encode::Resolved>,
+    /// The device's screen is a host monitor. The stream thread sets it once from the paired
+    /// certificate's pick; ANNOUNCE knows no device and leaves it `false`.
+    pub mirrored: bool,
+    /// The native session whose display this stream shares, set at PLAY. Its picture is fitted
+    /// into this config's size.
+    pub joined: Option<super::GsJoin>,
 }
 
 /// The negotiated values without the resolution's probe cells, for the log lines.
@@ -73,14 +79,15 @@ impl std::fmt::Debug for StreamConfig {
             .field("slices", &self.slices)
             .field("encrypt_video", &self.encrypt_video)
             .field("studio_asked", &self.studio_asked)
+            .field("joined", &self.joined.as_ref().map(|(mode, _)| mode))
             .finish_non_exhaustive()
     }
 }
 
-/// Pooled capturer plus the three reuse keys: HDR-ness, metadata-cursor mode (both fixed at
-/// PipeWire negotiation), and the `capture_monitor` pin (`None` = portal's pick). A mismatch
-/// needs a fresh screencast session. The pin is live — without it a reconnect keeps the
-/// previous screen (`design/per-monitor-portal-capture.md`).
+/// Pooled capturer plus the four reuse keys: HDR-ness, metadata-cursor mode (both fixed at
+/// PipeWire negotiation), full range, and the monitor the device streams (`None` = portal's
+/// pick). A mismatch needs a fresh screencast session. The monitor is live — without it a
+/// reconnect keeps the previous screen (`design/per-monitor-portal-capture.md`).
 pub type PooledCapturer = (Box<dyn Capturer>, bool, bool, bool, Option<String>);
 
 /// Slot for the persistent screen capturer, shared with the control plane and reused across
@@ -108,18 +115,21 @@ pub struct GameLifetime {
     pub on_game_exit: super::OnSessionLost,
 }
 
-/// The registry handles this session's loop keeps current: what `GET /status` and the
-/// console's cards read while it streams. Snapshotting them at launch would freeze the
-/// bitrate at the client's ask and leave the capture card empty.
+/// The handles this session's loop keeps current: what `GET /status` and the console's cards
+/// read while it streams, and the source's poke for the control thread. Snapshotting them at
+/// launch would freeze the bitrate at the client's ask and leave the capture card empty.
 struct LiveTelemetry {
     bitrate_kbps: Arc<std::sync::atomic::AtomicU32>,
     capture_health: Arc<std::sync::Mutex<Option<pf_capture::CaptureHealth>>>,
+    /// [`super::GsState::video_poke`], set from every source the loop runs.
+    poke: super::VideoPoke,
 }
 
 /// Spawn the video stream thread (idempotent via `running`). Stops when `running` clears.
-/// `force_idr` is set by the control stream on a client recovery request; `video_cap` holds
-/// the persistent capturer the thread borrows for the stream's duration. The thread is
-/// tracked on `media`, for `/resume` and the next PLAY to wait on.
+/// `force_idr` is set by the control stream on a client recovery request, and `video_poke`
+/// ends the loop's wait for it; `video_cap` holds the persistent capturer the thread borrows
+/// for the stream's duration. The thread is tracked on `media`, for `/resume` and the next
+/// `/launch` to wait on.
 #[allow(clippy::too_many_arguments)]
 pub fn start(
     cfg: StreamConfig,
@@ -129,6 +139,7 @@ pub fn start(
     rfi_range: RfiSlot,
     loss: Arc<super::GsLossStats>,
     video_hdr: super::VideoHdr,
+    video_poke: super::VideoPoke,
     // Session rikey, only when `cfg.encrypt_video`. Not a `StreamConfig` field: that
     // struct is `Debug`-logged at stream start.
     gcm_key: Option<[u8; 16]>,
@@ -187,6 +198,7 @@ pub fn start(
             let live = LiveTelemetry {
                 bitrate_kbps: Arc::new(std::sync::atomic::AtomicU32::new(cfg.bitrate_kbps)),
                 capture_health: Arc::new(std::sync::Mutex::new(None)),
+                poke: video_poke,
             };
             // The control loop bumps these without a session handle, so they are cleared
             // here rather than made fresh: the summary must not carry the last session's input.
@@ -212,7 +224,7 @@ pub fn start(
                     // (`session_status::publish_gamestream_game`).
                     game: None,
                     capture_health: live.capture_health.clone(),
-                    join: false,
+                    join: cfg.joined.is_some(),
                     controls: crate::session_status::SessionControls {
                         fingerprint: life.fingerprint.clone(),
                         ..crate::session_status::SessionControls::open()
@@ -263,6 +275,7 @@ pub fn start(
             drop(live_session);
             running.store(false, Ordering::SeqCst);
             *video_hdr.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            *live.poke.lock().unwrap_or_else(|e| e.into_inner()) = None;
             drop(stream_marker);
             crate::events::emit(crate::events::EventKind::ClientDisconnected {
                 client: event_client,
@@ -277,7 +290,7 @@ pub fn start(
 
 #[allow(clippy::too_many_arguments)]
 fn run(
-    cfg: StreamConfig,
+    mut cfg: StreamConfig,
     app: Option<&super::apps::AppEntry>,
     running: &Arc<AtomicBool>,
     // Set by `DELETE /session/{id}`: this one session, not the whole host.
@@ -320,6 +333,14 @@ fn run(
     );
     tracing::info!(%client, "video: client endpoint learned");
     let client_label = client.ip().to_string();
+    // The Moonlight cert names the device whose screen this stream opens.
+    let device = life
+        .fingerprint
+        .as_deref()
+        .and_then(|h| <[u8; 32] as hex::FromHex>::from_hex(h).ok());
+    // Decided once: every plan of this stream, and the pooled capturer's key, read this pick.
+    let screen = crate::vdisplay::resolve_screen(device, None);
+    cfg.mirrored = crate::vdisplay::mirrors(&screen.target);
 
     // Not pooled: a reconnect at a different resolution needs a freshly-sized output.
     if pf_host_config::config().video_source.as_deref() == Some("virtual") {
@@ -331,13 +352,25 @@ fn run(
             plane: crate::events::Plane::Gamestream,
             preset: None,
             profile: None,
-            pad: punktfunk_core::config::GamepadPref::Xbox360,
-            pad_slots: None,
+            pads: crate::session_launch::Pads::Session {
+                kind: punktfunk_core::config::GamepadPref::Xbox360,
+                roster: None,
+                device: None,
+            },
+            screen: Some(hermir::Size {
+                width: cfg.width,
+                height: cfg.height,
+            }),
         };
-        // The entry's own `apps.json` prep, then its library entry's. `PF_APP_TITLE` and the
-        // `PF_STREAM_*` names the native plane's prep env and the marker file use.
+        // The entry's own `apps.json` prep, then its library entry's when that entry is what
+        // launches: a hidden title's steps don't run. `PF_APP_TITLE` and the `PF_STREAM_*`
+        // names the native plane's prep env and the marker file use.
         let mut prep_cmds = app.map(|a| a.prep.clone()).unwrap_or_default();
-        if let Some(lib_id) = app.and_then(|a| a.library_id.as_deref()) {
+        let launched = target.as_ref().and_then(|t| t.game.id.as_deref());
+        if let Some(lib_id) = app
+            .and_then(|a| a.library_id.as_deref())
+            .filter(|id| launched == Some(*id))
+        {
             prep_cmds.extend(crate::library::prep_for(lib_id));
         }
         let mut prep_env = vec![(
@@ -359,8 +392,8 @@ fn run(
         });
         // The title's files never arrived: Moonlight has no notice channel, so stream without it.
         let target = match declined {
-            Some(sentence) => {
-                tracing::warn!(reason = %sentence, "streaming without the launched title");
+            Some(refusal) => {
+                tracing::warn!(reason = %refusal.message, "streaming without the launched title");
                 None
             }
             None => target,
@@ -374,24 +407,37 @@ fn run(
             #[cfg(target_os = "linux")]
             seat,
             #[cfg(target_os = "linux")]
+            compositor_pid,
+            #[cfg(target_os = "linux")]
             lease,
-        } = open_gs_virtual_source(&cfg, app, target.as_ref(), &life.quit, true)?;
+        } = open_gs_virtual_source(&cfg, app, target.as_ref(), life, true, device)?;
         // Only Linux `launch_is_nested` reads them; gamescope does not exist on Windows.
         #[cfg(not(target_os = "linux"))]
         let _ = (&gamescope_route, nested_launch_started);
         // GameStream holds a real display; without this, Windows `admit` budgets cannot see it.
-        // `None` identity is the anonymous slot. Dropped at the end of `run`.
+        // `None` identity is the anonymous slot. A joiner's row is the owner's display at the
+        // owner's mode. Dropped at the end of `run`.
+        let (row_mode, row_display) = match &cfg.joined {
+            Some((mode, display)) => (*mode, display.clone()),
+            None => (
+                (cfg.width, cfg.height, cfg.fps),
+                crate::vdisplay::admission::LiveDisplay {
+                    compositor: Some(compositor),
+                    route: gamescope_route.clone(),
+                    isolation: None,
+                    audio_sink: Default::default(),
+                    hdr: cfg.hdr,
+                    format: crate::vdisplay::admission::shares_capture(Some(compositor))
+                        .then(|| sample_format(&cfg)),
+                },
+            ),
+        };
         let _admission_guard = crate::vdisplay::admission::register(
             None,
-            (cfg.width, cfg.height, cfg.fps),
+            row_mode,
             life.preempted.clone(),
             "gamestream".to_string(),
-            crate::vdisplay::admission::LiveDisplay {
-                compositor: Some(compositor),
-                route: gamescope_route.clone(),
-                isolation: None,
-                audio_sink: Default::default(),
-            },
+            row_display,
             None,
         );
         tracing::info!(
@@ -414,7 +460,12 @@ fn run(
                     gamescope_route.as_ref(),
                 ) && nested_launch_started,
                 seat: seat.as_deref(),
+                place: crate::library::Place::Stream,
+                compositor_pid,
+                joined: cfg.joined.is_some(),
             },
+            #[cfg(windows)]
+            &crate::library::View::here(),
         );
 
         // Exit ends the session; session end can end the game only if asked, and a drop waits
@@ -422,7 +473,14 @@ fn run(
         let _game_life = target.as_ref().map(|t| {
             let on_game_exit = life.on_game_exit.clone();
             let lifecycle = lifecycle.clone();
-            let on_exit = crate::session_launch::end_on_game_exit(move || {
+            // The box session the game lands in; one in its own gamescope spawn has none.
+            #[cfg(target_os = "linux")]
+            let box_session =
+                (!crate::vdisplay::launch_is_nested(compositor, gamescope_route.as_ref()))
+                    .then(crate::vdisplay::mark_session);
+            #[cfg(not(target_os = "linux"))]
+            let box_session = None;
+            let on_exit = crate::session_launch::end_on_game_exit(box_session, move || {
                 tracing::info!("the launched game exited — ending the session");
                 lifecycle.end(crate::events::SessionEndReason::GameExited);
                 // Skip keep-alive linger so the next `/launch` starts clean.
@@ -495,7 +553,15 @@ fn run(
                     anyhow::bail!("no output to re-attach to");
                 }
             }
-            let s = open_gs_virtual_source(&cfg, app, target.as_ref(), &life.quit, false)?;
+            let s = open_gs_virtual_source(&cfg, app, target.as_ref(), life, false, device)?;
+            // A native client joining this display next finds it where it moved.
+            crate::vdisplay::admission::publish_display(
+                &life.preempted,
+                s.compositor,
+                s.route.clone(),
+                cfg.hdr,
+                sample_format(&cfg),
+            );
             let blend = gs_cursor_blend(s.compositor, s.route.as_ref(), &cfg);
             #[cfg(target_os = "linux")]
             {
@@ -523,7 +589,7 @@ fn run(
         );
     }
 
-    // Reuse gated on HDR + cursor mode + pin. Depth is a PipeWire-negotiation property;
+    // Reuse gated on HDR + cursor mode + range + pin. Depth is a PipeWire-negotiation property;
     // mismatch needs a fresh session. The pointer follows the compositor that is up now.
     #[cfg(target_os = "linux")]
     let metadata_cursor =
@@ -533,9 +599,9 @@ fn run(
         };
     #[cfg(not(target_os = "linux"))]
     let metadata_cursor = blend_capable_metadata_cursor(&cfg);
-    // Host-wide pin: without this, Moonlight gets whichever head the portal hands back.
+    // The device's monitor: without it, Moonlight gets whichever head the portal hands back.
     #[cfg(target_os = "linux")]
-    let pinned = crate::vdisplay::capture_monitor();
+    let pinned = screen.target.into_monitor();
     #[cfg(not(target_os = "linux"))]
     let pinned: Option<String> = None;
     // The range the encoder signals, which a mirror's YUV converts must write.
@@ -670,6 +736,7 @@ fn open_gs_mirror_source(
             width: cfg.width,
             height: cfg.height,
             refresh_hz: cfg.fps,
+            refresh_mhz: 0,
         })
         .context("start mirroring the pinned monitor")?;
     let plan = gs_session_plan(cfg, metadata_cursor);
@@ -679,12 +746,13 @@ fn open_gs_mirror_source(
             output: plan.output_format(&cfg.encoder),
             codec: Some(plan.codec),
             encoder: cfg.encoder.clone(),
-            capture: crate::session_plan::CaptureBackend::resolve(),
+            capture: plan.capture,
             kwin: compositor == crate::vdisplay::Compositor::Kwin,
             gamescope: compositor == crate::vdisplay::Compositor::Gamescope,
             stream_hz: cfg.fps,
             screen: 0,
             gamescope_cursor: false,
+            mirrored: plan.mirrored,
         },
     )
     .context("attach a capturer to the mirrored monitor")
@@ -695,7 +763,7 @@ fn open_gs_mirror_source(
 fn resolve_gs_app(app: Option<&super::apps::AppEntry>) -> Option<crate::library::LaunchTarget> {
     let app = app?;
     if let Some(id) = app.library_id.as_deref() {
-        match crate::library::resolve_launch(id) {
+        match crate::library::resolve_launch(&crate::library::View::here(), id) {
             Some(t) => return Some(t),
             None => tracing::warn!(
                 launch_id = id,
@@ -777,25 +845,39 @@ struct GsSource {
     /// The gamescope seat a launch that did not nest goes to. `None` off a gamescope spawn.
     #[cfg(target_os = "linux")]
     seat: Option<String>,
+    /// That gamescope's process. `None` off a gamescope spawn.
+    #[cfg(target_os = "linux")]
+    compositor_pid: Option<u32>,
     /// The output, for a re-attach after a capture loss that leaves it up. `None` for a portal fd.
     #[cfg(target_os = "linux")]
     lease: Option<crate::capture::OutputLease>,
 }
 
-/// Virtual-display source at the client's mode. The app's own `compositor` wins; otherwise the
-/// native plane's [`crate::compositor_route::resolve_compositor`] picks, pin included. Only a
-/// connect (`revive`) may revive a session. Re-run on mid-stream capture loss to follow a
-/// Desktop↔Game switch. Does not launch the app — a rebuild must not re-spawn it. The capturer
-/// owns the output keepalive; the factory is dropped here.
+/// Virtual-display source at the client's mode, or the monitor `device` streams. A joiner
+/// shares the owner's display where the owner's row says it runs now, on its compositor and
+/// route, at its mode. Else the app's own `compositor` wins; otherwise the native plane's
+/// [`crate::compositor_route::resolve_compositor`] picks, pin included. Only a connect
+/// (`revive`) may revive a session. Re-run on mid-stream capture loss to follow a Desktop↔Game
+/// switch. Does not launch the app — a rebuild must not re-spawn it. The capturer owns the
+/// output keepalive; the factory is dropped here.
 fn open_gs_virtual_source(
     cfg: &StreamConfig,
     app: Option<&super::apps::AppEntry>,
     // Resolved once by the caller so a rebuild cannot re-resolve to something different.
     launch: Option<&crate::library::LaunchTarget>,
-    quit: &Arc<AtomicBool>,
+    life: &GameLifetime,
     revive: bool,
+    device: Option<[u8; 32]>,
 ) -> Result<GsSource> {
-    let (compositor, gamescope_route) = if let Some(c) = app.and_then(|a| a.compositor) {
+    // The owner moves on a Desktop↔Game switch; once it is gone, the display joined at launch.
+    let joined = (cfg.joined.as_ref()).map(|at_launch| {
+        crate::vdisplay::admission::join_target(&life.preempted)
+            .unwrap_or_else(|| at_launch.clone())
+    });
+    let owner = (joined.as_ref()).and_then(|(_, d)| Some((d.compositor?, d.route.clone())));
+    let (compositor, gamescope_route) = if let Some(owner) = owner {
+        owner
+    } else if let Some(c) = app.and_then(|a| a.compositor) {
         // Still resolve a route, or `create` falls through to a bare spawn on a managed box.
         let r = crate::vdisplay::resolve_gamescope_route(c, false);
         (c, r)
@@ -811,38 +893,49 @@ fn open_gs_virtual_source(
             revive,
         )?
     };
-    let mut vd = crate::vdisplay::open(compositor).context("open virtual display")?;
+    let mut vd =
+        crate::vdisplay::open_for(compositor, device, None).context("open virtual display")?;
     vd.set_hw_cursor(host_composites_metadata_cursor(compositor, cfg));
     // gamescope takes its HDR flags and display-reuse key from this. An HDR plan captures PQ
-    // only, so without it an SDR gamescope streams SDR inside a PQ container.
-    vd.set_hdr(cfg.hdr);
+    // only, so without it an SDR gamescope streams SDR inside a PQ container. A joiner asks
+    // for the display as its owner lit it, which may stream SDR.
+    vd.set_hdr(joined.as_ref().map_or(cfg.hdr, |(_, d)| d.hdr));
     // Per-session, not a process-global env: concurrent sessions must not stomp launch targets.
     vd.set_launch_command(launch.and_then(|t| t.command.clone()));
     // Same reason: a process env let either plane retarget the other's `create`.
     vd.set_gamescope_route(gamescope_route.clone());
+    vd.set_join_live(cfg.joined.is_some());
     // Register an unread stop flag so a later session can preempt (3 s grace, then force).
     // Anonymous slot 0 — only another slot-0 connect preempts it.
     let _idd_setup_guard = crate::windows::idd::setup_guard(
-        crate::session_plan::CaptureBackend::resolve(),
+        gs_session_plan(cfg, false).capture,
         None,
         (cfg.width, cfg.height),
         &std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
     )?;
+    let (width, height, refresh_hz) = joined
+        .as_ref()
+        .map_or((cfg.width, cfg.height, cfg.fps), |(m, _)| *m);
     let vout = crate::vdisplay::registry::acquire(
         &mut vd,
         punktfunk_core::Mode {
-            width: cfg.width,
-            height: cfg.height,
-            refresh_hz: cfg.fps,
+            width,
+            height,
+            refresh_hz,
+            refresh_mhz: 0,
         },
         // Quit App / management stop / game exit skip linger; only a real drop lingers.
-        quit.clone(),
+        life.quit.clone(),
         None,
     )
     .context("create virtual output at client resolution")?;
     let nested_launch_started = vd.nested_launch_started();
     #[cfg(target_os = "linux")]
     let seat = vout.seat.clone();
+    #[cfg(target_os = "linux")]
+    let compositor_pid = vout
+        .pool_gen
+        .and_then(crate::vdisplay::registry::compositor_pid_for);
     #[cfg(target_os = "linux")]
     let lease = crate::capture::OutputLease::of(&vout);
     let capturer = gs_capture_output(vout, cfg, compositor, gamescope_route.as_ref())?;
@@ -853,6 +946,8 @@ fn open_gs_virtual_source(
         nested_launch_started,
         #[cfg(target_os = "linux")]
         seat,
+        #[cfg(target_os = "linux")]
+        compositor_pid,
         #[cfg(target_os = "linux")]
         lease,
     })
@@ -874,12 +969,15 @@ fn gs_capture_output(
             output: plan.output_format(&cfg.encoder),
             codec: Some(plan.codec),
             encoder: cfg.encoder.clone(),
-            capture: crate::session_plan::CaptureBackend::resolve(),
+            capture: plan.capture,
             kwin: compositor == crate::vdisplay::Compositor::Kwin,
             gamescope,
             stream_hz: cfg.fps,
             screen: 0,
             gamescope_cursor: crate::session_plan::gamescope_cursor_for(gamescope, route),
+            mirrored: plan.mirrored,
+            #[cfg(target_os = "macos")]
+            framing: None,
         },
     )
     .context("capture virtual output")?;
@@ -889,10 +987,29 @@ fn gs_capture_output(
     Ok(capturer)
 }
 
+/// The samples `cfg` streams: what a capture it shares must deliver, and what its own hands
+/// a joiner.
+pub(super) fn sample_format(cfg: &StreamConfig) -> crate::vdisplay::admission::SampleFormat {
+    let bit_depth = if cfg.hdr { 10 } else { 8 };
+    crate::vdisplay::admission::SampleFormat {
+        bit_depth,
+        chroma_444: cfg.chroma.is_444(),
+        full_range: crate::session_plan::full_range_for(
+            &cfg.encoder,
+            cfg.studio_asked,
+            cfg.codec,
+            cfg.hdr,
+            bit_depth,
+        ),
+        hdr: cfg.hdr,
+    }
+}
+
 /// Shared [`SessionPlan`](crate::session_plan::SessionPlan) at this plane's shape: 4:2:0 unless
 /// PyroWave negotiated 4:4:4 (stock Moonlight cannot decode it), depth 10 only with HDR, no
-/// cursor-forward (GameStream has no client cursor channel), and exactly the slices the client
-/// asked for: a TV decoder wedges on more.
+/// cursor-forward (GameStream has no client cursor channel), exactly the slices the client asked
+/// for (a TV decoder wedges on more), and the device's screen ([`StreamConfig::mirrored`]). A
+/// joined display is fitted into the client's size: Moonlight cannot be told another mode.
 fn gs_session_plan(cfg: &StreamConfig, cursor_blend: bool) -> crate::session_plan::SessionPlan {
     let mut plan = crate::session_plan::SessionPlan::resolve(
         &cfg.encoder,
@@ -903,14 +1020,26 @@ fn gs_session_plan(cfg: &StreamConfig, cursor_blend: bool) -> crate::session_pla
         cursor_blend,
         false,
         cfg.slices,
-    );
+    )
+    .mirroring(cfg.mirrored);
     plan.studio_asked = cfg.studio_asked;
-    plan
+    if cfg.joined.is_none() {
+        return plan;
+    }
+    plan.sharing_live_display()
 }
 
-/// [`open_session_encoder`] for `frame` at the client's negotiated size, rate and depth, on the
-/// session's resolution. An IDD-push source gets the driver's encoder, which then owes access
-/// units through `ready_aus`; its wire domain continues at `wire_seq_base` (the loop's `au_seq`).
+/// What a GameStream encoder frames for: a joined display or a mirrored head fits into the
+/// client's size.
+fn gs_framing(cfg: &StreamConfig) -> Option<(punktfunk_core::video_fit::VideoFit, (u32, u32))> {
+    let fit = punktfunk_core::video_fit::VideoFit::Fit;
+    (cfg.joined.is_some() || cfg.mirrored).then_some((fit, (cfg.width, cfg.height)))
+}
+
+/// [`open_session_encoder`] for `frame`, framed as [`gs_framing`] says, at the client's rate
+/// and depth, on the session's resolution. An IDD-push source gets the driver's encoder, which
+/// then owes access units through `ready_aus`; its wire domain continues at `wire_seq_base`
+/// (the loop's `au_seq`).
 fn gs_open_encoder(
     plan: &crate::session_plan::SessionPlan,
     capturer: &dyn Capturer,
@@ -924,9 +1053,9 @@ fn gs_open_encoder(
         plan,
         capturer,
         frame,
-        (cfg.width, cfg.height),
+        gs_framing(cfg),
         cfg.fps,
-        |_, _| enc_bps,
+        |_| enc_bps,
         gs_bit_depth(frame.format),
         None,
         wire_seq_base,
@@ -952,43 +1081,51 @@ type PacketBatch = Vec<Vec<u8>>;
 /// host-processing clock starts ([`GsLoop::poll_aus`]).
 type AuBatch = Vec<(Vec<u8>, FrameType, u32, Instant)>;
 
-/// Send `pkts` with as few syscalls as possible (`sendmmsg`, up to 64 per call). The socket is
-/// connected, so no per-message address. Returns an error on the first send failure.
+/// What a [`sendmmsg_all`] call fills on the send thread, kept so a pacer group allocates
+/// nothing: the message headers on Linux, the USO coalescing buffer on Windows.
 #[cfg(target_os = "linux")]
-fn sendmmsg_all(sock: &UdpSocket, pkts: &[Vec<u8>]) -> std::io::Result<()> {
+type SendScratch = (Vec<libc::iovec>, Vec<libc::mmsghdr>);
+#[cfg(not(target_os = "linux"))]
+type SendScratch = Vec<u8>;
+
+/// Send `pkts` with as few syscalls as possible (`sendmmsg`, up to 64 per call). The socket is
+/// connected, so no per-message address. The headers are built in `scratch`; stale pointers in
+/// it are cleared before each chunk. Returns an error on the first send failure.
+#[cfg(target_os = "linux")]
+fn sendmmsg_all(
+    sock: &UdpSocket,
+    pkts: &[Vec<u8>],
+    (iovs, hdrs): &mut SendScratch,
+) -> std::io::Result<()> {
     use std::os::fd::AsRawFd;
     const CHUNK: usize = 64;
     let fd = sock.as_raw_fd();
     for chunk in pkts.chunks(CHUNK) {
-        let mut iovs: Vec<libc::iovec> = chunk
-            .iter()
-            .map(|p| libc::iovec {
-                iov_base: p.as_ptr() as *mut libc::c_void,
-                iov_len: p.len(),
-            })
-            .collect();
-        let mut hdrs: Vec<libc::mmsghdr> = iovs
-            .iter_mut()
-            .map(|iov| {
-                // SAFETY: `libc::mmsghdr` is a plain `#[repr(C)]` struct of integers and raw
-                // pointers, for which an all-zero bit pattern is valid (null pointers / zero
-                // lengths); the fields we rely on (`msg_iov`, `msg_iovlen`) are overwritten on the
-                // next two lines before the struct is handed to the kernel.
-                let mut h: libc::mmsghdr = unsafe { std::mem::zeroed() };
-                h.msg_hdr.msg_iov = iov;
-                h.msg_hdr.msg_iovlen = 1;
-                h
-            })
-            .collect();
+        iovs.clear();
+        iovs.extend(chunk.iter().map(|p| libc::iovec {
+            iov_base: p.as_ptr() as *mut libc::c_void,
+            iov_len: p.len(),
+        }));
+        hdrs.clear();
+        hdrs.extend(iovs.iter_mut().map(|iov| {
+            // SAFETY: `libc::mmsghdr` is a plain `#[repr(C)]` struct of integers and raw
+            // pointers, for which an all-zero bit pattern is valid (null pointers / zero
+            // lengths); the fields we rely on (`msg_iov`, `msg_iovlen`) are overwritten on the
+            // next two lines before the struct is handed to the kernel.
+            let mut h: libc::mmsghdr = unsafe { std::mem::zeroed() };
+            h.msg_hdr.msg_iov = iov;
+            h.msg_hdr.msg_iovlen = 1;
+            h
+        }));
         let mut off = 0usize;
         while off < hdrs.len() {
             // SAFETY: `fd` is `sock`'s live raw fd (`sock` outlives the call). `hdrs[off..]
             // .as_mut_ptr()` is a live slice of `(hdrs.len() - off)` `mmsghdr`s — exactly the count
             // passed — into which the kernel writes each `msg_len`. Each header's `msg_iov` points
-            // into `iovs` (a local that outlives this call, with `msg_iovlen == 1` matching its one
-            // entry) and each `iovec.iov_base` points into the `chunk` packet buffers (the caller's
-            // `pkts`, alive for the call); the kernel only reads those payloads. Flags 0; the return
-            // is error-/progress-checked before advancing `off`.
+            // into `iovs`, filled for this chunk and untouched until the call returns
+            // (`msg_iovlen == 1`, its one entry); each `iovec.iov_base` points into a packet of
+            // `pkts`, alive for the call and only read. Flags 0; the return is error-/progress-
+            // checked before advancing `off`.
             let n = unsafe {
                 libc::sendmmsg(fd, hdrs[off..].as_mut_ptr(), (hdrs.len() - off) as u32, 0)
             };
@@ -1001,13 +1138,16 @@ fn sendmmsg_all(sock: &UdpSocket, pkts: &[Vec<u8>]) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Windows USO: equal-size packets of a paced burst go in one `WSASendMsg`. Remainder
-/// (USO off, mixed sizes, the frame's short last packet, or what a full buffer cut off) is a
-/// per-packet `send`. A packet the full buffer refuses is lost, and the session goes on.
+/// Windows USO: equal-size packets of a paced burst go in one `WSASendMsg`, coalesced in
+/// `scratch`. Remainder (USO off, mixed sizes, or what a full buffer cut off) is a per-packet
+/// `send`. A packet the full buffer refuses is lost, and the session goes on.
 #[cfg(target_os = "windows")]
-fn sendmmsg_all(sock: &UdpSocket, pkts: &[Vec<u8>]) -> std::io::Result<()> {
-    let refs: Vec<&[u8]> = pkts.iter().map(|p| p.as_slice()).collect();
-    let n = super::uso::send_uso_all(sock, &refs)?;
+fn sendmmsg_all(
+    sock: &UdpSocket,
+    pkts: &[Vec<u8>],
+    scratch: &mut SendScratch,
+) -> std::io::Result<()> {
+    let n = super::uso::send_uso_all(sock, pkts, scratch)?;
     for p in &pkts[n..] {
         if let Err(e) = sock.send(p)
             && !super::uso::is_buffer_full(&e)
@@ -1020,7 +1160,7 @@ fn sendmmsg_all(sock: &UdpSocket, pkts: &[Vec<u8>]) -> std::io::Result<()> {
 
 /// One syscall per packet (non-Linux, non-Windows; GameStream hosting does not ship there).
 #[cfg(not(any(target_os = "linux", target_os = "windows")))]
-fn sendmmsg_all(sock: &UdpSocket, pkts: &[Vec<u8>]) -> std::io::Result<()> {
+fn sendmmsg_all(sock: &UdpSocket, pkts: &[Vec<u8>], _: &mut SendScratch) -> std::io::Result<()> {
     for p in pkts {
         sock.send(p)?;
     }
@@ -1036,9 +1176,10 @@ struct RawFrame {
     ts: u32,
 }
 
-/// Packetize AUs into data + Reed–Solomon shards, then hand the batch to the paced sender.
-/// The send hand-off blocks so backpressure fills the encode queue and the encode loop drops
-/// the newest frame rather than stalling. Exits when either neighbor's channel closes.
+/// Packetize AUs into data + Reed–Solomon shards, then hand the batch to the paced sender and
+/// each AU's buffer back to `au_pool`. The send hand-off blocks so backpressure fills the encode
+/// queue and the encode loop drops the newest frame rather than stalling. Exits when either
+/// neighbor's channel closes.
 fn spawn_packetizer(
     rx: std::sync::mpsc::Receiver<RawFrame>,
     tx: std::sync::mpsc::SyncSender<PacketBatch>,
@@ -1071,6 +1212,7 @@ fn spawn_packetizer(
                     let processing_100us =
                         u16::try_from(from.elapsed().as_micros() / 100).unwrap_or(u16::MAX);
                     pk.packetize_into(&mut batch, &au, ft, frame.ts, Some(idx), processing_100us);
+                    pf_encode::au_pool::give(au);
                 }
                 if batch.is_empty() {
                     continue;
@@ -1088,9 +1230,10 @@ fn spawn_packetizer(
 
 /// Paced send thread: every frame on one [`Pacer`](crate::send_pacing::Pacer) at the link
 /// rate, bounded to ~2 frame intervals. Moonlight says nothing about its link, so `L` is
-/// this host's port under the 800 Mbit/s floor, and `PUNKTFUNK_DELIVERY` the only other
-/// way to shape it. Send failure ends the whole session via `on_lost` — audio would
-/// otherwise keep streaming at the dead endpoint.
+/// this host's port, else [`FLOOR_KBPS`](crate::send_pacing::FLOOR_KBPS), and
+/// `PUNKTFUNK_DELIVERY` the only other way to shape it. One [`SendScratch`] serves every
+/// group. Send failure ends the whole session via `on_lost` — audio would otherwise keep
+/// streaming at the dead endpoint.
 #[allow(clippy::too_many_arguments)]
 fn spawn_sender(
     sock: UdpSocket,
@@ -1118,6 +1261,7 @@ fn spawn_sender(
             let mut pacer = sp::Pacer::new(ports, sp::forced());
             let link = pacer.link();
             tracing::info!(link_kbps = link.kbps, source = ?link.source, "video: pacing at the link rate");
+            let mut scratch = SendScratch::default();
             while let Ok(mut batch) = rx.recv() {
                 dropped += sp::inject_video_drop(&mut batch);
                 if batch.is_empty() {
@@ -1128,7 +1272,7 @@ fn spawn_sender(
                 pacer.update(stream_kbps, 0, None, sp::Shape::Auto, frame_interval * 2);
                 pacer.begin(wire_bytes);
                 let r = pacer.send(&batch, |chunk| {
-                    sendmmsg_all(&sock, chunk)?;
+                    sendmmsg_all(&sock, chunk, &mut scratch)?;
                     sent += chunk.len() as u64;
                     Ok::<(), std::io::Error>(())
                 });
@@ -1167,7 +1311,7 @@ fn instant_of(pts_ns: u64) -> Option<Instant> {
 }
 
 /// At most one IDR per this window. Floor is 100 ms: `frame_interval * 2` is 16.7 ms at
-/// 120 fps, while a client under loss re-asks every ~30 ms — every request would pass and the
+/// 120 fps, while a client under loss re-asks after each loss — every request would pass and the
 /// IDR storm would feed the loss that prompts the next request.
 fn keyframe_coalesce_window(frame_interval: Duration) -> Duration {
     (frame_interval * 2).max(Duration::from_millis(100))
@@ -1225,7 +1369,7 @@ struct GsWire {
     au_seq: u32,
     /// Submitted, not yet polled; the next submit is numbered `au_seq + inflight`.
     inflight: u32,
-    /// Without RFI each request is a full IDR. One IDR resolves pending loss; NVENC
+    /// Without RFI each request is a full IDR. One IDR resolves pending loss; a reference
     /// invalidate is never rate-limited.
     keyframes: KeyframeGate,
 }
@@ -1244,7 +1388,7 @@ struct GsEncoder {
     /// Format and size it runs at. The source can change under the loop with nothing
     /// negotiating it.
     src: (capture::PixelFormat, u32, u32),
-    /// Fixed per encoder; one without NVENC RFI skips the always-false invalidate.
+    /// Fixed per encoder; one without RFI skips the always-false invalidate.
     supports_rfi: bool,
     wire: GsWire,
     /// Submit/poll failure, a stall or a ladder rung rebuilds in place.
@@ -1363,10 +1507,12 @@ fn stream_body(
     let frame = capturer
         .next_frame(pf_capture::FirstFrame::Default)
         .context("capture first frame")?;
-    // A mirror is sized by `open_encoder_fitted`. A virtual display was created at the
-    // negotiated size, so a mismatch is a backend fault — not fatal, the encoder opens at the
-    // captured size.
-    if !crate::session_plan::mirrored() && (frame.width != cfg.width || frame.height != cfg.height)
+    // A mirror and a joined display are sized by `open_encoder_fitted`. A virtual display was
+    // created at the negotiated size, so a mismatch is a backend fault — not fatal, the encoder
+    // opens at the captured size.
+    if !cfg.mirrored
+        && cfg.joined.is_none()
+        && (frame.width != cfg.width || frame.height != cfg.height)
     {
         tracing::warn!(
             captured = ?(frame.width, frame.height),
@@ -1405,10 +1551,11 @@ fn stream_body(
     }
     let stream_start = Instant::now();
 
-    // Depth-2 queues: a slow stage buffers one frame; beyond that the newest drops (FEC/RFI).
+    // Depth-2 queues: a slow stage buffers two frames; beyond that the newest drops (FEC/RFI).
     let goodput = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let (batch_tx, batch_rx) = std::sync::mpsc::sync_channel::<PacketBatch>(2);
-    // Depth 4 > the two depth-2 queues combined, so a batch always has a return slot.
+    // Depth 4: two batches queued, one sending, one blocked on the hand-off, so a returned batch
+    // always finds a slot.
     let (pool_tx, pool_rx) = std::sync::mpsc::sync_channel::<PacketBatch>(4);
     let spread_us = Arc::new(std::sync::Mutex::new(Vec::<u32>::new()));
     let stream_bps = Arc::new(std::sync::atomic::AtomicU64::new(enc_bps));
@@ -1626,9 +1773,19 @@ impl GsWindow {
     }
 }
 
+/// Hand the control thread `capturer`'s poke: its feed's, or its remote encoder's, which
+/// reaches every proxy the capturer opens. `None` from a source with neither: an ask then
+/// waits for the next tick.
+pub(super) fn publish_poke(capturer: &mut dyn Capturer, slot: &super::VideoPoke) {
+    let poke = (capturer.feed().and_then(|f| f.arrival_poke()))
+        .or_else(|| capturer.remote_encoder().and_then(|r| r.arrival_poke()));
+    *slot.lock().unwrap_or_else(|e| e.into_inner()) = poke;
+}
+
 impl GsLoop<'_> {
     /// The tick loop. Every phase is a method; the order is the contract.
     fn run(mut self) -> Result<()> {
+        publish_poke(&mut **self.capturer, &self.live.poke);
         while self.running.load(Ordering::SeqCst) {
             self.publish_health();
             // An operator stop ends the session the way a lost client does — `on_lost` clears
@@ -1735,9 +1892,9 @@ impl GsLoop<'_> {
     }
 
     /// Rebuild a lost source in place ([`rebuild_after_capture_loss`]) — send, packetizer,
-    /// socket and RTP survive — and reopen the encoder on its first frame. `Err` with no
-    /// rebuild to run, once [`count_capture_loss`] has spent the rebuilds, or when no source
-    /// comes up within the budget.
+    /// socket and RTP survive — publish its poke, and reopen the encoder on its first frame.
+    /// `Err` with no rebuild to run, once [`count_capture_loss`] has spent the rebuilds, or
+    /// when no source comes up within the budget.
     fn rebuild_source(&mut self, e: anyhow::Error) -> Result<()> {
         let Some(rebuild) = self.rebuild else {
             return Err(e).context("capture frame");
@@ -1765,6 +1922,7 @@ impl GsLoop<'_> {
         if let Some(feed) = self.capturer.feed() {
             feed.set_active(true);
         }
+        publish_poke(&mut **self.capturer, &self.live.poke);
         self.frame = self
             .capturer
             .next_frame(pf_capture::FirstFrame::Default)
@@ -1810,8 +1968,8 @@ impl GsLoop<'_> {
                     to = %format!("{}x{} {:?}", to.1, to.2, to.0),
                     negotiated = ?(self.cfg.width, self.cfg.height),
                     "gamestream: the capture source changed mode mid-stream — reopened the \
-                     encoder at the delivered size (the client is not told; a strict decoder \
-                     may not follow — see the note at this guard)"
+                     encoder at the delivered size (the client is not told, and a strict \
+                     decoder may not follow)"
                 );
                 Ok(true)
             }
@@ -2183,8 +2341,9 @@ fn gs_adapt_enabled() -> bool {
 /// Loss-driven FEC percent and wire budget, stepped ~1 s from client `0x0201` reports.
 /// FEC climbs `+max(5, pct/2)` per lossy window (cap [`Self::FEC_MAX`]) and decays −5 per
 /// 8 clean (floor `base_pct`). Budget de-rates ×0.85 from the 2nd consecutive lossy window
-/// (floor max(¼ cap, 5 Mbps)) and climbs cap/20 per 4 clean. Apply site re-derives the
-/// encoder rate under (budget, percent) so the wire never exceeds the live budget.
+/// (floor min(cap, max(¼ cap, 5 Mbps))) and climbs max(cap/20, 500 kbps) per 4 clean. Apply
+/// site re-derives the encoder rate under (budget, percent) so the wire never exceeds the live
+/// budget.
 #[derive(Clone, Copy, Debug)]
 struct GsAdapt {
     /// Decay floor.
@@ -2420,7 +2579,23 @@ mod tests {
             encrypt_video: false,
             studio_asked: crate::session_plan::StudioAsk::default(),
             encoder: crate::encode::resolve(),
+            mirrored: false,
+            joined: None,
         }
+    }
+
+    /// A joined display streams at the owner's size, so the encoder fits it into the client's.
+    #[test]
+    fn a_joined_stream_fits_the_shared_picture_into_the_clients_size() {
+        assert_eq!(gs_framing(&cfg(1, false)), None);
+        let joined = StreamConfig {
+            joined: Some(((3840, 2160, 120), Default::default())),
+            ..cfg(1, false)
+        };
+        assert_eq!(
+            gs_framing(&joined),
+            Some((punktfunk_core::video_fit::VideoFit::Fit, (1920, 1080)))
+        );
     }
 
     /// The plan the shared encoder open reads: 4:2:0 at the client's own slice count.

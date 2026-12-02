@@ -504,20 +504,21 @@ final class DeadlineSelectorTests: XCTestCase {
     func testTheHostRateSetsTheCarryBoundOnceEveryWindow() {
         let p = 1.0 / 120
         var selector = DeadlineSelector(latePick: true, now: 10)
-        selector.noteRate(at: 11.9, period: p) { XCTFail("the window is not up"); return 0 }
-        selector.noteRate(at: 12, period: 0) { XCTFail("no period yet"); return 0 }
+        let w = DeadlineSelector.rateWindow
+        selector.noteRate(at: 10 + w - 0.1, period: p) { XCTFail("the window is not up"); return 0 }
+        selector.noteRate(at: 10 + w, period: 0) { XCTFail("no period yet"); return 0 }
         XCTAssertTrue(
             selector.endWindow(report: true) { "x" }!.contains("carryBound=24 hostHz=0.0 "),
             "unmeasured: the base bound")
-        // 238 frames in 2 s: 119 fps under a 120 Hz panel, so a hold ends within a beat.
-        selector.noteRate(at: 12, period: p) { 238 }
+        // 952 frames in 8 s: 119 fps under a 120 Hz panel, so a hold ends within a beat.
+        selector.noteRate(at: 10 + w, period: p) { 952 }
         let bound = Carry.run(forSlowBy: 1 / p - 119, period: p)
         XCTAssertGreaterThan(bound, Carry.maxRun)
         XCTAssertTrue(
             selector.endWindow(report: true) { "x" }!.contains("carryBound=\(bound) hostHz=119.0 "))
-        selector.noteRate(at: 13, period: p) { XCTFail("a new window opened at 12"); return 0 }
+        selector.noteRate(at: 11 + w, period: p) { XCTFail("a new window opened at 10 + w"); return 0 }
         // A host at the panel's rate keeps the base bound.
-        selector.noteRate(at: 14, period: p) { 238 + 240 }
+        selector.noteRate(at: 10 + 2 * w, period: p) { 952 + 960 }
         XCTAssertTrue(
             selector.endWindow(report: true) { "x" }!.contains("carryBound=24 hostHz=120.0 "))
     }
@@ -632,6 +633,41 @@ final class DeadlineSelectorTests: XCTestCase {
         XCTAssertTrue(lines[2].hasSuffix("gpuMs=na glass=out"), lines[2])
         XCTAssertTrue(lines[3].contains("fate=X") && lines[3].hasSuffix("glass=-"), lines[3])
         XCTAssertTrue(flight.drain("stall").isEmpty, "a drain starts the record over")
+    }
+
+    /// The 14:16 freeze on 2026-11-30: surface 62 presented for T+32.8 ms came back at T+16.7.
+    func testAVendOfASurfaceStillQueuedForGlassIsCaught() {
+        let presented = PresentedSurfaces()
+        let period = 1.0 / 60, t = 100.0
+        presented.note(30, target: t - 0.0006) // on glass from T-0.6 ms
+        presented.note(59, target: t + 0.0161) // queued for the next flip
+        presented.note(62, target: t + 0.0328) // queued behind it
+        XCTAssertEqual(
+            presented.standing(of: 30, vendAt: t + 0.0167, period: period), .free,
+            "the steady vend: 30 left glass at T+16.1")
+        if case .queued(let ahead) = presented.standing(of: 62, vendAt: t + 0.0167, period: period) {
+            XCTAssertEqual(ahead, 0.0161, accuracy: 0.0001)
+        } else {
+            XCTFail("62's present is still queued at T+16.7")
+        }
+        XCTAssertEqual(
+            presented.standing(of: 59, vendAt: t + 0.0167, period: period), .onGlass,
+            "59 flipped in at T+16.1")
+        XCTAssertEqual(presented.standing(of: 7, vendAt: t, period: period), .free, "never presented")
+        presented.note(0, target: t + 1)
+        XCTAssertEqual(presented.standing(of: 0, vendAt: t, period: period), .free, "no surface")
+    }
+
+    func testTheFlightRecordStampsThePresentCall() {
+        let flight = PresentFlight()
+        flight.vend(id: 1, surface: 62, at: 1, deadline: 1.016, target: 1.033)
+        flight.fate(1, "I")
+        flight.presentCall(1, at: 1.007)
+        flight.vend(id: 2, surface: 62, at: 1.017, deadline: 1.033, target: 1.050)
+        flight.fate(2, "R")
+        let lines = flight.drain("repeat")
+        XCTAssertTrue(lines[0].contains("presMs=-9.00 gpuMs=na"), lines[0])
+        XCTAssertTrue(lines[1].contains("fate=R@") && lines[1].contains("presMs=na"), lines[1])
     }
 
     func testTheFlightRecordKeepsTheNewestVends() {

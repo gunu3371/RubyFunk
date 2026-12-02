@@ -1,7 +1,7 @@
 import { useQueryClient } from "@tanstack/react-query";
 import { toast } from "@unom/ui/toast";
 import { ArrowUpCircle } from "lucide-react";
-import { type FC, type ReactNode, useState } from "react";
+import { type FC, useState } from "react";
 import { ApiError, apiFetch } from "@/api/fetcher";
 import type { UpdateStatus } from "@/api/gen/model";
 import {
@@ -11,12 +11,13 @@ import {
 } from "@/api/gen/update/update";
 import { PasswordConfirmDialog } from "@/components/password-confirm";
 import { QueryState } from "@/components/query-state";
-import { Badge } from "@/components/ui/badge";
+import { CARD_EXIT } from "@/components/stagger";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Spinner } from "@/components/ui/spinner";
-import { apiErrorMessage } from "@/lib/errors";
+import { apiErrorCode, apiErrorMessage } from "@/lib/errors";
 import { fmtDateTimeSecs } from "@/lib/format";
+import { updateError } from "@/lib/host-messages";
 import type { Loadable } from "@/lib/query";
 import { m } from "@/paraglide/messages";
 import {
@@ -28,8 +29,8 @@ import {
 } from "./updateView";
 
 /**
- * The host update: check everywhere (U0), one-click apply where the host reports `apply: "full"`
- * (U1 — Windows installer). The apply flow survives the console's own backends dying: once an
+ * The host update: check everywhere, one-click apply where the host reports `apply` as `full`
+ * or `staged`. The apply flow survives the console's own backends dying: once an
  * apply is accepted, the card renders from the LAST status snapshot (React Query keeps data
  * across failed polls) and treats poll errors as "the host is restarting", until the target
  * version answers or a timeout. A host job this page did not start (after a reload) times out
@@ -48,9 +49,9 @@ export function useUpdate() {
 
 	const s = status.data;
 	// The apply resolved: either the host answers with the target version (reconcile wrote
-	// last_result across the restart), or ANY apply outcome newer than our start arrived —
-	// which covers failure, "staged, reboot to finish", and "your package source had nothing
-	// newer yet" (where the version deliberately doesn't change).
+	// last_result across the restart), or ANY apply outcome finished since 60 s before our
+	// start — which covers failure, "staged, reboot to finish", and "your package source had
+	// nothing newer yet" (where the version deliberately doesn't change).
 	if (applying && s) {
 		if (
 			s.current_version === applying.target ||
@@ -69,8 +70,8 @@ export function useUpdate() {
 			onSuccess: (fresh) => {
 				qc.setQueryData(getGetUpdateStatusQueryKey(), fresh);
 			},
-			// The host throttles repeat checks (429). Swallowing it made a second click within the
-			// window look like a dead button; say the check was skipped and why.
+			// The host throttles repeat checks (429); say the check was skipped and why, or the
+			// click looks dead.
 			onError: (e) =>
 				toast.error(
 					e instanceof ApiError && e.status === 429
@@ -99,7 +100,7 @@ export type Update = ReturnType<typeof useUpdate>;
 
 /**
  * Whether the update needs more than the Host strip's line: one exists or is running, the
- * check failed, or the last one did not simply succeed.
+ * check failed, the manifest is stale, or the last one did not simply succeed.
  */
 export function updateNeedsCard(u: Update): boolean {
 	const s = u.state.data;
@@ -123,16 +124,20 @@ export function updateLine(u: Update): string | undefined {
 	return s.manifest ? m.host_up_to_date() : undefined;
 }
 
+/**
+ * The card under the strip: a headline that says what is happening, the one action that moves it
+ * on (Update now) beside it, the two versions, then whichever panel and notes apply. The strip
+ * keeps Check for update, so the card only says when the last check ran. Its exit runs under the
+ * page's `AnimatePresence`.
+ */
 export const UpdateCard: FC<{
 	state: Loadable<UpdateStatus>;
-	onCheck: () => void;
-	checkBusy: boolean;
 	applying: Applying;
 	wait: JobWait;
 	onApplied: (target: string) => void;
 	/** Leave the applying state after a timeout — otherwise the card waits forever. */
 	onGiveUp: () => void;
-}> = ({ state, onCheck, checkBusy, applying, wait, onApplied, onGiveUp }) => {
+}> = ({ state, applying, wait, onApplied, onGiveUp }) => {
 	const view = updateCardView(
 		state.data,
 		applying,
@@ -142,13 +147,15 @@ export const UpdateCard: FC<{
 	);
 	const { body } = view;
 	return (
-		<Card>
-			<CardHeader className="flex flex-row items-center justify-between">
+		<Card exit={CARD_EXIT}>
+			<CardHeader className="flex-row flex-wrap items-center justify-between gap-3 space-y-0">
 				<CardTitle className="flex items-center gap-2">
 					<ArrowUpCircle className="size-4" />
-					{m.update_title()}
+					{view.showBadge ? m.update_available_badge() : m.update_title()}
 				</CardTitle>
-				{view.showBadge && <Badge>{m.update_available_badge()}</Badge>}
+				{body?.panel.kind === "apply" && (
+					<ApplyButton status={body.status} onApplied={onApplied} />
+				)}
 			</CardHeader>
 			<CardContent className="space-y-4">
 				<QueryState
@@ -160,45 +167,48 @@ export const UpdateCard: FC<{
 				>
 					{body && (
 						<>
-							<dl className="grid grid-cols-1 gap-3">
-								<UpdateRow
-									label={m.update_current()}
-									value={
-										<span className="flex items-center gap-2 font-medium">
-											{body.status.current_version}
-											<Badge variant="secondary">{body.status.channel}</Badge>
-											<Badge variant="outline" title={m.update_install_kind()}>
-												{body.status.install_kind}
-											</Badge>
+							<dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-6 gap-y-1 text-sm">
+								<dt className="text-muted-foreground">{m.update_current()}</dt>
+								<dd>
+									<span className="font-medium">
+										{body.status.current_version}
+									</span>
+									<span className="text-muted-foreground">
+										{" · "}
+										{body.status.channel}
+										{" · "}
+										<span title={m.update_install_kind()}>
+											{body.status.install_kind}
 										</span>
-									}
-								/>
-								<UpdateRow
-									label={m.update_latest()}
-									value={
-										body.latest.kind === "published" ? (
-											<span className="flex items-center gap-2 font-medium">
-												{body.latest.version}
-												{body.latest.notesUrl && (
+									</span>
+								</dd>
+								<dt className="text-muted-foreground">{m.update_latest()}</dt>
+								<dd>
+									{body.latest.kind === "published" ? (
+										<>
+											<span className="font-medium">{body.latest.version}</span>
+											{body.latest.notesUrl && (
+												<>
+													<span className="text-muted-foreground">{" · "}</span>
 													<a
 														href={body.latest.notesUrl}
 														target="_blank"
 														rel="noreferrer"
-														className="text-sm font-normal underline underline-offset-2"
+														className="underline underline-offset-2"
 													>
 														{m.update_notes()}
 													</a>
-												)}
-											</span>
-										) : (
-											<span className="text-sm text-muted-foreground">
-												{body.latest.kind === "empty-channel"
-													? m.update_none_published()
-													: m.update_never_checked()}
-											</span>
-										)
-									}
-								/>
+												</>
+											)}
+										</>
+									) : (
+										<span className="text-muted-foreground">
+											{body.latest.kind === "empty-channel"
+												? m.update_none_published()
+												: m.update_never_checked()}
+										</span>
+									)}
+								</dd>
 							</dl>
 
 							{body.panel.kind === "progress" ? (
@@ -210,18 +220,25 @@ export const UpdateCard: FC<{
 									onGiveUp={onGiveUp}
 								/>
 							) : body.panel.kind === "apply" ? (
-								<ApplyPanel status={body.status} onApplied={onApplied} />
+								<div className="space-y-2">
+									<p className="text-sm text-muted-foreground">
+										{m.update_apply_ready({
+											version: body.status.manifest?.version ?? "",
+										})}
+									</p>
+									<CommandLine command={body.status.channel_hint} />
+								</div>
 							) : body.panel.kind === "how-to" ? (
-								<div className="space-y-2 rounded-md border p-4">
+								<div className="space-y-2">
 									<p className="text-sm">{m.update_how()}</p>
 									<CommandLine command={body.status.channel_hint} />
 									{body.panel.optInHint && (
-										<div className="space-y-1 border-t pt-2">
-											<p className="text-sm text-muted-foreground">
+										<>
+											<p className="pt-2 text-sm text-muted-foreground">
 												{m.update_opt_in()}
 											</p>
 											<CommandLine command={body.panel.optInHint} />
-										</div>
+										</>
 									)}
 								</div>
 							) : (
@@ -257,27 +274,16 @@ export const UpdateCard: FC<{
 								</p>
 							)}
 							{body.check.kind === "disabled" ? (
-								<p className="text-sm text-muted-foreground">
+								<p className="text-xs text-muted-foreground">
 									{m.update_disabled()}
 								</p>
 							) : (
-								body.check.kind === "button" && (
-									<div className="flex items-center gap-3">
-										<Button
-											variant="outline"
-											size="sm"
-											onClick={onCheck}
-											disabled={checkBusy}
-										>
-											{checkBusy ? m.update_checking() : m.update_check_now()}
-										</Button>
-										{body.check.lastChecked !== null && (
-											<span className="text-xs text-muted-foreground">
-												{m.update_last_checked()}{" "}
-												{fmtDateTimeSecs(body.check.lastChecked)}
-											</span>
-										)}
-									</div>
+								body.check.kind === "button" &&
+								body.check.lastChecked !== null && (
+									<p className="text-xs text-muted-foreground">
+										{m.update_last_checked()}{" "}
+										{fmtDateTimeSecs(body.check.lastChecked)}
+									</p>
 								)
 							)}
 						</>
@@ -288,8 +294,8 @@ export const UpdateCard: FC<{
 	);
 };
 
-/** The one-click leg: the Update button + its password-confirm dialog. */
-const ApplyPanel: FC<{
+/** The one-click leg: Update now and its password-confirm dialog. */
+const ApplyButton: FC<{
 	status: UpdateStatus;
 	onApplied: (target: string) => void;
 }> = ({ status, onApplied }) => {
@@ -305,11 +311,7 @@ const ApplyPanel: FC<{
 				body: JSON.stringify({ password, force: needsForce }),
 			});
 		} catch (e) {
-			if (
-				e instanceof ApiError &&
-				e.status === 409 &&
-				apiErrorMessage(e)?.includes("force")
-			) {
+			if (apiErrorCode(e) === "update_session_active") {
 				// A live stream: the dialog stays open as the explicit "drop the stream" step, and
 				// its description says why.
 				setNeedsForce(true);
@@ -321,14 +323,10 @@ const ApplyPanel: FC<{
 	};
 
 	return (
-		<div className="space-y-2 rounded-md border p-4">
-			<p className="text-sm">{m.update_apply_ready({ version: target })}</p>
-			<div className="flex items-center gap-3">
-				<Button size="sm" onClick={() => setOpen(true)}>
-					{m.update_apply_button()}
-				</Button>
-				<CommandLine command={status.channel_hint} />
-			</div>
+		<>
+			<Button size="sm" onClick={() => setOpen(true)}>
+				{m.update_apply_button()}
+			</Button>
 			<PasswordConfirmDialog
 				open={open}
 				id="update-apply-password"
@@ -349,7 +347,7 @@ const ApplyPanel: FC<{
 					setNeedsForce(false);
 				}}
 			/>
-		</div>
+		</>
 	);
 };
 
@@ -383,7 +381,7 @@ const ApplyProgress: FC<{
 		}
 	})();
 	return (
-		<div className="space-y-3 rounded-md border p-4">
+		<div className="space-y-2">
 			<div className="flex items-center gap-3">
 				<Spinner className="size-4" />
 				<p className="text-sm font-medium">
@@ -407,8 +405,8 @@ const ApplyProgress: FC<{
 			{timedOut && (!job || snapshotStale) && (
 				<div className="space-y-2 rounded-md border border-amber-500/40 bg-amber-500/10 p-3 text-sm">
 					<p>{m.update_apply_timeout()}</p>
-					{/* Without this the card sits in "applying" forever and the operator cannot even
-					    re-check — the state was only ever cleared by a status that never arrives. */}
+					{/* Without this the card stays in "applying" until a status that may never
+					    arrive, and the operator cannot re-check. */}
 					<Button variant="outline" size="sm" onClick={onGiveUp}>
 						{m.update_apply_give_up()}
 					</Button>
@@ -444,7 +442,7 @@ const LastResult: FC<{
 			<p className="font-medium text-destructive">
 				{m.update_result_failed({ to: result.to, stage: result.stage ?? "?" })}
 			</p>
-			{result.error && <p>{result.error}</p>}
+			{result.error && <p>{updateError(result)}</p>}
 			{result.log_path && (
 				<p className="text-xs text-muted-foreground">
 					{m.update_result_log()} <code>{result.log_path}</code>
@@ -452,16 +450,6 @@ const LastResult: FC<{
 			)}
 		</div>
 	);
-
-const UpdateRow: FC<{ label: string; value: ReactNode }> = ({
-	label,
-	value,
-}) => (
-	<div className="flex items-baseline justify-between gap-4">
-		<dt className="text-sm text-muted-foreground">{label}</dt>
-		<dd>{value}</dd>
-	</div>
-);
 
 /** The copy-pastable update command, with a small clipboard affordance. */
 const CommandLine: FC<{ command: string }> = ({ command }) => {

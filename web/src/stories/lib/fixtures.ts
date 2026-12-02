@@ -4,12 +4,14 @@ import type { AvailableCompositor } from "@/api/gen/model/availableCompositor";
 import type { Capture } from "@/api/gen/model/capture";
 import type { CaptureMeta } from "@/api/gen/model/captureMeta";
 import type { CustomPreset } from "@/api/gen/model/customPreset";
+import type { DeskPad } from "@/api/gen/model/deskPad";
 import type { DisplayPolicy } from "@/api/gen/model/displayPolicy";
 import type { EffectivePolicy } from "@/api/gen/model/effectivePolicy";
 import type { GameEntry } from "@/api/gen/model/gameEntry";
 import type { HostInfo } from "@/api/gen/model/hostInfo";
 import type { NativeClient } from "@/api/gen/model/nativeClient";
 import type { NativePairStatus } from "@/api/gen/model/nativePairStatus";
+import type { OverridesDoc } from "@/api/gen/model/overridesDoc";
 import type { PairedClient } from "@/api/gen/model/pairedClient";
 import type { PairingStatus } from "@/api/gen/model/pairingStatus";
 import type { PendingDevice } from "@/api/gen/model/pendingDevice";
@@ -30,6 +32,7 @@ export const hostInfo: HostInfo = {
 	gfe_version: "3.23.0.74",
 	hostname: "ENRICOS-DESKTOP",
 	local_ip: "192.168.1.173",
+	local_play: true,
 	os: "linux/fedora/bazzite",
 	os_name: "Bazzite 42 (Kinoite)",
 	ports: {
@@ -251,6 +254,27 @@ export const library: GameEntry[] = [
 		players: 1,
 	},
 ];
+
+/** Game overrides: three shared overrides, a game on each kind of entry, a source default. */
+export const overridesDoc: OverridesDoc = {
+	version: 1,
+	sets: {
+		a1b2c3d4e5f6: {
+			name: "1080p60 DualSense",
+			lines: 1080,
+			hz: 60,
+			gamepad: "dualsense",
+		},
+		"0f1e2d3c4b5a": { name: "4K", lines: 2160, beyond_screen: true },
+		"9e8d7c6b5a4f": { name: "Handheld", lines: 800, hz: 72 },
+	},
+	games: {
+		"steam:1245620": { set: "a1b2c3d4e5f6" },
+		"steam:1086940": { set: "a1b2c3d4e5f6" },
+		"custom:eden": { lines: 1440, hz: 120, hdr: false },
+	},
+	sources: { lutris: { hz: 60, gamepad: "xbox360" } },
+};
 
 // --- Performance (stats) page ------------------------------------------------
 
@@ -492,6 +516,8 @@ export const nativeClients: NativeClient[] = [
 		granted_unix: accessNowUnix - 30 * 86400,
 		expires_unix: null,
 		until_disconnect: false,
+		last_seen_unix: accessNowUnix - 2 * 3600,
+		platform: "macos",
 	},
 	{
 		name: "living-room-tv",
@@ -503,6 +529,8 @@ export const nativeClients: NativeClient[] = [
 		// 1 h 58 min out — renders as the design's "Controller · 2 h left".
 		expires_unix: accessNowUnix + 7080,
 		until_disconnect: false,
+		last_seen_unix: accessNowUnix - 3 * 86400,
+		platform: "android",
 	},
 	// A guest admitted for the evening: no deadline, the record goes when they do.
 	{
@@ -514,6 +542,8 @@ export const nativeClients: NativeClient[] = [
 		granted_unix: accessNowUnix - 900,
 		expires_unix: null,
 		until_disconnect: true,
+		last_seen_unix: accessNowUnix - 840,
+		platform: "linux",
 	},
 ];
 
@@ -533,8 +563,9 @@ const policyFields = (
 });
 
 /**
- * The built-in presets as `GET /display/settings` returns them. Summaries are the host's own prose
- * (it composes them from the fields), so they are literal strings here rather than i18n messages.
+ * The built-in presets as `GET /display/settings` returns them. The host sends each summary as
+ * fixed English prose (`preset_summary` in mgmt/display.rs), so here it is a literal string rather
+ * than an i18n message; the wording is a stand-in for the host's.
  */
 export const displayPresets: {
 	id: string;
@@ -546,6 +577,12 @@ export const displayPresets: {
 		summary:
 			"A virtual display per client, released 5 minutes after it disconnects.",
 		fields: policyFields(),
+	},
+	{
+		id: "play-together",
+		summary:
+			"For playing or watching with friends. Everyone sees and uses one screen, sized for the first to connect.",
+		fields: policyFields({ mode_conflict: "join" }),
 	},
 	{
 		id: "shared-desktop",
@@ -608,7 +645,7 @@ export const displayEffective: EffectivePolicy = policyFields();
 /** The stored policy: a plain built-in pick, which is what most hosts sit on. */
 export const displayPolicy: DisplayPolicy = {
 	preset: "default",
-	game_session: "auto",
+	game_session: "dedicated",
 	version: 1,
 };
 
@@ -788,6 +825,58 @@ export const profilesDoor: ProfileAdmin[] = [
 	},
 ];
 
+/**
+ * Controllers on a Windows box (`profilesWindows`): one at this PC and a twin of it Leon plays
+ * with, a DualSense parked on Oma's stopped seat, Kid's Deck live, and Oma's Pro Controller
+ * unplugged.
+ */
+export const deskPads: DeskPad[] = [
+	{
+		key: "usb-045e-0b13-s-3A7F10",
+		name: "Xbox Wireless Controller",
+		vendor_id: 0x045e,
+		product_id: 0x0b13,
+		present: true,
+		state: "desk",
+	},
+	{
+		key: "usb-045e-0b13-s-B20E41",
+		name: "Xbox Wireless Controller",
+		vendor_id: 0x045e,
+		product_id: 0x0b13,
+		present: true,
+		state: "live",
+		profile: "7e1f3b5d9a2c",
+	},
+	{
+		key: "usb-054c-0ce6-s-94C2D1",
+		name: "DualSense Wireless Controller",
+		vendor_id: 0x054c,
+		product_id: 0x0ce6,
+		present: true,
+		state: "parked",
+		profile: "3d5f7b9a1c3e",
+	},
+	{
+		key: "usb-28de-1205-s-5E81A0",
+		name: "Steam Deck Controller",
+		vendor_id: 0x28de,
+		product_id: 0x1205,
+		present: true,
+		state: "live",
+		profile: "9a3f1c2b7e40",
+	},
+	{
+		key: "usb-057e-2009-s-C70B33",
+		name: "Pro Controller",
+		vendor_id: 0x057e,
+		product_id: 0x2009,
+		present: false,
+		state: "parked",
+		profile: "3d5f7b9a1c3e",
+	},
+];
+
 /** Seats on, every check passing. */
 export const seatingOn: Seating = {
 	enabled: true,
@@ -841,7 +930,8 @@ export const seatingRefused: Seating = {
 	],
 };
 
-/** **Doctor** on a box whose second seat lost its display driver and has no Steam yet. */
+/** **Doctor** on a box without the seat display driver, whose second seat has no Steam yet and
+ * did not start. */
 export const seatsDoctor: SeatsDoctor = {
 	healthy: false,
 	diagnostics: [

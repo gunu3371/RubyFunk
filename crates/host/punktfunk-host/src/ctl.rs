@@ -74,14 +74,16 @@ fn run(args: &[&str], json: bool) -> Result<()> {
             out(json, &slice, render_sessions);
             Ok(())
         }
-        // `/status` has no device names. `/local/summary` is the one endpoint that names the client.
+        // `/local/summary`: the tray's snapshot, with the streaming client's name.
         "summary" => {
             let v = Client::one_shot()?.get("/api/v1/local/summary")?;
             out(json, &v, render_summary);
             Ok(())
         }
         "stop-session" => {
-            let v = Client::one_shot()?.delete("/api/v1/session")?;
+            let c = Client::one_shot()?;
+            let v = c.delete("/api/v1/session")?;
+            wait_for_stop(&c);
             out(json, &v, |_| println!("session stopped"));
             Ok(())
         }
@@ -90,6 +92,20 @@ fn run(args: &[&str], json: bool) -> Result<()> {
             out(json, &v, |_| println!("game ended"));
             Ok(())
         }
+        "launch" => {
+            let Some(id) = rest.first().filter(|a| !a.starts_with("--")) else {
+                return Err(Failure::usage(
+                    "launch: give the title's library id (steam:570)",
+                ));
+            };
+            let v = Client::one_shot()?.post("/api/v1/game/launch", &json!({ "app_id": id }))?;
+            out(json, &v, |v| match v["running"].as_bool() {
+                Some(true) => println!("already running"),
+                _ => println!("starting, via {}", v["via"].as_str().unwrap_or("host")),
+            });
+            Ok(())
+        }
+        "steam" => steam(rest, json),
         "pair" => pair(rest, json),
         "pending" => {
             let v = Client::one_shot()?.get("/api/v1/native/pending")?;
@@ -125,6 +141,30 @@ fn run(args: &[&str], json: bool) -> Result<()> {
         #[cfg(unix)]
         "console-url" => {
             let url = console_stub()?;
+            #[cfg(target_os = "macos")]
+            if rest.contains(&"--open") {
+                match std::process::Command::new("/usr/bin/open")
+                    .arg(&url)
+                    .status()
+                {
+                    Ok(s) if s.success() => {}
+                    Ok(s) => return Err(Failure::api(format!("open the browser: {s}"))),
+                    Err(e) => return Err(Failure::api(format!("open the browser: {e}"))),
+                }
+            }
+            out(json, &json!({ "url": url }), move |_| println!("{url}"));
+            Ok(())
+        }
+        #[cfg(windows)]
+        "console-url" => {
+            let url = person_console_url();
+            if rest.contains(&"--open") {
+                let page = url.as_deref().unwrap_or(PERSON_REFUSED);
+                if let Err(e) = crate::windows::person_pipe::open_in_browser(page) {
+                    return Err(Failure::api(format!("open the browser: {e}")));
+                }
+            }
+            let url = url?;
             out(json, &json!({ "url": url }), move |_| println!("{url}"));
             Ok(())
         }
@@ -202,6 +242,61 @@ fn pair(args: &[&str], json: bool) -> Result<()> {
         Some(other) => Err(Failure::usage(format!(
             "pair: expected arm | disarm | status, got '{other}'"
         ))),
+    }
+}
+
+/// What the Decky plugin syncs into this box's Steam. `entries --json` prints the host's answer
+/// as it is, with no envelope: the plugin reads it whole. `map` sends the map JSON on stdin.
+/// `art` writes one image's bytes to stdout.
+fn steam(args: &[&str], json: bool) -> Result<()> {
+    let c = Client::one_shot()?;
+    match args {
+        ["entries"] => {
+            let v = c.get("/api/v1/steam/entries")?;
+            if json {
+                println!("{v}");
+                return Ok(());
+            }
+            for s in v["sources"].as_array().into_iter().flatten() {
+                println!(
+                    "{:<20} {:>6}  {}",
+                    trunc(s["id"].as_str().unwrap_or(""), 20),
+                    s["games"].as_u64().unwrap_or(0),
+                    s["name"].as_str().unwrap_or("")
+                );
+            }
+            Ok(())
+        }
+        ["map"] => {
+            let raw = client::read_capped(std::io::stdin(), client::RAW_BODY_LIMIT)
+                .map_err(|e| Failure::usage(format!("steam map: read stdin: {e}")))?;
+            let map: Value = serde_json::from_slice(&raw)
+                .map_err(|e| Failure::usage(format!("steam map: stdin is not JSON: {e}")))?;
+            let v = c.put("/api/v1/steam/entries", &map)?;
+            out(json, &v, |_| println!("Steam map stored"));
+            Ok(())
+        }
+        ["art", id, kind] => {
+            let target = format!(
+                "library/art/{}/{}",
+                crate::mgmt::path_segment(id),
+                crate::mgmt::path_segment(kind)
+            );
+            let path = format!("/api/v1/{target}");
+            let (status, _, body) = c.send(crate::mgmt::owner::Forwarded::get(target))?;
+            if status != 200 {
+                return Err(Failure::api(format!("{path}: no such art ({status})")));
+            }
+            let bytes = client::read_capped(body, client::RAW_BODY_LIMIT)
+                .map_err(|e| Failure::api(format!("{path}: {e}")))?;
+            use std::io::Write as _;
+            std::io::stdout()
+                .write_all(&bytes)
+                .map_err(|e| Failure::api(format!("write the art to stdout: {e}")))
+        }
+        _ => Err(Failure::usage(
+            "steam: expected entries | map | art <ID> <KIND>",
+        )),
     }
 }
 
@@ -304,9 +399,9 @@ fn access(args: &[&str], json: bool) -> Result<()> {
 /// Two GETs because the API keeps them apart: `/display/settings` is stored policy,
 /// `/display/state` is this second. One verb so they are not shown at two instants.
 ///
-/// `displays` is empty on wlroots: the registry passes portal-fd heads through rather
-/// than owning them, so it never lists them. Read `[]` as "this host does not track
-/// them", never as "there are none".
+/// `displays` lists only the heads the display registry pools. One it passes through (a
+/// portal fd, a gamescope-owned output) is never listed: read `[]` as "this host tracks
+/// none", never as "there are none".
 fn display(args: &[&str], json: bool) -> Result<()> {
     let c = Client::one_shot()?;
     match args.first().copied() {
@@ -351,6 +446,28 @@ fn display(args: &[&str], json: bool) -> Result<()> {
         Some(other) => Err(Failure::usage(format!(
             "display: expected status | preset | release, got '{other}'"
         ))),
+    }
+}
+
+/// Whether a `GET /display/state` answer lists a display a session still streams.
+fn any_streaming(state: &Value) -> bool {
+    state["displays"]
+        .as_array()
+        .is_some_and(|rows| rows.iter().any(|d| d["state"] == "active"))
+}
+
+/// The stop route answers when the stop is asked for, and the sessions end a moment later.
+/// Returns once no display streams, 5 s at most: a `display release` that follows then finds
+/// the display kept, where a streaming one would be skipped.
+fn wait_for_stop(c: &Client) {
+    for _ in 0..50 {
+        if !c
+            .get("/api/v1/display/state")
+            .is_ok_and(|s| any_streaming(&s))
+        {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
     }
 }
 
@@ -488,11 +605,12 @@ fn stats(args: &[&str], json: bool) -> Result<()> {
             let capture = c
                 .get("/api/v1/stats/capture/status")
                 .unwrap_or_else(|_| json!({ "armed": false }));
-            // Live capture holds the whole series (up to 5400 samples). Take the tail; callers render one row.
+            // Live capture holds the whole series (up to 5400 samples); the host sends only the
+            // newest one, which callers render as one row.
             let mut sample = Value::Null;
             let mut meta = Value::Null;
             if capture["armed"].as_bool().unwrap_or(false) {
-                if let Ok(live) = c.get("/api/v1/stats/capture/live") {
+                if let Ok(live) = c.get("/api/v1/stats/capture/live?tail=1") {
                     meta = live["meta"].clone();
                     sample = live["samples"]
                         .as_array()
@@ -666,48 +784,89 @@ fn render_stats(v: &Value) {
 
 /// Write a one-shot login page for the browser to open, and return its `file://` URL.
 ///
-/// **What is being trusted.** The ticket is keyed by the **mgmt token**: a 0600 file inside the
-/// 0700 config dir, readable only by the uid the host runs as. Whoever can read it can already
-/// drive the whole admin API directly — it is the credential the console's own proxy presents —
-/// so letting them skip a password they could simply read widens nothing. A LAN visitor without a
-/// ticket still meets the login page.
+/// **What is being trusted.** The console's ticket is keyed by the **mgmt token**: a 0600 file
+/// inside the 0700 config dir, readable only by the uid the host runs as. Whoever can read it can
+/// already drive the whole admin API directly, so skipping a password widens nothing. Inside a
+/// seat the ticket is the person's: keyed by the seat host's person token, which only the seat's
+/// account reads ([`person_ticket`]). A LAN visitor without a ticket still meets the login page.
 ///
 /// **Why a file and not the URL.** `/proc/<pid>/cmdline` is world-readable, so a ticket passed to
 /// the browser as an argument is legible to every other local user for its whole lifetime. The
-/// ticket therefore lives in a 0600 file under `$XDG_RUNTIME_DIR` — per-user, 0700, wiped at
-/// logout — and only its PATH reaches argv. No runtime dir means no private place to put it, so
-/// this fails and the caller opens the bare console URL instead.
+/// ticket lives in a 0600 file under `$XDG_RUNTIME_DIR/punktfunk`, on macOS under
+/// `<config_dir>/run`, and only its PATH reaches argv. No runtime dir means no private place to
+/// put it, so this fails.
 ///
-/// TTL and single-use are the console's to enforce, so a stub left behind by an earlier launch is
-/// already spent.
+/// TTL and single-use are the redeemer's to enforce: a stub left from an earlier launch is spent.
 #[cfg(unix)]
 fn console_stub() -> Result<String> {
     let dir = pf_paths::config_dir();
-    let token = crate::mgmt_token::read_persisted(&dir).ok_or_else(|| {
-        Failure::unreachable(format!(
-            "no management token in {} — the console shares this file, so without it there is \
-             nothing for a handoff to prove. Start the host once and retry.",
-            dir.join("mgmt-token").display()
-        ))
-    })?;
     let ts = crate::clock::unix_secs_u64();
     let mut raw = [0u8; 16];
     rand::Rng::fill_bytes(&mut rand::rng(), &mut raw);
     let nonce = hex::encode(raw);
-    let runtime = std::env::var_os("XDG_RUNTIME_DIR").ok_or_else(|| {
-        Failure::unreachable(
-            "no XDG_RUNTIME_DIR — there is nowhere to put a ticket that another local user cannot \
-             read. Open the console and log in instead."
-                .to_string(),
-        )
-    })?;
-    let ticket = handoff_ticket(&token, ts, &nonce)?;
+    // macOS sets no XDG_RUNTIME_DIR; the config dir is the user's own private folder.
+    #[cfg(target_os = "macos")]
+    let runtime = dir.join("run");
+    #[cfg(not(target_os = "macos"))]
+    let runtime = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(|r| std::path::Path::new(&r).join("punktfunk"))
+        .ok_or_else(|| {
+            Failure::unreachable(
+                "no XDG_RUNTIME_DIR — there is nowhere to put a ticket that another local user \
+                 cannot read. Open the console and log in instead."
+                    .to_string(),
+            )
+        })?;
     // The console's own port, not the mgmt one. It is not published anywhere the way
     // `mgmt-endpoint` is, so the documented default stands until somebody moves it.
     // `127.0.0.1`, not `localhost`: the console binds IPv4 only, and any local user can
     // listen on `[::1]:47992`, which browsers try first, and take the ticket.
-    let target = format!("https://127.0.0.1:47992/_auth/handoff?t={ticket}");
-    write_stub(&std::path::Path::new(&runtime).join("punktfunk"), &target)
+    let target = if crate::person_token::mints(pf_paths::seat::role()) {
+        let ticket = person_ticket(&dir, ts, &nonce)?;
+        format!("https://127.0.0.1:47992/_auth/person?ticket={ticket}")
+    } else {
+        let token = crate::mgmt_token::read_persisted(&dir).ok_or_else(|| {
+            Failure::unreachable(format!(
+                "no management token in {} — the console shares this file, so without it there \
+                 is nothing for a handoff to prove. Start the host once and retry.",
+                dir.join("mgmt-token").display()
+            ))
+        })?;
+        let ticket = handoff_ticket(&token, ts, &nonce)?;
+        format!("https://127.0.0.1:47992/_auth/handoff?t={ticket}")
+    };
+    write_stub(&runtime, &target)
+}
+
+/// Where the browser lands when no ticket came: the console's sentence for a refused one.
+#[cfg(windows)]
+const PERSON_REFUSED: &str = "https://127.0.0.1:47992/closed?why=refused";
+
+/// Inside a Windows seat: the person's own Punktfunk, with a ticket this session's seat host
+/// signed for this account (`windows::person_pipe`). The URL itself carries it: a Windows
+/// process's command line is its own account's, SYSTEM's and administrators' to read.
+#[cfg(windows)]
+fn person_console_url() -> Result<String> {
+    let ticket = crate::windows::person_pipe::ticket()
+        .map_err(|why| Failure::unreachable(format!("no ticket from this seat's host: {why}")))?;
+    Ok(format!(
+        "https://127.0.0.1:47992/_auth/person?ticket={ticket}"
+    ))
+}
+
+/// Inside a seat: a ticket for the seat's own profile, signed with the person token its host
+/// wrote into `dir` (`crate::person_token`). The seat host redeems it; the console cannot.
+#[cfg(unix)]
+fn person_ticket(dir: &std::path::Path, ts: u64, nonce: &str) -> Result<String> {
+    let token = crate::person_token::read_in(dir).map_err(|why| {
+        Failure::unreachable(format!(
+            "no person token: {why}. The seat's host writes one when it starts; start it and retry."
+        ))
+    })?;
+    let profile = crate::library::View::here().layer().map(str::to_string);
+    let profile = profile
+        .ok_or_else(|| Failure::unreachable("this seat names no profile of its own".to_string()))?;
+    Ok(crate::person_token::sign(&token, ts, nonce, &profile))
 }
 
 /// The signed half: `<unix-seconds>.<nonce>.<HMAC-SHA256>` over `pf-console-handoff:v1:ts:nonce`.
@@ -1008,6 +1167,10 @@ USAGE:
 STATE
     status                       host state, session count, paired counts
     sessions                     the active session(s) and any launched game
+    launch <ID>                  start a library title on this host's own screen, with no stream
+    steam entries                the titles a Steam entry of their own may start, by source
+    steam map                    store the map of synced Steam entries, as JSON on stdin
+    steam art <ID> <KIND>        one image of a title (portrait, hero, logo, header) to stdout
     summary                      one call for a status surface: host version, what is streaming,
                                  the streaming client's name, paired counts, and any conflicting
                                  host on this box. The only verb that names a connected device.
@@ -1025,7 +1188,7 @@ PAIRING
     approve <ID> [--name N] [--preset P] [--expires-in S]
     deny <ID>
     pin <PIN> <UNIQUEID> <FP> <PEER_IP>
-                                 submit to the exact ceremony shown by `status`
+                                 submit to the exact ceremony shown by `pair status`
 
 DEVICES
     clients                      paired devices on both planes
@@ -1034,9 +1197,13 @@ DEVICES
     unpair <FP> | unpair --all [--yes]
 
 CONSOLE
-    console-url                  write a one-shot login page under $XDG_RUNTIME_DIR and print its
-                                 file:// URL, so a browser opened at it lands already logged in.
-                                 The ticket stays out of argv, where every local user can read it.
+    console-url                  write a one-shot login page under $XDG_RUNTIME_DIR (macOS: the
+                                 config dir's run/) and print its file:// URL, so a browser opened
+                                 at it lands already logged in. The ticket stays out of argv,
+                                 where every local user can read it.
+                                 Inside a seat it opens that person's own Punktfunk instead.
+                                 Windows: inside a seat only; prints the URL.
+                                 --open also opens it (Windows, macOS).
 
 DISPLAYS
     display                      the virtual-display policy, every preset, and the live displays.
@@ -1084,8 +1251,8 @@ mod tests {
         );
     }
 
-    /// The ticket must never be readable by another local user — that is the whole reason the URL
-    /// stopped being passed as an argument.
+    /// The ticket must never be readable by another local user: a 0600 page in a 0700 directory,
+    /// rewritten whole on every launch.
     #[cfg(unix)]
     #[test]
     fn the_stub_is_private_and_overwrites_cleanly() {
@@ -1111,6 +1278,19 @@ mod tests {
         write_stub(&dir, "https://localhost:47992/_auth/handoff?t=2.c.d").unwrap();
         let page = std::fs::read_to_string(&path).unwrap();
         assert!(!page.contains("t=1.a.b"), "the spent ticket is gone");
+    }
+
+    /// `stop-session` waits on this: a kept display is free to release, a streaming one isn't.
+    #[test]
+    fn only_an_active_display_still_streams() {
+        let rows = |states: &[&str]| {
+            let rows: Vec<Value> = states.iter().map(|s| json!({ "state": s })).collect();
+            json!({ "displays": rows })
+        };
+        assert!(any_streaming(&rows(&["pinned", "active"])));
+        assert!(!any_streaming(&rows(&["pinned", "lingering"])));
+        assert!(!any_streaming(&rows(&[])));
+        assert!(!any_streaming(&json!({})), "a host with no display backend");
     }
 
     #[test]

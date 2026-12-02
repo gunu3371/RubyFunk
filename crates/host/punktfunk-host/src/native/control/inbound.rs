@@ -11,10 +11,7 @@ impl ControlTask {
         if let Some(ev) = v2msg::decode_input_event(ty, &body) {
             self.on_input_edge(ev).await
         } else if let Ok(req) = decode::<Reconfigure>(ty, &body) {
-            match req.exclude_codecs {
-                0 => self.on_reconfigure(req.mode).await,
-                exclude => self.on_codec_ask(exclude).await,
-            }
+            self.on_reconfigure(req).await
         } else if let Ok(id) = decode::<punktfunk_core::quic::PadIdentity>(ty, &body) {
             self.on_pad_identity(id)
         } else if let Ok(req) = decode::<v2msg::Screens>(ty, &body) {
@@ -55,11 +52,12 @@ impl ControlTask {
         Ok(())
     }
 
-    /// A codec ask: the client cannot decode `exclude`. The stream thread rebuilds when another
-    /// codec is left and no ask is pending; otherwise the ask is refused at once.
+    /// A codec ask: the client cannot decode `exclude`. The stream thread rebuilds when the
+    /// session may change its capture, another codec is left and no ask is pending; otherwise
+    /// the ask is refused at once.
     async fn on_codec_ask(&mut self, exclude: u8) -> Step {
         let mut to = None;
-        if self.task.format_change_ok && self.asked == 0 {
+        if self.task.format_change_ok && !self.task.held() && self.asked == 0 {
             self.excluded |= exclude;
             let left = self.task.client_codecs & !self.excluded;
             let t = &self.task;
@@ -77,7 +75,7 @@ impl ControlTask {
                      capture, or one already pending)");
                 let ack = Reconfigured {
                     accepted: false,
-                    mode: self.active,
+                    mode: self.held.mode(),
                     exclude_codecs: exclude,
                 };
                 self.send(&ack).await
@@ -85,46 +83,39 @@ impl ControlTask {
         }
     }
 
-    /// A mode switch, acked at once with the mode the client now holds, then handed to the
-    /// stream thread. Refused when the backend cannot live-reconfigure, the mode cannot land,
-    /// or the last switch was under [`MIN_SWITCH_INTERVAL`] ago.
-    async fn on_reconfigure(&mut self, mode: punktfunk_core::Mode) -> Step {
+    /// A `Reconfigure`, as [`reconfigure_ask`] reads it: a codec ask goes on as one; a mode
+    /// switch is acked at once with the mode the client now holds, then handed to the stream
+    /// thread with its view. A refused switch hands nothing on; a joiner's is refused while its
+    /// display is held.
+    async fn on_reconfigure(&mut self, req: Reconfigure) -> Step {
         let now = std::time::Instant::now();
-        // Same bound as the handshake: `> 0` alone acked a mode that cannot land.
-        let valid = crate::encode::validate_refresh(mode.refresh_hz).is_ok()
-            && crate::encode::validate_dimensions(self.task.codec, mode.width, mode.height).is_ok();
         let too_soon = self
             .last_accepted_switch
             .is_some_and(|t| now.duration_since(t) < MIN_SWITCH_INTERVAL);
-        let ok = if !self.task.live_reconfig_ok {
-            // Gamescope, synthetic and per-client-mode identity: the client keeps scaling.
-            tracing::info!(
-                ?mode,
-                "mode switch rejected (backend cannot live-reconfigure)"
-            );
-            false
-        } else if !valid {
-            tracing::warn!(?mode, "mode switch rejected (invalid dimensions)");
-            false
-        } else if too_soon {
-            tracing::warn!(?mode, "mode switch rejected (rate-limited)");
-            false
-        } else {
-            true
+        let exact = self.task.exact_rate_ok;
+        let req = Reconfigure {
+            mode: crate::native::handshake::deliverable_rate(req.mode, exact),
+            ..req
         };
-        if ok {
-            self.active = mode;
+        let t = &self.task;
+        let live = t.live_reconfig_ok && !t.held();
+        let accepted = match reconfigure_ask(&req, &self.held, t.codec, live, too_soon) {
+            Ask::Codec(exclude) => return self.on_codec_ask(exclude).await,
+            Ask::Mode(asked) => Some(asked),
+            Ask::Refused => None,
+        };
+        if let Some(asked) = accepted {
+            (self.held, self.asked_at) = (asked, Some(self.told_epoch));
             self.last_accepted_switch = Some(now);
-            tracing::info!(?mode, "mode switch accepted");
         }
         let ack = Reconfigured {
-            accepted: ok,
-            mode: self.active,
+            accepted: accepted.is_some(),
+            mode: self.held.mode(),
             exclude_codecs: 0,
         };
         self.send(&ack).await?;
-        if ok {
-            self.task.ends.reconfig_tx.send(mode)?;
+        if let Some(asked) = accepted {
+            self.task.ends.reconfig_tx.send(asked)?;
         }
         Ok(())
     }
@@ -144,14 +135,20 @@ impl ControlTask {
         Ok(())
     }
 
+    /// A layout ask for the stream's screen set. A session without one has dropped the
+    /// receiver: the ask is ignored and the task goes on.
     fn on_screens(&mut self, req: v2msg::Screens) -> Step {
         tracing::info!(screens = ?req.screens, "client screens");
-        self.task.ends.screens_tx.send(req.screens)?;
+        if self.task.ends.screens_tx.send(req.screens).is_err()
+            && !std::mem::replace(&mut self.closed.screens_ask, true)
+        {
+            tracing::debug!("screens ask ignored: this session has no screen set");
+        }
         Ok(())
     }
 
-    /// A rate ask, answered by [`rate::resolve`] and handed to the encoder, which rebuilds in
-    /// place: its first frame is an IDR with in-band SPS.
+    /// A rate ask, answered by [`rate::resolve`] and handed to the stream thread, which retargets
+    /// the encoder in place where it can, else rebuilds it.
     async fn on_set_bitrate(&mut self, req: SetBitrate) -> Step {
         let shared = &self.task.shared;
         let live = shared.live_bitrate.load(Ordering::Relaxed);
@@ -307,5 +304,226 @@ impl ControlTask {
             let _ = tx.try_send(fb);
         }
         Ok(())
+    }
+}
+
+/// What a `Reconfigure` asks of the stream thread.
+#[derive(Debug, PartialEq)]
+enum Ask {
+    /// A mode switch, with the view [`Intent::ask`] keeps for it. The same mode with another
+    /// view is a switch too.
+    ///
+    /// [`Intent::ask`]: crate::native::geometry::Intent::ask
+    Mode(crate::native::geometry::Intent),
+    /// These `CODEC_*` bits off. The mode and view stay as they run.
+    Codec(u8),
+    /// A mode switch refused.
+    Refused,
+}
+
+/// What `req` asks of a session that holds `held` and encodes `codec`. A mode switch is
+/// refused when the backend cannot `live_reconfig`, the mode cannot land, or the last switch
+/// was `too_soon` ([`MIN_SWITCH_INTERVAL`]).
+fn reconfigure_ask(
+    req: &Reconfigure,
+    held: &crate::native::geometry::Intent,
+    codec: crate::encode::Codec,
+    live_reconfig: bool,
+    too_soon: bool,
+) -> Ask {
+    let mode = req.mode;
+    if req.exclude_codecs != 0 {
+        return Ask::Codec(req.exclude_codecs);
+    }
+    // Same bound as the handshake.
+    let valid = crate::encode::validate_refresh(mode.refresh_hz).is_ok()
+        && crate::encode::validate_dimensions(codec, mode.width, mode.height).is_ok();
+    if !live_reconfig {
+        // Gamescope, a mirror, per-client-mode identity or a held display: the client scales.
+        tracing::info!(
+            ?mode,
+            "mode switch rejected (backend cannot live-reconfigure)"
+        );
+        Ask::Refused
+    } else if !valid {
+        tracing::warn!(?mode, "mode switch rejected (invalid size or refresh rate)");
+        Ask::Refused
+    } else if too_soon {
+        tracing::warn!(?mode, "mode switch rejected (rate-limited)");
+        Ask::Refused
+    } else {
+        let asked = held.ask(mode, req.view, codec);
+        tracing::info!(?mode, view = ?asked.view(), "mode switch accepted");
+        Ask::Mode(asked)
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use crate::native::geometry::Intent;
+
+    use crate::native::geometry::tests::asked;
+
+    /// A mode and the view it is shown at, as the rows spell an intent.
+    type ModeAsk = (punktfunk_core::Mode, Option<(u32, u32)>);
+
+    /// [`ControlTask::on_reconfigure`]'s answer to `req` from a task that holds `held`: the ask
+    /// it hands the stream thread (`None`: refused, or a codec ask), and what it holds after.
+    /// `exact` is the session's exact-rate display, `live` its live reconfigure with no held join.
+    pub(in crate::native) fn control_ask(
+        req: Reconfigure,
+        held: Intent,
+        codec: crate::encode::Codec,
+        exact: bool,
+        live: bool,
+    ) -> (Option<Intent>, Intent) {
+        let req = Reconfigure {
+            mode: crate::native::handshake::deliverable_rate(req.mode, exact),
+            ..req
+        };
+        match reconfigure_ask(&req, &held, codec, live, false) {
+            Ask::Mode(asked) => (Some(asked), asked),
+            Ask::Codec(_) | Ask::Refused => (None, held),
+        }
+    }
+
+    use crate::native::handshake::tests::mode;
+
+    /// One `Reconfigure` against what the control task holds, and the ask it hands on.
+    struct AskRow {
+        name: &'static str,
+        held: ModeAsk,
+        req: Reconfigure,
+        exact: bool,
+        live: bool,
+        handed: Option<ModeAsk>,
+        held_after: ModeAsk,
+        verdict: crate::native::tests::Verdict,
+    }
+
+    #[rustfmt::skip]
+    fn ask_rows() -> Vec<AskRow> {
+        use crate::native::tests::Verdict::Wanted;
+        let (hd, uhd) = (mode(1920, 1080, 60), mode(3840, 2160, 60));
+        let viewed = (uhd, Some((1920, 1080)));
+        let req = |mode, view| Reconfigure { mode, exclude_codecs: 0, view };
+        let row = |name, held, req, (exact, live), handed, held_after, verdict| AskRow {
+            name, held, req, exact, live, handed, held_after, verdict,
+        };
+        let on = (false, true);
+        let uhd120 = mode(3840, 2160, 120);
+        let exact = punktfunk_core::Mode::exact(3840, 2160, 59_940);
+        vec![
+            row("a rate pick at the live size keeps the view in force", viewed,
+                req(uhd120, None), on, Some((uhd120, Some((1920, 1080)))),
+                (uhd120, Some((1920, 1080))), Wanted),
+            row("another size with no view clears it", viewed, req(mode(2560, 1440, 60), None),
+                on, Some((mode(2560, 1440, 60), None)), (mode(2560, 1440, 60), None), Wanted),
+            row("a view of its own replaces it", viewed, req(uhd, Some((1280, 720))), on,
+                Some((uhd, Some((1280, 720)))), (uhd, Some((1280, 720))), Wanted),
+            row("a view the mode's size clears it", viewed, req(uhd, Some((3840, 2160))), on,
+                Some((uhd, None)), (uhd, None), Wanted),
+            row("a view larger than the mode clears it", viewed, req(hd, Some((2560, 1440))), on,
+                Some((hd, None)), (hd, None), Wanted),
+            row("a fraction on a whole-hertz display asks the whole rate", viewed, req(exact, None),
+                on, Some((uhd, Some((1920, 1080)))), (uhd, Some((1920, 1080))), Wanted),
+            row("a fraction where the display runs one stays", viewed, req(exact, None),
+                (true, true), Some((exact, Some((1920, 1080)))), (exact, Some((1920, 1080))),
+                Wanted),
+            row("no live reconfigure (gamescope, a mirror, a held join): refused, nothing held \
+                 moves", viewed, req(uhd120, None), (false, false), None, viewed, Wanted),
+            row("a size no encoder takes: refused", viewed, req(mode(3841, 2160, 60), None), on,
+                None, viewed, Wanted),
+            row("a codec ask hands no mode on", viewed, Reconfigure {
+                    exclude_codecs: punktfunk_core::quic::CODEC_HEVC, ..req(uhd, None) },
+                on, None, viewed, Wanted),
+            row("after a framed resize on a shared display was corrected, a rate pick at the \
+                 told size keeps the told view", (hd, Some((1280, 720))),
+                req(mode(1920, 1080, 120), None), on,
+                Some((mode(1920, 1080, 120), Some((1280, 720)))),
+                (mode(1920, 1080, 120), Some((1280, 720))), Wanted),
+        ]
+    }
+
+    /// What a control ask hands the stream thread, and the mode and view the task holds after.
+    #[test]
+    fn geometry_rows() {
+        let pair = |i: Intent| (i.mode(), i.view());
+        for r in ask_rows() {
+            let held = asked(r.held.0, r.held.1);
+            let got = control_ask(r.req, held, crate::encode::Codec::H265, r.exact, r.live);
+            assert_eq!(
+                (got.0.map(pair), pair(got.1)),
+                (r.handed, r.held_after),
+                "{} ({:?})",
+                r.name,
+                r.verdict
+            );
+        }
+    }
+
+    /// A rate pick keeps the view in force; a new size, or a view of its own, does not.
+    #[test]
+    fn a_rate_pick_keeps_the_view() {
+        let mode = |width, height, refresh_hz| punktfunk_core::Mode {
+            width,
+            height,
+            refresh_hz,
+            refresh_mhz: 0,
+        };
+        let (live, kept) = (mode(3840, 2160, 60), Some((1920, 1080)));
+        let held = asked(live, kept);
+        let view_of = |m, view| held.ask(m, view, crate::encode::Codec::H265).view();
+        assert_eq!(view_of(mode(3840, 2160, 120), None), kept);
+        assert_eq!(view_of(mode(2560, 1440, 60), None), None);
+        let own = Some((1280, 720));
+        assert_eq!(view_of(live, own), own);
+        let cleared = view_of(live, Some((3840, 2160)));
+        assert_eq!(cleared, None, "a view the mode's size keeps none of it");
+    }
+
+    /// A mode ask hands on its view only while its mode can be scaled to it; a codec ask
+    /// leaves the mode and view alone; a refused switch hands nothing on.
+    #[test]
+    fn a_reconfigure_hands_on_the_view_it_keeps() {
+        use crate::encode::Codec::H265;
+        let mode = punktfunk_core::Mode {
+            width: 2048,
+            height: 1152,
+            refresh_hz: 60,
+            refresh_mhz: 0,
+        };
+        let req = |view, exclude_codecs| Reconfigure {
+            mode,
+            exclude_codecs,
+            view,
+        };
+        let held = asked(mode, None);
+        let ask = |req: Reconfigure| reconfigure_ask(&req, &held, H265, true, false);
+        assert_eq!(
+            ask(req(Some((1366, 768)), 0)),
+            Ask::Mode(asked(mode, Some((1366, 768))))
+        );
+        for dropped in [(2048, 1152), (2560, 1440), (1366, 1440)] {
+            let got = ask(req(Some(dropped), 0));
+            assert_eq!(got, Ask::Mode(asked(mode, None)), "{dropped:?}");
+        }
+        let hevc = punktfunk_core::quic::CODEC_HEVC;
+        assert_eq!(ask(req(Some((1366, 768)), hevc)), Ask::Codec(hevc));
+        let viewed = req(Some((1366, 768)), 0);
+        let refused = |live, too_soon, r: &Reconfigure| {
+            reconfigure_ask(r, &held, H265, live, too_soon) == Ask::Refused
+        };
+        assert!(refused(false, false, &viewed), "no live reconfigure");
+        assert!(refused(true, true, &viewed), "too soon");
+        let odd = Reconfigure {
+            mode: punktfunk_core::Mode {
+                width: 2047,
+                ..mode
+            },
+            ..viewed
+        };
+        assert!(refused(true, false, &odd), "a mode that cannot land");
     }
 }

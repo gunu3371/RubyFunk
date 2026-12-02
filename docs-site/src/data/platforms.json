@@ -192,6 +192,15 @@
       ]
     },
     {
+      "id": "macos",
+      "name": "macOS (Apple silicon)",
+      "installs": "host",
+      "packageManager": "dmg",
+      "docs": "/docs/macos-host",
+      "floor": "macOS 15 or newer, Apple silicon",
+      "url": "https://git.unom.io/api/packages/unom/generic/punktfunk-host-macos/latest/Punktfunk-Host.dmg"
+    },
+    {
       "id": "linux-client",
       "name": "Linux client (any distro)",
       "installs": "client",
@@ -220,8 +229,8 @@
       "url": "https://git.unom.io/api/packages/unom/generic/punktfunk-client-windows/latest/punktfunk-client-setup_x64.exe",
       "urlArm64": "https://git.unom.io/api/packages/unom/generic/punktfunk-client-windows/latest/punktfunk-client-setup_arm64.exe",
       "install": [
-        "curl.exe -LO https://git.unom.io/api/packages/unom/generic/punktfunk-client-windows/latest/punktfunk-client-setup_x64.exe",
-        ".\\punktfunk-client-setup_x64.exe"
+        "winget source add -n punktfunk https://winget.punktfunk.unom.io -t Microsoft.Rest",
+        "winget install unom.PunktfunkClient"
       ]
     },
     {

@@ -51,7 +51,7 @@ pub(crate) fn is_available() -> bool {
 pub(crate) fn probe() -> Result<()> {
     ipc::outputs().context("ask umbriel over its IPC socket")?;
     if !ipc::has_virtual_outputs()? {
-        bail!("umbriel has no output-destroy: it predates virtual outputs (2026-09-28); update it")
+        bail!("umbriel has no output-destroy: it predates virtual outputs; update it")
     }
     Ok(())
 }
@@ -146,10 +146,9 @@ fn reclaim_leftovers_once() {
     });
 }
 
-/// `mode` is `width`×`height` at `hz`, its refresh within 1 Hz.
-fn mode_matches(mode: &ipc::OutputMode, width: u32, height: u32, hz: u32) -> bool {
-    (mode.width, mode.height) == (width, height)
-        && mode.refresh_mhz.abs_diff(hz.saturating_mul(1000)) <= 1000
+/// `mode` is `width`×`height` at `mhz`, its refresh within 1 Hz.
+fn mode_matches(mode: &ipc::OutputMode, width: u32, height: u32, mhz: u32) -> bool {
+    (mode.width, mode.height) == (width, height) && mode.refresh_mhz.abs_diff(mhz) <= 1000
 }
 
 /// Poll until `name` is listed at `mode`, then return what it runs as `(width, height,
@@ -162,7 +161,7 @@ fn wait_for_mode(name: &str, mode: Mode) -> Result<(u32, u32, u32)> {
             .find(|o| o.name == name)
             .and_then(|o| o.mode().cloned());
         match current {
-            Some(m) if mode_matches(&m, mode.width, mode.height, mode.refresh_hz) => {
+            Some(m) if mode_matches(&m, mode.width, mode.height, mode.millihz()) => {
                 return Ok((m.width, m.height, m.refresh_mhz));
             }
             Some(m) if Instant::now() >= deadline => {
@@ -218,6 +217,8 @@ fn listed(name: &str) -> bool {
 pub struct UmbrielDisplay {
     /// Whose display this is, for the per-device topology resolved inside `create`.
     client_fp: Option<[u8; 32]>,
+    /// The session's topology ([`VirtualDisplay::set_topology`]).
+    topology: Option<crate::policy::Topology>,
     /// The identity slot `create` resolves for `client_fp`, peeked by `set_client_identity`
     /// before it: the owner key of this output once kept, and the budget's own-display exemption.
     last_slot: Option<u32>,
@@ -255,6 +256,14 @@ impl VirtualDisplay for UmbrielDisplay {
         self.client_fp = fingerprint;
         let default = crate::policy::Identity::Shared;
         self.last_slot = crate::identity::peek_slot(fingerprint, (0, 0), default);
+    }
+
+    fn set_topology(&mut self, topology: Option<crate::policy::Topology>) {
+        self.topology = topology;
+    }
+
+    fn topology(&self) -> Option<crate::policy::Topology> {
+        Some(crate::create_topology(self.topology, self.client_fp))
     }
 
     fn last_identity_slot(&self) -> Option<u32> {
@@ -303,14 +312,14 @@ impl VirtualDisplay for UmbrielDisplay {
             name: name.clone(),
             seq,
         };
-        ipc::create_output(&name, mode.width, mode.height, mode.refresh_hz)
+        ipc::create_output(&name, mode.width, mode.height, mode.millihz().max(1000))
             .context("create an umbriel virtual output")?;
         let (width, height, mhz) = wait_for_mode(&name, mode)?;
         focus_output(&name);
         tracing::info!(output = %name, w = width, h = height, mhz, "umbriel virtual output ready");
         // Last fallible step: nothing after it can fail, so no path turns heads off and then
         // unwinds past the journal hand-off.
-        if crate::backend::exclusive_wanted("umbriel", self.client_fp) {
+        if crate::backend::exclusive_wanted("umbriel", self.topology, self.client_fp) {
             desktop::disable_other_heads(&name, &mut self.pending_undo);
         }
         if let Some(prev) = self.prev_output.replace(name.clone()) {
@@ -318,6 +327,7 @@ impl VirtualDisplay for UmbrielDisplay {
         }
         let mut out =
             VirtualOutput::owned(0, Some((width, height, mode.refresh_hz)), Box::new(output));
+        out.refresh_mhz = Some(mhz);
         // Direct capture and absolute input find the output by its `wl_output` name.
         out.output_name = Some(name);
         Ok(out)
@@ -355,10 +365,11 @@ mod tests {
             refresh_mhz: mhz,
             current: true,
         };
-        assert!(mode_matches(&m(2560, 1600, 120_000), 2560, 1600, 120));
-        assert!(mode_matches(&m(1920, 1080, 59_940), 1920, 1080, 60));
-        assert!(!mode_matches(&m(1920, 1080, 58_000), 1920, 1080, 60));
-        assert!(!mode_matches(&m(1920, 1200, 60_000), 1920, 1080, 60));
+        assert!(mode_matches(&m(2560, 1600, 120_000), 2560, 1600, 120_000));
+        assert!(mode_matches(&m(1920, 1080, 59_940), 1920, 1080, 60_000));
+        assert!(mode_matches(&m(1920, 1080, 59_940), 1920, 1080, 59_940));
+        assert!(!mode_matches(&m(1920, 1080, 58_000), 1920, 1080, 60_000));
+        assert!(!mode_matches(&m(1920, 1200, 60_000), 1920, 1080, 60_000));
     }
 
     /// The journal reads the heads back after every `EnableHeads` undo; a backend that lists

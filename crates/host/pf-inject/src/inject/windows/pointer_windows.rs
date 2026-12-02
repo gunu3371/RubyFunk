@@ -4,8 +4,9 @@
 //! (`PEN_FLAG_INVERTED`/`ERASER`), hover — plus a `PT_TOUCH` device for wire touches
 //! (`SendInput` touch is a no-op).
 //!
-//! Synthetic pointer state goes stale in ~100 ms (`design/apollo-comparison.md`), so
-//! each device re-asserts the last frame every [`REFRESH_MS`] while in range / held.
+//! Windows cancels a synthetic pointer interaction that is not refreshed (Apollo sees that
+//! within about a second), so each device re-asserts the last frame every [`REFRESH_MS`]
+//! while in range / held.
 //! `CreateSyntheticPointerDevice` needs Win10 1809+; [`crate::pen_supported`] probes it.
 //!
 //! Frame grouping matches Linux uinput: proximity-enter lands with its position, tip
@@ -40,7 +41,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 /// Re-inject cadence while state is held (in-range pen / touching contacts). Apollo uses
-/// 50 ms against the ~100 ms staleness window; 40 ms keeps two refreshes inside it.
+/// 50 ms; 40 ms stays under it.
 const REFRESH_MS: u64 = 40;
 
 /// `GENERIC_ALL` for the desktop open — the `windows` crate models desktop rights as their own
@@ -124,11 +125,13 @@ fn inject_following_desktop(
 /// Windows pen pressure is 0..1024 (vs the wire's full-scale u16).
 const WIN_PEN_PRESSURE_MAX: u32 = 1024;
 
-/// Map a normalized [0,1] pair onto the STREAMED output's rect ([`crate::stream_target`])
-/// — the same surface SendInput absolute mouse uses. Mapping over the whole virtual
-/// desktop is only right when they coincide (Exclusive topology; the no-target fallback).
+/// Map a normalized [0,1] pair onto the STREAMED output's rect ([`crate::stream_target`]),
+/// as a synthetic pointer's `ptPixelLocation`: counted from the virtual screen's top-left,
+/// not the primary's origin. Both are the same until a monitor sits left of or above the
+/// primary.
 fn to_screen(screen: u8, x: f32, y: f32) -> POINT {
-    let (px, py) = crate::stream_target::map_normalized(screen, x as f64, y as f64);
+    let desktop = crate::stream_target::map_normalized(screen, x as f64, y as f64);
+    let (px, py) = crate::stream_target::desktop_px_to_virtual_screen(desktop);
     POINT { x: px, y: py }
 }
 
@@ -446,7 +449,7 @@ fn free_slot(contacts: &[Contact]) -> u32 {
     slot
 }
 
-/// Windows can inject at most this many simultaneous synthetic touch contacts.
+/// Most simultaneous touch contacts: the `maxCount` the device is created with.
 const MAX_CONTACTS: usize = 10;
 
 struct TouchShared {
@@ -458,7 +461,7 @@ struct TouchShared {
 
 /// `PT_TOUCH` for wire `TouchDown/Move/Up` — `SendInput` touch is a no-op. Contacts
 /// keyed by wire finger id; every frame re-injects the FULL active set, and a refresh
-/// thread re-asserts held contacts against the ~100 ms staleness auto-lift.
+/// thread re-asserts held contacts before Windows cancels them.
 pub struct SyntheticTouch {
     shared: Arc<Mutex<TouchShared>>,
     stop: Arc<AtomicBool>,

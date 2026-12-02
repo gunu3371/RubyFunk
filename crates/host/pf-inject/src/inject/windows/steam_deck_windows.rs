@@ -1,5 +1,5 @@
 //! Virtual Steam Deck on Windows via the UMDF minidriver — analogue of the Linux
-//! UHID Deck ([`super::steam_controller`]'s `SteamProto`). Shares
+//! UHID Deck (`SteamProto` in the Linux `steam_controller`). Shares
 //! [`super::steam_proto`]: the `ID_CONTROLLER_DECK_STATE` serializer, the
 //! XInput/rich mappers, the `0xEB` rumble parser.
 //!
@@ -88,8 +88,7 @@ impl PadProto for DeckWinProto {
     type State = SteamState;
     const LABEL: &'static str = "Steam Deck/Windows";
     const DEVICE: &'static str = "Steam Deck";
-    const CREATE_HINT: &'static str =
-        " (install/repair: punktfunk-host.exe driver install --gamepad)";
+    const CREATE_HINT: &'static str = " (install/repair: run the Punktfunk installer again)";
 
     fn open(&mut self, idx: u8) -> Result<DeckWinPad> {
         let p = DeckWinPad::open(idx)?;

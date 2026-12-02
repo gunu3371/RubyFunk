@@ -1,15 +1,17 @@
-//! The password prompt before a dial to a profile on a person's own account, with Windows Hello
-//! beside it: a Hello proof when this device holds the profile's key, a new key from the
-//! prompt's switch. The rules are `pf_client_core::unlock`; this file runs them off the UI
-//! thread and draws the prompt as a root sheet, like the picker.
+//! The prompt before a dial to a profile on a person's own account, which asks for its
+//! password, or to a locked profile, which asks for its PIN; with Windows Hello beside it: a
+//! Hello proof when this device holds the profile's key, a new key from the prompt's switch.
+//! The rules are `pf_client_core::unlock`; this file runs them off the UI thread and draws the
+//! prompt as a root sheet, like the picker.
 
 use super::style::*;
-use super::{AppCtx, AsyncSetState, Screen, Target};
+use super::{AppCtx, AsyncSetState, ConnectRequest, Screen};
 use crate::hello::{self, Hello};
 use pf_client_core::library::HostApi;
-use pf_client_core::profiles::{ListedProfile, UnlockNeed};
+use pf_client_core::profiles::{ListedProfile, Relisted, UnlockNeed};
 use pf_client_core::unlock::{self, DeviceKey, Gate};
 use pf_fluent::Palette;
+use pf_l10n::{client, common};
 use punktfunk_core::quic::v2::msg::{ProfileUnlock, Zeroizing};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -33,7 +35,9 @@ pub(crate) struct UnlockAsk {
     error: Option<String>,
     /// The switch enrols a Windows Hello key instead of staying signed in.
     hello: bool,
-    /// The typed password: the one copy this shell keeps, in a buffer that wipes.
+    /// It asks for the profile's PIN, not an account password.
+    pin: bool,
+    /// The typed password or PIN: the one copy this shell keeps, in a buffer that wipes.
     password: Arc<Mutex<Zeroizing<Vec<u8>>>>,
     on: Arc<AtomicBool>,
     submit: Submit,
@@ -52,7 +56,7 @@ impl UnlockAsk {
     pub(crate) fn abandon(&self) {
         *self.password.lock().unwrap() = Zeroizing::new(Vec::new());
         self.submit.lock().unwrap().take();
-        self.back.call(Screen::Hosts);
+        self.back.call(Screen::Home);
     }
 }
 
@@ -61,7 +65,7 @@ impl UnlockAsk {
 /// own, since Hello blocks.
 pub(crate) fn before_dial(
     ctx: &Arc<AppCtx>,
-    target: Target,
+    target: ConnectRequest,
     pin: Option<[u8; 32]>,
     row: ListedProfile,
     set_screen: &AsyncSetState<Screen>,
@@ -93,7 +97,7 @@ pub(crate) fn before_dial(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn after_refusal(
     ctx: &Arc<AppCtx>,
-    target: Target,
+    target: ConnectRequest,
     pin: Option<[u8; 32]>,
     id: String,
     error: Option<String>,
@@ -107,13 +111,13 @@ pub(crate) fn after_refusal(
         .name("pf-unlock".into())
         .spawn(move || {
             let row = super::profiles::relisted(&ctx, &target, pin, &id);
-            let (Some(row), Some(box_fp)) = (row, pin) else {
+            let (Relisted::Listed(row), Some(box_fp)) = (row, pin) else {
                 st.call(error.unwrap_or_else(|| {
                     pf_client_core::trust::connect_reject_message(
                         punktfunk_core::reject::RejectReason::ProfileLocked,
                     )
                 }));
-                return ss.call(Screen::Hosts);
+                return ss.call(Screen::Home);
             };
             let hello = hello::supported();
             let keys = hello.then_some(Hello);
@@ -121,14 +125,14 @@ pub(crate) fn after_refusal(
                 .as_ref()
                 .and_then(|h| DeviceKey::new(h, &box_fp, &row.id));
             let gate = unlock::after_refusal(row.unlock, key.as_ref(), sent, error);
-            Step::new(&ctx, target, box_fp, row, hello, &ss).run(gate, key.as_ref(), Box::new(go));
+            Step::new(&ctx, target, box_fp, *row, hello, &ss).run(gate, key.as_ref(), Box::new(go));
         });
 }
 
 /// One profile's unlock on a worker thread, from its gate to the dial.
 struct Step {
     ctx: Arc<AppCtx>,
-    target: Target,
+    target: ConnectRequest,
     box_fp: [u8; 32],
     row: ListedProfile,
     hello: bool,
@@ -138,7 +142,7 @@ struct Step {
 impl Step {
     fn new(
         ctx: &Arc<AppCtx>,
-        target: Target,
+        target: ConnectRequest,
         box_fp: [u8; 32],
         row: ListedProfile,
         hello: bool,
@@ -187,7 +191,7 @@ impl Step {
 }
 
 /// `target`'s management API, pinned to the box the proof names.
-fn api(ctx: &AppCtx, target: &Target, box_fp: [u8; 32]) -> HostApi {
+fn api(ctx: &AppCtx, target: &ConnectRequest, box_fp: [u8; 32]) -> HostApi {
     let mgmt = target
         .host
         .mgmt_port
@@ -196,12 +200,13 @@ fn api(ctx: &AppCtx, target: &Target, box_fp: [u8; 32]) -> HostApi {
     HostApi::new(addr, mgmt, port, &ctx.identity, Some(box_fp))
 }
 
-/// Raises the prompt for `row`. Sign in builds the unlock on a worker (a new Hello key shows
-/// Hello's own prompt) and hands it to `go`; a password the wire refuses reopens the prompt.
+/// Raises the prompt for `row`, its PIN form for a locked profile. Sign in builds the unlock on
+/// a worker (a new Hello key shows Hello's own prompt) and hands it to `go`, and what was typed
+/// is wiped as the worker ends; a password or PIN the wire refuses reopens the prompt.
 #[allow(clippy::too_many_arguments)]
 fn prompt(
     ctx: &Arc<AppCtx>,
-    target: Target,
+    target: ConnectRequest,
     box_fp: [u8; 32],
     row: ListedProfile,
     hello: bool,
@@ -210,11 +215,12 @@ fn prompt(
     go: Go,
 ) {
     let Some(set) = ctx.shared.set_unlock.lock().unwrap().clone() else {
-        return set_screen.call(Screen::Hosts);
+        return set_screen.call(Screen::Home);
     };
     let (name, host) = (row.display_name.clone(), target.host.name.clone());
+    let pin = row.unlock.pin();
     let (ctx2, ss) = (ctx.clone(), set_screen.clone());
-    let submit = move |password: Zeroizing<Vec<u8>>, on: bool| {
+    let submit = move |typed: Zeroizing<Vec<u8>>, on: bool| {
         let _ = std::thread::Builder::new()
             .name("pf-unlock".into())
             .spawn(move || {
@@ -222,7 +228,11 @@ fn prompt(
                 let key = keys
                     .as_ref()
                     .and_then(|h| DeviceKey::new(h, &box_fp, &row.id));
-                match unlock::prompt_unlock(password, on, key.as_ref()) {
+                let made = match pin {
+                    true => unlock::pin_unlock(&typed, on, key.as_ref()),
+                    false => unlock::prompt_unlock(typed, on, key.as_ref()),
+                };
+                match made {
                     Ok(u) => go(Some(u)),
                     Err(line) => {
                         let error = Some(line.to_string());
@@ -237,6 +247,7 @@ fn prompt(
         host,
         error,
         hello,
+        pin,
         password: Arc::new(Mutex::new(Zeroizing::new(Vec::new()))),
         on: Arc::new(AtomicBool::new(false)),
         submit: Arc::new(Mutex::new(Some(Box::new(submit)))),
@@ -245,28 +256,27 @@ fn prompt(
 }
 
 /// The prompt overlay, in its own root slot: the profile's name, the host's sentence, the
-/// masked field, the one switch (off), Cancel and Sign in.
+/// masked field for the password or the PIN, the one switch (off), Sign in and Cancel.
+/// `progress` is the sheet's entrance (0 → 1).
 pub(crate) fn unlock_slot(
     pal: &Palette,
     ask: &Option<UnlockAsk>,
     set_unlock: &AsyncSetState<Option<UnlockAsk>>,
+    progress: f64,
 ) -> View {
     let Some(a) = ask else {
         return Border::new().into();
     };
+    let intro = match a.pin {
+        true => client::unlock_pin_intro(&a.host),
+        false => client::unlock_intro(&a.host),
+    };
     let mut body: Vec<View> = vec![
-        text(format!("Sign in as {}", a.name))
-            .font_size(20.0)
-            .font_weight(FontWeight::BOLD)
+        sheet_title(&client::unlock_title(&a.name)),
+        muted(pal, intro)
+            .font_size(13.0)
             .text_wrapping(TextWrapping::Wrap)
             .into(),
-        muted(
-            pal,
-            format!("Enter the password for this account on {}.", a.host),
-        )
-        .font_size(13.0)
-        .text_wrapping(TextWrapping::Wrap)
-        .into(),
     ];
     if let Some(error) = &a.error {
         body.push(
@@ -280,9 +290,14 @@ pub(crate) fn unlock_slot(
     }
     // Each change replaces the copy, and the replaced one wipes as it drops.
     let typed = a.password.clone();
+    let field = match a.pin {
+        true => PasswordBox::new()
+            .header(client::unlock_pin())
+            .placeholder_text(client::unlock_pin_placeholder()),
+        false => PasswordBox::new().header(client::unlock_password()),
+    };
     body.push(
-        PasswordBox::new()
-            .header("Password")
+        field
             .password_reveal_mode(PasswordRevealMode::Peek)
             .on_password_changed(move |p: Rc<str>| {
                 *typed.lock().unwrap() = Zeroizing::new(p.as_bytes().to_vec());
@@ -294,12 +309,12 @@ pub(crate) fn unlock_slot(
         ToggleSwitch::new()
             .is_on(false)
             .header(if a.hello {
-                "Unlock with Windows Hello on this device"
+                client::unlock_with_biometry("Windows Hello")
             } else {
-                "Stay signed in on this device"
+                client::unlock_stay_signed_in().to_string()
             })
-            .on_content("On")
-            .off_content("Off")
+            .on_content(common::common_on())
+            .off_content(common::common_off())
             .on_toggled(move |v: bool| on.store(v, Ordering::SeqCst))
             .into(),
     );
@@ -322,16 +337,12 @@ pub(crate) fn unlock_slot(
         }
     };
     let click = cancel.clone();
-    body.push(
-        hstack((
-            button("Cancel").on_click(click),
-            button("Sign in")
-                .style(ButtonStyle::Accent)
-                .on_click(sign_in),
-        ))
-        .spacing(8.0)
-        .horizontal_alignment(HorizontalAlignment::Right)
-        .into(),
-    );
-    sheet(pal, vstack(body).spacing(14.0), 480.0, 1.0, cancel)
+    body.push(sheet_actions(vec![
+        button(client::unlock_sign_in())
+            .style(ButtonStyle::Accent)
+            .on_click(sign_in)
+            .into(),
+        button(common::common_cancel()).on_click(click).into(),
+    ]));
+    sheet(pal, vstack(body).spacing(14.0), 480.0, progress, cancel)
 }

@@ -10,7 +10,7 @@
 //! native plane they are the two certificate fingerprints. A browser presents no certificate, so
 //! `client_fp` has to come from a key it holds and `host_fp` from the certificate hash it pinned
 //! to connect (`design/web-client-implementation-plan.md`, Phase 3). Resolving them here, from a
-//! connection, is what would have forced a second ceremony.
+//! connection, would force a second ceremony.
 //!
 //! A lapsed or re-armed window mints nothing (`consume_window`; tests at the
 //! foot). Protocol: `punktfunk_core::quic::pake`. Access stored via
@@ -77,7 +77,7 @@ where
 /// `client_fp` and `host_fp` are the SPAKE2 identities: whatever the caller binds this pairing
 /// to. Getting them wrong does not fail loudly — it yields a different key and a MAC mismatch,
 /// which is indistinguishable from a wrong PIN, so the caller owns that decision deliberately.
-// Eight orthogonal inputs, not a struct waiting to happen: the two identities are the whole
+// Seven orthogonal inputs, not a struct waiting to happen: the two identities are the whole
 // point of the signature, and grouping them would hide the decision the caller has to make.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn pair_ceremony<W, R>(
@@ -103,7 +103,7 @@ where
     tracing::info!(
         name = %name,
         client = %client_fp_hex,
-        "PAIRING REQUEST — verifying against the armed PIN"
+        "pairing request — verifying against the armed PIN"
     );
 
     // `false` = SPAKE2 role B. Identities are the cert we presented and the cert we received.
@@ -150,7 +150,7 @@ where
         .map_err(|_| anyhow!("pairing timed out sending the result"))??;
     wire.shutdown().await;
     // 5 s: wait for the client to ACK PairResult before we close. A vanished
-    // peer must not occupy the sequential host.
+    // peer holds this connection no longer than that.
     let _ = tokio::time::timeout(std::time::Duration::from_secs(5), conn.closed()).await;
     conn.close(0, b"pairing done");
     anyhow::ensure!(verified, "pairing rejected (wrong PIN)");
@@ -158,18 +158,12 @@ where
     Ok(())
 }
 
-/// Snapshot access, then prove this is still the PIN we started with, then disarm.
-/// Reverse order fails open: [`NativePairing::add_with_access`] treats a missing
-/// choice as full/permanent. `Err` if the window lapsed or was re-armed — leave
-/// the live window untouched so a stalling client cannot wipe the next one.
+/// Take the window this ceremony's PIN belongs to, with its access choice. `Err` if it
+/// lapsed, was re-armed, or another ceremony took it first: the live window stays armed, so a
+/// stalling client can't wipe the next one, and one PIN buys one guess.
 fn consume_window(np: &NativePairing, pin: &str) -> Result<Option<crate::native_pairing::Access>> {
-    let access = np.armed_access();
-    anyhow::ensure!(
-        np.current_pin().as_deref() == Some(pin),
-        "the pairing window lapsed while the ceremony was running"
-    );
-    np.disarm();
-    Ok(access)
+    np.take_window(pin)
+        .context("the pairing window lapsed while the ceremony was running")
 }
 
 #[cfg(test)]
@@ -201,6 +195,7 @@ mod tests {
         let pin = np.arm_for(Duration::from_secs(60), None, Some(controller_4h()));
         assert_eq!(consume_window(&np, &pin).unwrap(), Some(controller_4h()));
         assert!(np.current_pin().is_none(), "single-use: window consumed");
+        assert!(consume_window(&np, &pin).is_err(), "one PIN, one ceremony");
 
         // Duration::ZERO is already past when read: refuse, do not mint full/permanent.
         let pin = np.arm_for(Duration::ZERO, None, Some(controller_4h()));

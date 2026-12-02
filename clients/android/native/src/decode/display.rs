@@ -8,15 +8,17 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use super::latency::{now_realtime_ns, take_by_pts};
+use super::latency::now_realtime_ns;
 use super::RENDERED_CAP;
+use crate::codec_format::{picture_dims, take_by_pts};
+use crate::colour::{layer_space, negotiated_space, reported_space, Space};
 use crate::sys::now_monotonic_ns;
 
 /// State shared between the decode loop and the `AMediaCodec` `OnFrameRendered` callback (which
 /// fires on a codec-internal thread): rendered frames awaiting their render timestamp, so the HUD
 /// gets the spec's `display` stage (decoded→displayed) and the `capture→displayed` end-to-end
-/// headline (`design/stats-unification.md` — this replaces Android's v1 `capture→decoded`
-/// endpoint whenever the platform delivers render callbacks).
+/// headline (`design/stats-unification.md`; without render callbacks the headline stays
+/// `capture→decoded`).
 pub(super) struct DisplayTracker {
     stats: Arc<crate::stats::VideoStats>,
     /// Live host-minus-client clock offset (ns) for the skew-corrected end-to-end sample —
@@ -29,16 +31,16 @@ pub(super) struct DisplayTracker {
     /// must not know about audio, and the audio thread cannot see the glass).
     ///
     /// Published RAW. The HUD shaves the OS present floor off its shown display / end-to-end
-    /// numbers (`StatsOverlay.osFloorMs` — metrics report what Punktfunk controls), but sound has
+    /// numbers (`shave_os_floor`, set in `session/planes.rs`), but sound has
     /// to reach the ear when the light reaches the eye, and a floor-shaved reference would place
     /// audio a whole latch period early on every device. Presentation policy, not physics.
     video_e2e: Arc<AtomicU64>,
-    /// Always-on latch/display accumulator for the presenter's 1 Hz `pf-present` line —
-    /// independent of the HUD gate, so a HUD-off A/B stays measurable from logcat.
+    /// Always-on latch/display accumulator for the presenter's 1 Hz `pf.present` line —
+    /// independent of the HUD gate, so a HUD-off run stays measurable from logcat.
     meter: Arc<super::sink::PresentMeter>,
     /// `(pts_us, (decoded_real_ns, released_real_ns))` of frames released with `render = true`, in
     /// release order, awaiting their callback. Pushed on EVERY render (no HUD gate — the ring is
-    /// a 64-tuple bound and the latch metric wants to exist when nobody is watching).
+    /// bounded by `RENDERED_CAP` and the latch metric wants to exist when nobody is watching).
     rendered: Mutex<VecDeque<(u64, (i128, i128))>>,
 }
 
@@ -75,14 +77,14 @@ impl DisplayTracker {
 /// Register [`on_frame_rendered`] on the codec (`AMediaCodec_setOnFrameRenderedCallback`,
 /// **API 33** — "Available since Android T" per the NDK header; only the *Java* listener dates
 /// back further). That sits above the API-28 floor, so the entry point is dlsym-resolved at
-/// runtime like [`try_set_frame_rate`] — hard-linking it (as 0.9.0 shipped) made
-/// `System.loadLibrary` fail on every pre-Android-13 device, taking down all of `NativeBridge`.
+/// runtime like [`try_set_frame_rate`]: hard-linking it would make `System.loadLibrary` fail
+/// on every pre-Android-13 device, taking down all of `NativeBridge`.
 /// The `ndk` wrapper has no binding and the call needs the raw codec pointer, which is what the
 /// vendored crate's public `as_ptr` patch is for. Returns the userdata pointer holding a leaked
 /// `Arc<DisplayTracker>` refcount; the caller MUST reclaim it with [`release_render_callback`]
 /// AFTER dropping the codec (`AMediaCodec_delete` is what guarantees no further callback can
 /// fire). `None` (nothing to reclaim) if the symbol is absent (API < 33) or the platform refused —
-/// the HUD then simply has no `display` stage, exactly the pre-callback behaviour.
+/// the HUD then simply has no `display` stage.
 pub(super) fn install_render_callback(
     codec: &MediaCodec,
     tracker: &Arc<DisplayTracker>,
@@ -106,10 +108,9 @@ pub(super) fn install_render_callback(
             crate::sym::<SetOnFrameRenderedFn>(lib, c"AMediaCodec_setOnFrameRenderedCallback")
         else {
             // No confirmed present ⇒ no `display` stage AND no reference for the audio plane's A/V
-            // sync, which then stays inert and leaves the ring exactly as it was. The release
-            // instant is NOT substituted: releases target a future vsync, so it runs a whole latch
-            // period (8-21 ms measured) ahead of glass — well outside the loop's deadband, i.e. it
-            // would place audio early on every frame while looking like it was working.
+            // sync, which then stays inert. The release instant is NOT substituted: releases
+            // target a future vsync, so it runs a latch period ahead of glass — well outside the
+            // loop's deadband — and would place audio early on every frame.
             log::info!(
                 "decode: no render callback on this API level (<33) — no display stage, no A/V sync"
             );
@@ -178,7 +179,7 @@ unsafe extern "C" fn on_frame_rendered(
         pts_us,
     );
     let pts_ns = pts_us.saturating_mul(1000);
-    // Always-on half: the presenter's pf-present line reads these with the HUD off.
+    // Always-on half: the presenter's pf.present line reads these with the HUD off.
     t.meter
         .note_latch(paired.and_then(|(_, r)| crate::stats::sane_us(displayed_ns - r)));
     // Above the HUD gate: the audio plane steers by `video_e2e`. Only the stats lock waits for it.
@@ -214,18 +215,12 @@ pub(super) fn apply_dataspace(
     }
 }
 
-/// The decoder's picture size: the crop rect when the output format carries one (1080 rows decode
-/// into a 1088-row buffer), else its width × height. `None` before a format is known.
-///
-/// The NDK format holds the crop as one inclusive rect under `crop`. Only Java's `MediaFormat`
-/// splits it into `crop-left`…`crop-bottom`, so those keys never exist here.
+/// The decoder's picture size ([`picture_dims`] over its output format); `None` before a format
+/// is known.
 pub(super) fn picture_size(codec: &MediaCodec) -> Option<(i32, i32)> {
     let fmt = codec.output_format();
     let (w, h) = (fmt.i32("width")?, fmt.i32("height")?);
-    Some(match fmt.rect("crop") {
-        Some((l, t, r, b)) if r >= l && b >= t => (r - l + 1, b - t + 1),
-        _ => (w, h),
-    })
+    Some(picture_dims(w, h, fmt.rect("crop")))
 }
 
 /// The dataspace a format change leaves: the stream's own colour, else the decoder's report.
@@ -238,58 +233,29 @@ pub(super) fn stream_dataspace(
         .or_else(|| reported_dataspace(codec))
 }
 
-/// Map the decoder's reported output colour to a dataspace: BT.2020 PQ or HLG, BT.709 for SDR
-/// (sRGB when full range), `None` without a transfer. Codec2 fills a decoder that reports nothing
-/// with its BT.709 default, so SDR here does not prove the stream is SDR. The integer values are
-/// the Android MediaFormat colour constants the NDK shares: COLOR_TRANSFER SDR_VIDEO = 3,
-/// ST2084 = 6 (PQ/HDR10), HLG = 7; COLOR_RANGE FULL = 1, LIMITED = 2.
+/// The decoder's reported output colour ([`reported_space`]) as a dataspace.
 fn reported_dataspace(codec: &MediaCodec) -> Option<DataSpace> {
     let fmt = codec.output_format();
-    let full_range = fmt.i32("color-range") == Some(1);
-    match fmt.i32("color-transfer") {
-        Some(6) => Some(if full_range {
-            DataSpace::Bt2020Pq
-        } else {
-            DataSpace::Bt2020ItuPq
-        }),
-        Some(7) => Some(if full_range {
-            DataSpace::Bt2020Hlg
-        } else {
-            DataSpace::Bt2020ItuHlg
-        }),
-        Some(3) => Some(if full_range {
-            DataSpace::Srgb
-        } else {
-            DataSpace::Bt709
-        }),
-        _ => None, // unspecified
-    }
+    reported_space(fmt.i32("color-transfer"), fmt.i32("color-range")).map(ndk_space)
 }
 
-/// The `ADataSpace` the presenters tag buffers with, from the *negotiated* colour
-/// ([`ColorInfo`], carried on Welcome): the wire contract's source, not what the decoder echoes
-/// (many omit `color-transfer`). Never `0`: an untagged ASurfaceControl layer defaults to sRGB,
-/// which shows studio-range black (16) as grey.
-///
-/// Full-range SDR is tagged sRGB: a desktop's pixels are sRGB-encoded, and SurfaceFlinger
-/// treats BT.709's transfer the same way. Studio-range SDR (an older host) is BT709.
+/// The dataspace the presenters tag buffers with ([`negotiated_space`]).
 pub(super) fn color_dataspace(color: &punktfunk_core::quic::ColorInfo) -> DataSpace {
-    use punktfunk_core::quic::ColorInfo;
-    let full = color.full_range != 0;
-    match (color.transfer, full) {
-        (ColorInfo::TRC_PQ, true) => DataSpace::Bt2020Pq,
-        (ColorInfo::TRC_PQ, false) => DataSpace::Bt2020ItuPq,
-        (ColorInfo::TRC_HLG, true) => DataSpace::Bt2020Hlg,
-        (ColorInfo::TRC_HLG, false) => DataSpace::Bt2020ItuHlg,
-        (_, true) => DataSpace::Srgb,
-        (_, false) => DataSpace::Bt709,
-    }
+    ndk_space(negotiated_space(color))
 }
 
-/// [`color_dataspace`] as an ASurfaceControl layer on `sdk` takes it. Android 10 aborts the
-/// process and 11 ignores anything but sRGB, scRGB, P3 and full-range PQ, so `None` there sends
-/// a studio-range session to the SurfaceView, whose decoder tags its own buffers.
+/// The `ADataSpace` an ASurfaceControl layer on `sdk` takes ([`layer_space`]).
 pub(super) fn layer_dataspace(color: &punktfunk_core::quic::ColorInfo, sdk: u32) -> Option<i32> {
-    let ds = color_dataspace(color);
-    (sdk >= 31 || matches!(ds, DataSpace::Srgb | DataSpace::Bt2020Pq)).then(|| i32::from(ds))
+    layer_space(color, sdk).map(|space| i32::from(ndk_space(space)))
+}
+
+fn ndk_space(space: Space) -> DataSpace {
+    match space {
+        Space::Srgb => DataSpace::Srgb,
+        Space::Bt709 => DataSpace::Bt709,
+        Space::Bt2020Pq => DataSpace::Bt2020Pq,
+        Space::Bt2020ItuPq => DataSpace::Bt2020ItuPq,
+        Space::Bt2020Hlg => DataSpace::Bt2020Hlg,
+        Space::Bt2020ItuHlg => DataSpace::Bt2020ItuHlg,
+    }
 }

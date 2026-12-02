@@ -4,6 +4,7 @@
 //! network or disk rides a [`ConsoleCmd`] — the overlay never blocks. A result that answers
 //! a command carries that command's [`RequestKey`].
 
+use crate::library::LibraryGame;
 use punktfunk_core::quic::v2::msg::ProfileUnlock;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, VecDeque};
@@ -45,6 +46,10 @@ pub struct PresetChip {
     /// "inherits" — the safe half, since that is where the console writes.
     #[serde(default)]
     pub bitrate_kbps: Option<u32>,
+    /// The host screen this preset pins (`SettingsOverlay::host_screen`); `None` leaves it to
+    /// the host card. The card's Screen section and line show it ([`HostRow::screen_preset`]).
+    #[serde(default)]
+    pub host_screen: Option<String>,
 }
 
 /// Home carousel row, fully resolved by the service thread. The shell renders it
@@ -54,8 +59,7 @@ pub struct HostRow {
     /// Fingerprint when pinned, else `addr:port` — cursor identity across snapshot churn.
     pub key: String,
     /// The store record's stable id (`KnownHost::id`), what "Make default host" points at.
-    /// `None` on a merely discovered row, and on any row a producer built before this
-    /// field existed — `serde(default)` because Android's bridge is one of them.
+    /// `None` on a merely discovered row; `serde(default)` for a producer that omits it.
     #[serde(default)]
     pub id: Option<String>,
     pub name: String,
@@ -70,11 +74,19 @@ pub struct HostRow {
     pub online: bool,
     /// Management API port (mDNS TXT or store).
     pub mgmt_port: u16,
-    /// Offline with a stored MAC: Wake & Connect is offered.
+    /// Offline with a stored MAC: the menu's Wake is offered.
     pub can_wake: bool,
+    /// Auto-wake is off (`Settings::auto_wake`): OK on a sleeping host dials and sends no
+    /// packet, and its card promises no wake. The menu's Wake stays. A producer that omits
+    /// the field wakes on OK.
+    #[serde(default)]
+    pub auto_wake_off: bool,
     /// Per-host clipboard share while streaming (`KnownHost::clipboard_sync`).
     #[serde(default)]
     pub clipboard_sync: bool,
+    /// Dial and probe the saved address alone (`KnownHost::keep_addr`).
+    #[serde(default)]
+    pub keep_addr: bool,
     /// Last successful connect, UNIX seconds.
     pub last_used: Option<u64>,
     /// OS-identity chain: live advert preferred, else stored. Empty = unknown.
@@ -107,6 +119,16 @@ pub struct HostRow {
     /// only while `remember` is set ([`Self::remembered`]); otherwise a connect asks.
     #[serde(default)]
     pub profile: Option<pf_client_core::profiles::ProfilePick>,
+    /// The screens this host offers this device and its pick (`GET /api/v1/display/targets`).
+    /// `None` until the host answers, and from a host without the route: then there is no
+    /// Screen section.
+    #[serde(default)]
+    pub screens: Option<pf_client_core::display_targets::Targets>,
+    /// This device's own host ([`pf_client_core::trust::local`]): its titles start on this
+    /// screen with no stream, and no stream verb is offered. A producer that never sets it
+    /// streams every host, as before.
+    #[serde(default)]
+    pub local: bool,
 }
 
 #[cfg(test)]
@@ -130,6 +152,12 @@ impl HostRow {
 }
 
 impl HostRow {
+    /// OK on this card wakes its host before it connects: the host sleeps, has a MAC, and
+    /// Auto-wake is on.
+    pub fn wakes_on_ok(&self) -> bool {
+        !self.online && self.can_wake && !self.auto_wake_off
+    }
+
     /// The host half of [`Self::key`]: commands, bindings and the store address the host,
     /// never a pinned card's composite key.
     pub fn host_key(&self) -> &str {
@@ -140,6 +168,16 @@ impl HostRow {
     /// the one a connect plays as without asking.
     pub fn remembered(&self) -> Option<&pf_client_core::profiles::ProfilePick> {
         self.profile.as_ref().filter(|p| p.remember)
+    }
+
+    /// The preset OK on this card connects with, a pinned card's own or the host's default,
+    /// when it pins the host screen.
+    pub(crate) fn screen_preset(&self) -> Option<pf_client_core::display_targets::BoundPreset<'_>> {
+        let chip = self.pin.as_ref().or(self.bound_preset.as_ref())?;
+        Some(pf_client_core::display_targets::BoundPreset {
+            name: &chip.name,
+            host_screen: chip.host_screen.as_deref()?,
+        })
     }
 }
 
@@ -294,6 +332,12 @@ struct ConsoleState {
     /// One-shot toast. The shell `take`s it on the next sync — unlike [`PairPhase`]
     /// there is no modal state, so a take-once string is the whole protocol.
     notice: Option<String>,
+    /// The host's sentence for the held launch it did not start, taken on the next sync.
+    launch_refused: Option<String>,
+    /// The answer to the last [`ConsoleCmd::LaunchLocal`], taken on the next sync.
+    local_launch: Option<pf_client_core::library::LocalLaunch>,
+    /// This device's code, from a host whose identity loads after the console is built.
+    device_code: Option<String>,
     /// What the host bundles, for the Licences screen. Kept once sent.
     licenses: Option<Arc<Vec<LicenseSection>>>,
     /// The latest controller reading while the input test is on.
@@ -306,6 +350,33 @@ struct ConsoleState {
     avatars: Vec<(String, Arc<[u8]>)>,
     /// The profile unlock the last `Launch` carries, until its dial takes it.
     unlock: Option<ProfileUnlock>,
+    /// Answers to [`ConsoleCmd::FetchHidden`] by fingerprint and profile, each taken once.
+    hidden: Vec<(String, String, HiddenAnswer)>,
+    /// Answers to [`ConsoleCmd::SetHidden`], in order.
+    hide_answers: Vec<HideAnswer>,
+    /// A session streams from this console's process: the host list is off screen.
+    streaming: bool,
+}
+
+/// What a host answered [`ConsoleCmd::FetchHidden`] with.
+#[derive(Clone, Serialize, Deserialize)]
+pub enum HiddenAnswer {
+    Listed(Vec<LibraryGame>),
+    /// The phrase says why.
+    Failed(String),
+}
+
+/// What a [`ConsoleCmd::SetHidden`] came to, echoing the command's host, profile and title.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct HideAnswer {
+    pub fp_hex: String,
+    pub profile: String,
+    pub app_id: String,
+    pub hidden: bool,
+    /// The host took it: the title leaves that shelf, or joins it.
+    pub done: bool,
+    /// The line to show ([`pf_client_core::hide::Outcome::notice`]).
+    pub notice: String,
 }
 
 /// What a host answered [`ConsoleCmd::FetchProfiles`] with.
@@ -319,14 +390,20 @@ pub enum ProfilesAnswer {
 }
 
 /// One reading of the controller under test. `held` names buttons by Xbox position: `A` `B`
-/// `X` `Y` `LB` `RB` `LT` `RT` `Back` `Start` `Guide` `LS` `RS` `Up` `Down` `Left` `Right`.
-/// `axes` are `LX` `LY` `RX` `RY` (−1…1, +y down) and `LT` `RT` (0…1).
+/// `X` `Y` `LB` `RB` `LT` `RT` `Back` `Start` `Guide` `LS` `RS` `Up` `Down` `Left` `Right`,
+/// then `Misc`, the rear `L4` `R4` `L5` `R5`, and trackpad clicks: `Touchpad` (a Valve pad's
+/// right pad) and `LPad` (its left). `axes` are `LX` `LY` `RX` `RY` (−1…1, +y down) and `LT`
+/// `RT` (0…1); a touched trackpad adds `<pad>X` `<pad>Y` (−1…1, +y down), absent untouched.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct PadTestState {
     #[serde(default)]
     pub held: Vec<String>,
     #[serde(default)]
     pub axes: Vec<(String, f32)>,
+    /// The pad read, as its wire byte, when the pads push shows it as another kind (a Mac's
+    /// GameController twin of a Steam Controller 2) or not at all. Absent: the driving pad.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pref: Option<u8>,
 }
 
 /// An input device that is not a controller: `kind` is `keyboard`, `mouse` or `other`.
@@ -351,6 +428,16 @@ pub struct LicenseSection {
 pub struct ConsoleShared(Arc<Mutex<ConsoleState>>);
 
 impl ConsoleShared {
+    /// A session streams, from its first frame until it ends or fails. The service leaves
+    /// the hosts alone meanwhile: one of them is streaming.
+    pub fn streaming(&self) -> bool {
+        self.0.lock().unwrap().streaming
+    }
+
+    pub(crate) fn set_streaming(&self, on: bool) {
+        self.0.lock().unwrap().streaming = on;
+    }
+
     pub fn set_hosts(&self, hosts: Vec<HostRow>) {
         let mut s = self.0.lock().unwrap();
         if s.hosts != hosts {
@@ -480,6 +567,28 @@ impl ConsoleShared {
         self.0.lock().unwrap().profiles.remove(fp_hex)
     }
 
+    /// What `profile` hides on the host pinned as `fp_hex`. A newer one replaces an untaken one.
+    pub fn set_hidden_list(&self, fp_hex: &str, profile: &str, answer: HiddenAnswer) {
+        let mut s = self.0.lock().unwrap();
+        s.hidden
+            .retain(|(f, p, _)| (f.as_str(), p.as_str()) != (fp_hex, profile));
+        s.hidden.push((fp_hex.into(), profile.into(), answer));
+    }
+
+    pub(crate) fn take_hidden_list(&self, fp_hex: &str, profile: &str) -> Option<HiddenAnswer> {
+        let mut s = self.0.lock().unwrap();
+        let at = (s.hidden.iter()).position(|(f, p, _)| f == fp_hex && p == profile)?;
+        Some(s.hidden.remove(at).2)
+    }
+
+    pub fn set_hide_answer(&self, answer: HideAnswer) {
+        self.0.lock().unwrap().hide_answers.push(answer);
+    }
+
+    pub(crate) fn take_hide_answers(&self) -> Vec<HideAnswer> {
+        std::mem::take(&mut self.0.lock().unwrap().hide_answers)
+    }
+
     /// The encoded picture at `url`, as [`ConsoleCmd::FetchAvatar`] named it.
     pub fn set_avatar(&self, url: &str, bytes: Vec<u8>) {
         let mut s = self.0.lock().unwrap();
@@ -497,6 +606,35 @@ impl ConsoleShared {
 
     pub(crate) fn take_notice(&self) -> Option<String> {
         self.0.lock().unwrap().notice.take()
+    }
+
+    /// The host did not start the held launch and said why: the hold says this and stops
+    /// waiting. With no hold up it is dropped.
+    pub fn set_launch_refused(&self, text: String) {
+        self.0.lock().unwrap().launch_refused = Some(text);
+    }
+
+    pub(crate) fn take_launch_refused(&self) -> Option<String> {
+        self.0.lock().unwrap().launch_refused.take()
+    }
+
+    /// What the host said to [`ConsoleCmd::LaunchLocal`]. With no hold up, a refusal is a toast.
+    pub fn set_local_launch(&self, answer: pf_client_core::library::LocalLaunch) {
+        self.0.lock().unwrap().local_launch = Some(answer);
+    }
+
+    pub(crate) fn take_local_launch(&self) -> Option<pf_client_core::library::LocalLaunch> {
+        self.0.lock().unwrap().local_launch.take()
+    }
+
+    /// This device's code ([`crate::shell::ConsoleOptions::device_code`]), for a host that
+    /// learns it after the console is built.
+    pub fn set_device_code(&self, code: String) {
+        self.0.lock().unwrap().device_code = Some(code);
+    }
+
+    pub(crate) fn take_device_code(&self) -> Option<String> {
+        self.0.lock().unwrap().device_code.take()
     }
 
     /// The unlock the `Launch` just taken carries, for its dial. Only an embedder whose console
@@ -564,8 +702,8 @@ pub enum ConsoleCmd {
     /// not as a notice — the takeover narrates it and holds the Apply button.
     ///
     /// A second connect, not the running stream's: the console offers this out of session,
-    /// and a burst down a live stream is what the host's keyframe-at-probe-end guard exists
-    /// to survive rather than something to invite.
+    /// and a burst down a live stream is something the ABR controller recovers from
+    /// (`on_probe_active` asks for a keyframe), not something to invite.
     SpeedTest {
         key: String,
         addr: String,
@@ -657,6 +795,11 @@ pub enum ConsoleCmd {
         key: String,
         on: bool,
     },
+    /// Per-host: dial and probe the saved address alone (`KnownHost::keep_addr`).
+    SetKeepAddress {
+        key: String,
+        on: bool,
+    },
     /// Forget a saved host's identity and keep the record: its pin and paired flag clear, so
     /// the next connect asks for a PIN again. `key` as in [`Self::ForgetHost`].
     UnpairHost {
@@ -689,9 +832,10 @@ pub enum ConsoleCmd {
         choice: Option<usize>,
     },
     /// Platform-only pad work. `action` is [`crate::screens::players::PadAction::id`];
-    /// `pad_key` indexes [`crate::screens::Ctx::pads`] and is empty when the pad list
-    /// cannot name the device. One command, not one per button: the host's answer is
-    /// always "do it, report as a notice", and a command per grant would span three crates.
+    /// `pad_key` is the `PadInfo::key` of an entry in [`crate::screens::Ctx::pads`], empty
+    /// when the pad list cannot name the device. One command, not one per button: the host's
+    /// answer is always "do it, report as a notice", and a command per grant would span three
+    /// crates.
     PadAction {
         action: String,
         pad_key: String,
@@ -710,6 +854,18 @@ pub enum ConsoleCmd {
         /// the screen already settled.
         label: String,
     },
+    /// Write a Screen row's pick on the host (`PUT /api/v1/display/clients/{fp}`). Same lane as
+    /// [`Self::HostAction`]; a refusal is a notice, and the new pick arrives on the host row.
+    SetScreen {
+        addr: String,
+        mgmt: u16,
+        fp_hex: String,
+        screen: pf_client_core::display_targets::DisplayTarget,
+        /// A role's topology. A bridge that ignores it still sends a valid screen-only write.
+        topology: Option<String>,
+        /// The row's word, for the notice.
+        label: String,
+    },
     /// End a title this device launched (`POST /api/v1/game/end`). The outcome is a
     /// notice ([`pf_client_core::library::GameEnd::notice`]), then a running refresh.
     EndGame {
@@ -718,6 +874,16 @@ pub enum ConsoleCmd {
         fp_hex: String,
         app_id: String,
         title: String,
+    },
+    /// Ask this device's own host to start `app_id` on its own screen
+    /// ([`pf_client_core::library::launch_local`]); no session opens. The answer arrives as
+    /// [`ConsoleShared::set_local_launch`]. Never crosses a bridge: no bridged row is local.
+    #[serde(skip)]
+    LaunchLocal {
+        mgmt: u16,
+        port: u16,
+        fp_hex: String,
+        app_id: String,
     },
     /// Start, resume, pause or remove a title's download (`/api/v1/library/install/{id}`).
     /// The outcome is a notice ([`pf_client_core::library::InstallOutcome::notice`]), then a
@@ -729,6 +895,28 @@ pub enum ConsoleCmd {
         app_id: String,
         title: String,
         action: pf_client_core::library::InstallAction,
+    },
+    /// Hide (`hidden`) or show title `app_id` for `profile`, this device being its person
+    /// ([`pf_client_core::hide::set_hidden`]). Answered as [`ConsoleShared::set_hide_answer`],
+    /// whose notice names `title` and the profile's `name`. Only a host whose options say
+    /// [`crate::ConsoleOptions::hides`] receives one.
+    SetHidden {
+        addr: String,
+        mgmt: u16,
+        fp_hex: String,
+        profile: String,
+        name: String,
+        app_id: String,
+        title: String,
+        hidden: bool,
+    },
+    /// The titles `profile` hides ([`pf_client_core::hide::fetch_hidden`]), answered as
+    /// [`ConsoleShared::set_hidden_list`]; their posters arrive as a shelf's do.
+    FetchHidden {
+        addr: String,
+        mgmt: u16,
+        fp_hex: String,
+        profile: String,
     },
 }
 
@@ -755,25 +943,72 @@ impl ConsoleCmd {
 }
 
 /// Overlay→binary command queue. Same locking as the shared models. Drain cadence
-/// is not latency-critical: every effect arrives via a model snapshot.
+/// is not latency-critical: every effect arrives via a model snapshot. A binary that waits
+/// for work blocks in [`Self::wait`].
 #[derive(Clone, Default)]
-pub struct ConsoleBus(Arc<Mutex<VecDeque<ConsoleCmd>>>);
+pub struct ConsoleBus(Arc<Bus>);
+
+#[derive(Default)]
+struct Bus {
+    /// The commands not yet drained, and whether a [`ConsoleBus::nudge`] came since the last
+    /// wait.
+    queued: Mutex<(VecDeque<ConsoleCmd>, bool)>,
+    arrived: std::sync::Condvar,
+}
 
 impl ConsoleBus {
     /// Queue a command. The binary may seed one too (direct-entry library fetch) —
     /// same lane, same handler.
     pub fn send(&self, cmd: ConsoleCmd) {
-        self.0.lock().unwrap().push_back(cmd);
+        self.0.queued.lock().unwrap().0.push_back(cmd);
+        self.0.arrived.notify_all();
     }
 
     pub fn drain(&self) -> Vec<ConsoleCmd> {
-        self.0.lock().unwrap().drain(..).collect()
+        self.0.queued.lock().unwrap().0.drain(..).collect()
+    }
+
+    /// End a [`Self::wait`] with no command: something the binary reads changed.
+    pub fn nudge(&self) {
+        self.0.queued.lock().unwrap().1 = true;
+        self.0.arrived.notify_all();
+    }
+
+    /// [`Self::drain`] once a command or a nudge comes, or `timeout` passes.
+    pub fn wait(&self, timeout: std::time::Duration) -> Vec<ConsoleCmd> {
+        let queued = self.0.queued.lock().unwrap();
+        let idle = |q: &mut (VecDeque<ConsoleCmd>, bool)| q.0.is_empty() && !q.1;
+        let (mut queued, _) = (self.0.arrived)
+            .wait_timeout_while(queued, timeout, idle)
+            .unwrap();
+        queued.1 = false;
+        queued.0.drain(..).collect()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A wait ends on a command or a nudge, and otherwise when its time is up.
+    #[test]
+    fn a_bus_wait_ends_on_a_command_or_a_nudge() {
+        use std::time::{Duration, Instant};
+        let bus = ConsoleBus::default();
+        let started = Instant::now();
+        assert!(bus.wait(Duration::from_millis(20)).is_empty());
+        assert!(started.elapsed() >= Duration::from_millis(20));
+        let sender = bus.clone();
+        let t = std::thread::spawn(move || sender.send(ConsoleCmd::LoadLicenses));
+        assert_eq!(bus.wait(Duration::from_secs(30)).len(), 1);
+        t.join().unwrap();
+        let nudger = bus.clone();
+        let started = Instant::now();
+        let t = std::thread::spawn(move || nudger.nudge());
+        assert!(bus.wait(Duration::from_secs(30)).is_empty());
+        assert!(started.elapsed() < Duration::from_secs(30));
+        t.join().unwrap();
+    }
 
     fn tower() -> HostRow {
         HostRow {
@@ -841,6 +1076,33 @@ mod tests {
             ..row
         }]);
         assert_eq!(shared.hosts_gen(), g1 + 1);
+    }
+
+    /// OK wakes a sleeping host that can be woken, unless Auto-wake is off. The menu's Wake
+    /// reads `can_wake` alone, so it is offered either way.
+    #[test]
+    fn ok_wakes_only_with_auto_wake_on() {
+        let asleep = HostRow {
+            online: false,
+            can_wake: true,
+            ..HostRow::fixture("aa", "Tower")
+        };
+        assert!(asleep.wakes_on_ok());
+        let off = HostRow {
+            auto_wake_off: true,
+            ..asleep.clone()
+        };
+        assert!(!off.wakes_on_ok() && off.can_wake, "the menu's Wake stays");
+        let awake = HostRow {
+            online: true,
+            ..asleep.clone()
+        };
+        assert!(!awake.wakes_on_ok());
+        let no_mac = HostRow {
+            can_wake: false,
+            ..asleep
+        };
+        assert!(!no_mac.wakes_on_ok());
     }
 
     /// A status lands on its own request's card. Once the card is closed a late tick stays

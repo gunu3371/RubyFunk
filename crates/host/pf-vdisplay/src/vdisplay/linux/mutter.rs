@@ -9,8 +9,8 @@
 //! die with the connection, so a keepalive thread owns it.
 //!
 //! Needs a live Mutter (`gnome-shell`, or `gnome-shell --headless`) on
-//! the session bus. Detected via `XDG_CURRENT_DESKTOP=GNOME` or
-//! `PUNKTFUNK_COMPOSITOR=mutter`.
+//! the session bus. [`crate::detect`] picks it from the `PUNKTFUNK_COMPOSITOR=mutter`
+//! pin, a live `gnome-shell`, or else the stored `XDG_CURRENT_DESKTOP=GNOME`.
 //!
 //! GNOME cannot rematch a virtual monitor (Mutter mints a fresh EDID
 //! serial per RecordVirtual). Scale is host-persisted
@@ -58,8 +58,8 @@ const CURSOR_EMBEDDED: u32 = 1;
 /// D-Bus calls return while Mutter is still rebuilding (and, for
 /// `APPLY_TEMPORARY`, still auto-reverting). Every locked section ends
 /// with [`settle_topology`] before the guard drops. [`StopGuard`]'s Drop
-/// waits for Stop + settle: a fire-and-forget flag let the next
-/// `RecordVirtual` take the lock while the doomed session still stood.
+/// waits for Stop + settle: a fire-and-forget flag would let the next
+/// `RecordVirtual` take the lock while the doomed session still stands.
 static TOPOLOGY_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// Mutter virtual-display driver. Each `create` spins a keepalive thread
@@ -76,6 +76,8 @@ pub struct MutterDisplay {
     /// the host-persisted scale (Mutter mints a fresh EDID serial, so
     /// `monitors.xml` never rematches).
     client_fp: Option<[u8; 32]>,
+    /// The session's topology ([`VirtualDisplay::set_topology`]).
+    topology: Option<crate::policy::Topology>,
     /// Identity slot the last `create` resolved. Reported via
     /// [`last_identity_slot`](VirtualDisplay::last_identity_slot) for
     /// group arrangement and `/display/state`.
@@ -85,6 +87,8 @@ pub struct MutterDisplay {
     /// The last `create`'s connector (`Meta-N`), set by its session thread once
     /// identified. A joiner records that connector.
     join_name: Option<crate::backend::JoinName>,
+    /// The size the picture has on the client's glass ([`VirtualDisplay::set_display_mm`]).
+    display_mm: Option<(u16, u16)>,
 }
 
 impl MutterDisplay {
@@ -93,9 +97,11 @@ impl MutterDisplay {
             first_in_group: true,
             hw_cursor: false,
             client_fp: None,
+            topology: None,
             last_slot: None,
             join_live: false,
             join_name: None,
+            display_mm: None,
         })
     }
 }
@@ -129,6 +135,18 @@ impl VirtualDisplay for MutterDisplay {
         self.client_fp = fingerprint;
         let default = crate::policy::Identity::Shared;
         self.last_slot = crate::identity::peek_slot(fingerprint, (0, 0), default);
+    }
+
+    fn set_topology(&mut self, topology: Option<crate::policy::Topology>) {
+        self.topology = topology;
+    }
+
+    fn set_display_mm(&mut self, mm: Option<(u16, u16)>) {
+        self.display_mm = mm;
+    }
+
+    fn topology(&self) -> Option<crate::policy::Topology> {
+        Some(crate::create_topology(self.topology, self.client_fp))
     }
 
     fn accepts_kept(&self, identity_slot: Option<u32>, _output_name: Option<&str>) -> bool {
@@ -183,11 +201,10 @@ impl VirtualDisplay for MutterDisplay {
             (mode.width, mode.height),
             crate::policy::Identity::Shared,
         );
-        // What the desktop last settled on for this device, else what the operator set for
-        // it (§6.3 P2). Learned beats configured: once someone has scaled the screen by
-        // hand, that is the answer, and Mutter mints a fresh EDID serial every session so
-        // its own monitors.xml never rematches to say so.
-        let remembered_scale = crate::identity::scales()
+        // The scale someone gave this device's screen by hand in the desktop, else the one
+        // the operator set for the device, else the one that fits the client's glass. Mutter
+        // mints a fresh EDID serial every session, so its monitors.xml never brings one back.
+        let saved = crate::identity::scales()
             .lock()
             .unwrap()
             .get(&scale_key)
@@ -196,10 +213,13 @@ impl VirtualDisplay for MutterDisplay {
                     .get()
                     .scale_for(crate::policy::fp_hex(self.client_fp).as_deref())
             });
+        let fits = crate::panel_scale::for_panel((mode.width, mode.height), self.display_mm);
+        let remembered_scale = saved.or(fits);
         if let Some(scale) = remembered_scale {
-            tracing::info!(scale, "mutter: reapplying the client's saved display scale");
+            let fitted = saved.is_none();
+            tracing::info!(scale, fitted, "mutter: starting the client's screen scaled");
         }
-        let (setup_tx, setup_rx) = std::sync::mpsc::channel::<Result<u32, String>>();
+        let (setup_tx, setup_rx) = std::sync::mpsc::channel::<Result<Reported, String>>();
         let stop = Arc::new(AtomicBool::new(false));
         let stop_thread = stop.clone();
         // Sender lives as long as the session thread. Drop waits on
@@ -209,6 +229,7 @@ impl VirtualDisplay for MutterDisplay {
         let first_in_group = self.first_in_group;
         let hw_cursor = self.hw_cursor;
         let client_fp = self.client_fp;
+        let topology = self.topology;
         let join_name = crate::backend::JoinName::default();
         self.join_name = Some(join_name.clone());
         thread::Builder::new()
@@ -225,6 +246,7 @@ impl VirtualDisplay for MutterDisplay {
                     scale_key,
                     remembered_scale,
                     client_fp,
+                    topology,
                     join_name,
                 )
             })
@@ -241,7 +263,7 @@ impl VirtualDisplay for MutterDisplay {
 
         // 45 s: a session queued on TOPOLOGY_LOCK must outwait a sibling
         // (~10 s stream + 6 s connector + apply) plus its own handshake.
-        let node_id = match setup_rx.recv_timeout(Duration::from_secs(45)) {
+        let (node_id, rate_mhz) = match setup_rx.recv_timeout(Duration::from_secs(45)) {
             Ok(Ok(v)) => v,
             Ok(Err(e)) => bail!("Mutter virtual monitor failed: {e}"),
             Err(_) => bail!("timed out creating the Mutter virtual monitor"),
@@ -252,11 +274,13 @@ impl VirtualDisplay for MutterDisplay {
             h = mode.height,
             "Mutter virtual monitor ready"
         );
-        Ok(VirtualOutput::owned(
+        let mut out = VirtualOutput::owned(
             node_id,
             Some((mode.width, mode.height, mode.refresh_hz)),
             Box::new(guard),
-        ))
+        );
+        out.refresh_mhz = rate_mhz;
+        Ok(out)
     }
 }
 
@@ -265,8 +289,8 @@ impl VirtualDisplay for MutterDisplay {
 ///
 /// Drop is synchronous and bounded: it waits for Stop +
 /// [`settle_topology`] under [`TOPOLOGY_LOCK`]. Callers that re-create
-/// immediately need that wait — a fire-and-forget flag let the next
-/// `RecordVirtual` take the lock while this monitor still stood.
+/// immediately need that wait — a fire-and-forget flag would let the next
+/// `RecordVirtual` take the lock while this monitor still stands.
 struct StopGuard {
     stop: Arc<AtomicBool>,
     /// `Disconnected` when the session thread (owner of the sender) returns.
@@ -301,7 +325,7 @@ impl Drop for StopGuard {
 // executor (see TOPOLOGY_LOCK).
 #[allow(clippy::await_holding_lock, clippy::too_many_arguments)]
 fn session_thread(
-    setup_tx: Sender<Result<u32, String>>,
+    setup_tx: Sender<Result<Reported, String>>,
     stop: Arc<AtomicBool>,
     mode: Mode,
     first_in_group: bool,
@@ -310,6 +334,8 @@ fn session_thread(
     remembered_scale: Option<f64>,
     // Whose display this is, for the per-device topology (§6.1). `None` is the host policy.
     client_fp: Option<[u8; 32]>,
+    // The session's topology; `None` reads `client_fp`'s.
+    topology: Option<crate::policy::Topology>,
     // Filled with the connector once identified, so a `join` session can record it.
     join_name: crate::backend::JoinName,
 ) {
@@ -338,7 +364,7 @@ fn session_thread(
         // Extend: no config change. Primary: virtual primary, physicals
         // kept. Exclusive: virtual sole output. `Auto` is resolved upstream.
         use crate::policy::Topology;
-        let topo = crate::effective_topology(client_fp);
+        let topo = crate::create_topology(topology, client_fp);
         let topo_policy = matches!(topo, Topology::Primary | Topology::Exclusive);
         // Only the first display of the group applies topology. A later
         // sibling extends: Mutter connectors are un-nameable, so a config
@@ -575,7 +601,7 @@ pub(crate) fn stream_existing_output(
     connector: &str,
     hw_cursor: bool,
 ) -> Result<crate::mirror::MirrorStream> {
-    let (setup_tx, setup_rx) = std::sync::mpsc::channel::<Result<u32, String>>();
+    let (setup_tx, setup_rx) = std::sync::mpsc::channel::<Result<Reported, String>>();
     let stop = Arc::new(AtomicBool::new(false));
     let stop_thread = stop.clone();
     let connector_thread = connector.to_string();
@@ -587,7 +613,7 @@ pub(crate) fn stream_existing_output(
     // rather than leaving a RecordMonitor cast on a real head.
     let guard = crate::proc::StopFlag(stop);
     let node_id = match setup_rx.recv_timeout(Duration::from_secs(20)) {
-        Ok(Ok(v)) => v,
+        Ok(Ok((node_id, _))) => node_id,
         Ok(Err(e)) => bail!("Mutter monitor mirror failed: {e}"),
         Err(_) => bail!("timed out recording the Mutter output {connector:?}"),
     };
@@ -605,7 +631,7 @@ pub(crate) fn stream_existing_output(
 /// D-Bus connection behind a mirrored-monitor cast. Drop of the opener's
 /// keepalive is what stops it.
 fn mirror_thread(
-    setup_tx: Sender<Result<u32, String>>,
+    setup_tx: Sender<Result<Reported, String>>,
     stop: Arc<AtomicBool>,
     connector: String,
     hw_cursor: bool,
@@ -763,6 +789,7 @@ async fn start_and_await_node(
         _sc_session: sc_session,
         _conn: conn,
         node_id,
+        rate_mhz: None,
     })
 }
 
@@ -770,8 +797,11 @@ async fn start_and_await_node(
 /// already gave up (`recv_timeout`), so nothing will drop this keepalive.
 /// Unwind here rather than park forever holding the D-Bus connection
 /// that *is* the monitor's lifetime. `false` = stop now.
-async fn report_node(setup_tx: &Sender<Result<u32, String>>, session: &MutterSession) -> bool {
-    if setup_tx.send(Ok(session.node_id)).is_ok() {
+async fn report_node(setup_tx: &Sender<Result<Reported, String>>, session: &MutterSession) -> bool {
+    if setup_tx
+        .send(Ok((session.node_id, session.rate_mhz)))
+        .is_ok()
+    {
         return true;
     }
     tracing::warn!(
@@ -790,6 +820,40 @@ struct MutterSession {
     _sc_session: zbus::Proxy<'static>,
     _conn: zbus::Connection,
     node_id: u32,
+    /// The rate a virtual monitor runs, in millihertz. `None` for a mirrored head.
+    rate_mhz: Option<u32>,
+}
+
+/// What a session thread hands its opener: the PipeWire node and [`MutterSession::rate_mhz`].
+type Reported = (u32, Option<u32>);
+
+/// The first GNOME whose `RecordVirtual` takes `modes`. An older one ignores the key and
+/// runs the monitor at whole hertz.
+const MODES_SINCE: u32 = 47;
+
+/// Whether this Mutter runs a virtual monitor at the rate `RecordVirtual` names. A shell
+/// that does not state its version counts as one that cannot.
+async fn pins_modes(conn: &zbus::Connection) -> bool {
+    let shell = zbus::Proxy::new(
+        conn,
+        "org.gnome.Shell",
+        "/org/gnome/Shell",
+        "org.gnome.Shell",
+    );
+    let version: Option<String> = match shell.await {
+        Ok(shell) => shell.get_property("ShellVersion").await.ok(),
+        Err(_) => None,
+    };
+    version.as_deref().is_some_and(shell_pins_modes)
+}
+
+/// [`pins_modes`] for a `ShellVersion` string: `47.1`, `48.rc`, `3.38.4`.
+fn shell_pins_modes(version: &str) -> bool {
+    let major = version
+        .split('.')
+        .next()
+        .and_then(|v| v.parse::<u32>().ok());
+    major.is_some_and(|major| major >= MODES_SINCE)
 }
 
 /// Four-step handshake (module docs). `preferred_scale` is the client's
@@ -805,8 +869,8 @@ async fn connect(
     let (conn, rd_session, sc_session) = open_rd_sc().await?;
 
     // Pin WxH@Hz via RecordVirtual "modes" (Mutter ≥ 47) when refresh
-    // is >60 Hz; at ≤60 Mutter's PipeWire-derived 60 Hz default is
-    // already correct. A remembered scale alone still rides that default.
+    // is not Mutter's PipeWire-derived 60 Hz default: above it, or not
+    // whole. A remembered scale alone still rides that default.
     let mut rec: HashMap<&str, Value> = HashMap::new();
     rec.insert(
         "cursor-mode",
@@ -816,11 +880,16 @@ async fn connect(
             CURSOR_EMBEDDED
         }),
     );
-    if mode.refresh_hz > 60 || preferred_scale.is_some() {
+    // A rate with a fraction is pinned too: 59.94 Hz is not the 60 Hz default.
+    let pin_rate = mode.refresh_hz > 60 || mode.millihz() % 1000 != 0;
+    if pin_rate || preferred_scale.is_some() {
         let mut vmode: HashMap<&str, Value> = HashMap::new();
         vmode.insert("size", Value::from((mode.width, mode.height)));
-        if mode.refresh_hz > 60 {
-            vmode.insert("refresh-rate", Value::from(mode.refresh_hz as f64));
+        if pin_rate {
+            vmode.insert(
+                "refresh-rate",
+                Value::from(f64::from(mode.millihz()) / 1000.0),
+            );
         }
         if let Some(scale) = preferred_scale {
             vmode.insert("preferred-scale", Value::from(scale));
@@ -833,7 +902,15 @@ async fn connect(
         .await
         .context("Session.RecordVirtual")?;
 
-    start_and_await_node(conn, rd_session, sc_session, stream_path).await
+    // An older Mutter ran the whole rate whatever fraction the key named.
+    let rate_mhz = if pins_modes(&conn).await {
+        mode.millihz()
+    } else {
+        mode.refresh_hz.saturating_mul(1000)
+    };
+    let mut session = start_and_await_node(conn, rd_session, sc_session, stream_path).await?;
+    session.rate_mhz = Some(rate_mhz);
+    Ok(session)
 }
 
 // Promote the RecordVirtual output via DisplayConfig.ApplyMonitorsConfig.
@@ -1481,8 +1558,8 @@ mod tests {
     }
 
     use super::{
-        keep_head_layout, pick_keep_mode, pick_virtual, scale_baseline, snap_integral_scale,
-        HashMap, LogicalMonitor, Mode, MonitorInfo, OwnedValue, Value,
+        keep_head_layout, pick_keep_mode, pick_virtual, scale_baseline, shell_pins_modes,
+        snap_integral_scale, HashMap, LogicalMonitor, Mode, MonitorInfo, OwnedValue, Value,
     };
 
     // (id, w, h, refresh, is_current, is_preferred)
@@ -1495,6 +1572,20 @@ mod tests {
         pref: bool,
     ) -> (String, i32, i32, f64, bool, bool) {
         (id.to_string(), w, h, hz, cur, pref)
+    }
+
+    #[test]
+    fn only_gnome_47_on_pins_a_virtual_monitors_rate() {
+        for (version, pins) in [
+            ("47.0", true),
+            ("48.rc", true),
+            ("51", true),
+            ("46.3.1", false),
+            ("3.38.4", false),
+            ("", false),
+        ] {
+            assert_eq!(shell_pins_modes(version), pins, "{version:?}");
+        }
     }
 
     #[test]
@@ -1631,6 +1722,7 @@ mod tests {
         width: 1920,
         height: 1080,
         refresh_hz: 60,
+        refresh_mhz: 0,
     };
 
     /// A resize promotes the new virtual monitor while the old one still
@@ -1818,6 +1910,7 @@ mod tests {
             width: 1920,
             height: 1080,
             refresh_hz: 60,
+            refresh_mhz: 0,
         };
         let mut vd = MutterDisplay::new().expect("construct the Mutter backend");
         let out = vd.create(mode).expect("create the Mutter virtual monitor");

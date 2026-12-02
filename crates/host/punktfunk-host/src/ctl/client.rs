@@ -5,7 +5,7 @@
 //!
 //! | file | what | absent ⇒ |
 //! |------|------|----------|
-//! | `mgmt-endpoint` | bound port (`pf_paths::published_mgmt_port`) | 47990, like the tray |
+//! | `mgmt-endpoint` | bound port (`pf_paths::published_mgmt_port_in`) | `mgmt::DEFAULT_PORT` |
 //! | `native-cert.pem` (else `cert.pem`) | the leaf — **the pin** | [`EXIT_UNREACHABLE`] |
 //! | `mgmt-token` | operator bearer | [`EXIT_UNREACHABLE`] |
 //!
@@ -65,6 +65,8 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 const CALL_TIMEOUT: Duration = Duration::from_secs(15);
 /// A proxied answer's ceiling: library art is the largest thing a seat host serves.
 pub const RAW_BODY_LIMIT: u64 = 64 << 20;
+/// A seat host's answer starts within this, a tail's too: only a tail's body is untimed.
+const SEAT_HEAD_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// All of `body`, refused past `limit` bytes.
 pub fn read_capped(body: impl std::io::Read, limit: u64) -> std::io::Result<Vec<u8>> {
@@ -75,6 +77,13 @@ pub fn read_capped(body: impl std::io::Read, limit: u64) -> std::io::Result<Vec<
         return Err(std::io::Error::other(format!("body over {limit} bytes")));
     }
     Ok(bytes)
+}
+
+/// A JSON or error answer, decoded, at most 10 MiB. Past that, or unreadable, it is empty.
+fn body_text(resp: &mut ureq::http::Response<ureq::Body>) -> String {
+    pf_update_check::feed::read_capped(resp, 10 << 20)
+        .map(|b| String::from_utf8_lossy(&b).into_owned())
+        .unwrap_or_default()
 }
 
 pub struct Client {
@@ -102,18 +111,19 @@ impl Client {
     /// (`unsafe` since edition 2024).
     pub fn connect_in(dir: &Path, global_timeout: Option<Duration>) -> Result<Client> {
         let port = pf_paths::published_mgmt_port_in(dir).unwrap_or(crate::mgmt::DEFAULT_PORT);
-        Self::build(load_pin(dir)?, load_token(dir)?, port, global_timeout)
+        Self::build(load_pin(dir)?, load_token(dir)?, port, global_timeout, None)
     }
 
     /// A seat host's API on `port`, pinned to its own certificate (`pin`, from the ledger); the
-    /// token is the seat's, in `seat_dir`.
+    /// token is the seat's, in `seat_dir`. Each answer starts within [`SEAT_HEAD_TIMEOUT`].
     pub fn seat(
         pin: [u8; 32],
         seat_dir: &Path,
         port: u16,
         global_timeout: Option<Duration>,
     ) -> Result<Client> {
-        Self::build(pin, load_token(seat_dir)?, port, global_timeout)
+        let head = Some(SEAT_HEAD_TIMEOUT);
+        Self::build(pin, load_token(seat_dir)?, port, global_timeout, head)
     }
 
     fn build(
@@ -121,10 +131,11 @@ impl Client {
         token: String,
         port: u16,
         global_timeout: Option<Duration>,
+        head_timeout: Option<Duration>,
     ) -> Result<Client> {
         let observed = Arc::new(Mutex::new(None));
         Ok(Client {
-            agent: agent(pin, observed.clone(), global_timeout),
+            agent: agent(pin, observed.clone(), global_timeout, head_timeout),
             // Always loopback: mgmt honours LOOPBACK peers only, so any other
             // address would be refused anyway.
             base: format!("https://127.0.0.1:{port}"),
@@ -162,8 +173,8 @@ impl Client {
         self.finish(sent, path)
     }
 
-    /// Whole-object replace. `PUT /display/settings` is the only such route;
-    /// `ctl display preset` reads stored policy first or unnamed axes default.
+    /// Whole-object replace. Its one caller, `ctl display preset`, reads stored policy
+    /// first or unnamed axes default.
     pub fn put(&self, path: &str, body: &serde_json::Value) -> Result<serde_json::Value> {
         let sent = self
             .agent
@@ -184,35 +195,22 @@ impl Client {
         self.finish(sent, path)
     }
 
-    /// One request passed through as bytes, for the console's proxy to a seat host. The answer
-    /// keeps its status and content type, so a refusal reads as the seat host's own.
-    /// `method` `path` with the body left for the caller to read, as it arrives. `device` is a
-    /// paired device this caller vouches for: the host answers as it would that device.
+    /// One call passed through as bytes, with the body left for the caller to read as it
+    /// arrives. The answer keeps its status and content type, so a seat host's refusal reads as
+    /// its own. The request carries what the call vouches for and nothing else
+    /// ([`crate::mgmt::owner::Forwarded::request`]).
     pub fn send(
         &self,
-        method: &str,
-        path: &str,
-        content_type: Option<&str>,
-        device: Option<&str>,
-        body: Vec<u8>,
+        call: crate::mgmt::owner::Forwarded,
     ) -> Result<(u16, Option<String>, Box<dyn std::io::Read + Send>)> {
-        let mut req = ureq::http::Request::builder()
-            .method(method)
-            .uri(self.url(path))
-            .header("Authorization", &self.bearer);
-        if let Some(ct) = content_type {
-            req = req.header("Content-Type", ct);
-        }
-        if let Some(fp) = device {
-            req = req.header(crate::mgmt::auth::VOUCH_HEADER, fp);
-        }
-        let req = req
-            .body(body)
+        let path = format!("/api/v1/{}", call.target);
+        let req = call
+            .request(self.url(&path), &self.bearer)
             .map_err(|e| Failure::usage(format!("{path}: {e}")))?;
         let resp = self
             .agent
             .run(req)
-            .map_err(|e| self.transport_failure(e, path))?;
+            .map_err(|e| self.transport_failure(e, &path))?;
         let status = resp.status().as_u16();
         let content_type = resp
             .headers()
@@ -237,7 +235,7 @@ impl Client {
         let status = resp.status().as_u16();
         if !(200..300).contains(&status) {
             let mut resp = resp;
-            let body = resp.body_mut().read_to_string().unwrap_or_default();
+            let body = body_text(&mut resp);
             return Err(Failure::api(http_error(status, &body, path)));
         }
         Ok(Box::new(resp.into_body().into_reader()))
@@ -254,7 +252,7 @@ impl Client {
     ) -> Result<serde_json::Value> {
         let mut resp = sent.map_err(|e| self.transport_failure(e, path))?;
         let status = resp.status().as_u16();
-        let body = resp.body_mut().read_to_string().unwrap_or_default();
+        let body = body_text(&mut resp);
         if !(200..300).contains(&status) {
             return Err(Failure::api(http_error(status, &body, path)));
         }
@@ -351,6 +349,7 @@ fn agent(
     pin: [u8; 32],
     observed: Arc<Mutex<Option<[u8; 32]>>>,
     global_timeout: Option<Duration>,
+    head_timeout: Option<Duration>,
 ) -> ureq::Agent {
     let tls = punktfunk_core::tls::pinned_builder(punktfunk_core::tls::PinVerify::with_observed(
         Some(pin),
@@ -365,6 +364,8 @@ fn agent(
         ureq::Agent::config_builder()
             .timeout_connect(Some(CONNECT_TIMEOUT))
             .timeout_global(global_timeout)
+            .timeout_send_request(head_timeout)
+            .timeout_recv_response(head_timeout)
             // 4xx/5xx as responses so the `ApiError` body reaches the operator
             // instead of flattening into "status 400".
             .http_status_as_error(false)

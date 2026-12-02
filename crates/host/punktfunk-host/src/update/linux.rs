@@ -40,6 +40,11 @@ struct HelperResult {
     staged: bool,
     #[serde(default)]
     error: Option<String>,
+    /// `hostupdate_<error_code>` in the host's messages; a helper from before it is absent.
+    #[serde(default)]
+    error_code: Option<String>,
+    #[serde(default)]
+    error_params: std::collections::BTreeMap<String, String>,
     #[serde(default)]
     finished_unix: u64,
 }
@@ -152,9 +157,9 @@ fn system_copy_behind() -> Option<u64> {
     copy_behind(&built, &tip)
 }
 
-/// Deck source rebuild via `systemd-run` so the script's host restart cannot
-/// kill a child in our cgroup. Fail: we survive, the unit fails. Success: we
-/// die mid-poll; the `source_build` intent at next boot is the signal.
+/// Deck source rebuild in a transient user unit, so the script's host restart cannot kill it.
+/// The wrapper writes the script's exit status beside the log. Status 0 means the script queued
+/// our restart: the intent stays and boot reconcile records the outcome. Anything else fails.
 pub(super) fn run_apply_steamos(
     target_version: &str,
     serial: u64,
@@ -177,6 +182,8 @@ pub(super) fn run_apply_steamos(
     if let Some(dir) = log.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
+    let status = log.with_extension("status");
+    let _ = std::fs::remove_file(&status);
 
     jobs::write_json_atomic(
         &jobs::intent_path(),
@@ -198,9 +205,10 @@ pub(super) fn run_apply_steamos(
         Command::new("systemd-run")
             .args(["--user", "--collect", "--unit", UNIT, "bash", "-c"])
             .arg(format!(
-                "exec >> '{}' 2>&1; exec bash '{}' --pull",
+                "exec >> '{}' 2>&1; bash '{}' --pull; s=$?; echo $s > '{}'; exit $s",
                 log.display(),
-                script.display()
+                script.display(),
+                status.display()
             )),
     )
     .status();
@@ -217,7 +225,7 @@ pub(super) fn run_apply_steamos(
     }
     stage("applying");
 
-    // Success restarts us before the unit goes inactive. Surviving this loop is fail or still-building.
+    // The script's last step queues our restart, so the unit ends before this process does.
     let deadline = Instant::now() + Duration::from_secs(90 * 60);
     loop {
         std::thread::sleep(Duration::from_secs(5));
@@ -240,8 +248,11 @@ pub(super) fn run_apply_steamos(
                     ));
                 }
             }
-            // Unit ended and we are still alive: the script never restarted us. An
-            // up-to-date tree still rebuilds and restarts, so this is a failed build.
+            _ if std::fs::read_to_string(&status).is_ok_and(|s| s.trim() == "0") => {
+                stage("restarting");
+                return Ok(());
+            }
+            // Non-zero, unreadable or missing status: the build failed or the unit was killed.
             _ => {
                 let _ = std::fs::remove_file(jobs::intent_path());
                 return Err((
@@ -259,7 +270,7 @@ pub(super) fn run_apply(
     target_version: &str,
     serial: u64,
     stage: &dyn Fn(&'static str),
-) -> Result<(), (&'static str, String)> {
+) -> Result<(), jobs::ApplyFailed> {
     let started_unix = crate::clock::unix_secs_u64();
 
     // No password prompt on the box's own desktop: a refusal answers at once.
@@ -283,10 +294,11 @@ pub(super) fn run_apply(
                          `journalctl -u punktfunk-update.service`",
                         HELPER_TIMEOUT.as_secs() / 60
                     ),
-                ));
+                )
+                    .into());
             }
             Ok(None) => std::thread::sleep(Duration::from_millis(500)),
-            Err(e) => return Err(("applying", format!("wait for systemctl: {e}"))),
+            Err(e) => return Err(("applying", format!("wait for systemctl: {e}")).into()),
         }
     };
 
@@ -300,21 +312,27 @@ pub(super) fn run_apply(
         let denial = said.contains("interactive authentication")
             || said.contains("access denied")
             || said.contains("permission denied");
+        if denial {
+            return Err(jobs::ApplyFailed {
+                code: Some("helper_not_authorized".into()),
+                ..jobs::ApplyFailed::from((
+                    "applying",
+                    format!(
+                        "Not authorized to start the update helper — enable web-triggered \
+                         updates first: {}",
+                        super::OPT_IN_HINT
+                    ),
+                ))
+            });
+        }
         return Err((
             "applying",
-            if denial {
-                format!(
-                    "not authorized to start the update helper — enable web-triggered \
-                     updates first: {}",
-                    super::OPT_IN_HINT
-                )
-            } else {
-                format!(
-                    "update helper failed ({status}) — see \
-                     `journalctl -u punktfunk-update.service`. {err}"
-                )
-            },
-        ));
+            format!(
+                "update helper failed ({status}) — see \
+                 `journalctl -u punktfunk-update.service`. {err}"
+            ),
+        )
+            .into());
     }
 
     // Unit exit 0 is not enough: a leftover record from an old run must not count.
@@ -333,15 +351,18 @@ pub(super) fn run_apply(
                  ({} < {started_unix}) — it never wrote one",
                 result.finished_unix
             ),
-        ));
+        )
+            .into());
     }
     if !result.ok {
-        return Err((
-            "applying",
-            result
+        return Err(jobs::ApplyFailed {
+            stage: "applying",
+            error: result
                 .error
                 .unwrap_or_else(|| "the update helper reported failure without detail".into()),
-        ));
+            code: result.error_code,
+            params: result.error_params,
+        });
     }
 
     let current = crate::version::get();
@@ -358,6 +379,7 @@ pub(super) fn run_apply(
                 error: None,
                 log_path: None,
                 staged: true,
+                ..Default::default()
             },
         );
         return Ok(());
@@ -375,6 +397,7 @@ pub(super) fn run_apply(
                 error: None,
                 log_path: None,
                 staged: false,
+                ..Default::default()
             },
         );
         return Ok(());

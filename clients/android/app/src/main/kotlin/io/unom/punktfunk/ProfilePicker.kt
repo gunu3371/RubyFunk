@@ -12,11 +12,13 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Lock
@@ -24,6 +26,7 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -38,6 +41,8 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -45,7 +50,10 @@ import coil3.ImageLoader
 import coil3.compose.AsyncImage
 import io.unom.punktfunk.kit.ListedProfile
 import io.unom.punktfunk.kit.ProfilePick
+import io.unom.punktfunk.kit.R
+import io.unom.punktfunk.kit.Say
 import io.unom.punktfunk.kit.SeatGate
+import io.unom.punktfunk.kit.UnlockChallenge
 import io.unom.punktfunk.kit.UnlockNeed
 import io.unom.punktfunk.kit.initials
 import io.unom.punktfunk.kit.library.MgmtReply
@@ -70,7 +78,11 @@ import okhttp3.RequestBody.Companion.toRequestBody
 sealed interface ProfilesAnswer {
     data class Listed(val rows: List<ListedProfile>) : ProfilesAnswer
     data object NoProfiles : ProfilesAnswer
-    data class Failed(val why: String) : ProfilesAnswer
+
+    /** [why] is for the console, which shows it after its own line. */
+    data class Failed(val why: Say) : ProfilesAnswer {
+        constructor(text: String) : this(Say.Text(text))
+    }
 }
 
 /** The wait before a connect dials without an answer. */
@@ -120,14 +132,17 @@ object HostProfiles {
             Request.Builder().url(url).post(ByteArray(0).toRequestBody(null, 0, 0)).build()
         }
         if (reply !is MgmtReply.Answer || !reply.ok) {
-            Log.i(TAG, "no unlock challenge: ${reply.why}")
+            Log.i(TAG, "no unlock challenge: ${(reply as? MgmtReply.Answer)?.code ?: "no answer"}")
             return null
         }
         return UnlockChallenge.parse(reply.body)
     }
 }
 
-/** A picker a connect is waiting on: [answer] completes with the pick, or `null` for Cancel. */
+/**
+ * A picker a connect is waiting on: [answer] completes with the pick, or `null` for Cancel. The
+ * pick's `remember` says whether to keep it for the next connect.
+ */
 class ProfileAsk(
     val host: KnownHost,
     val listed: List<ListedProfile>,
@@ -144,13 +159,13 @@ sealed interface ProfileChoice {
     /** The player cancelled the picker or the seat wait. */
     data object Cancelled : ProfileChoice
 
-    /** The profile can't play now. [line] is the host's own sentence. */
-    data class Refused(val line: String) : ProfileChoice
+    /** The profile can't play now. [line] is the host's own sentence, else ours. */
+    data class Refused(val line: Say) : ProfileChoice
 }
 
 /** A seat wait a connect shows: [title], the host's progress [detail], and Cancel. */
-class ProfileWait(val title: String) {
-    var detail by mutableStateOf<String?>(null)
+class ProfileWait(val title: Say) {
+    var detail by mutableStateOf<Say?>(null)
     val cancelled = CompletableDeferred<Unit>()
 }
 
@@ -160,6 +175,13 @@ class ProfileWait(val title: String) {
  */
 internal fun savedRow(id: String, saved: ProfilePick?): ListedProfile =
     ListedProfile(id = id, displayName = saved?.displayName?.takeIf { saved.id == id && it.isNotEmpty() } ?: id)
+
+/**
+ * Who plays on this host is a choice: it remembers a pick, or its fingerprint is in [multi], the
+ * hosts that list two profiles or more.
+ */
+internal fun KnownHost.canSwitchProfile(multi: Set<String>): Boolean =
+    paired && (remembered != null || fpHex in multi)
 
 /** Whether [host] still lists profile [id], by a fresh answer. */
 suspend fun stillListed(identity: ClientIdentity, host: KnownHost, id: String): Boolean =
@@ -192,11 +214,9 @@ object ProfileRetry {
 }
 
 /**
- * The profile a connect to [host] dials as: asks the host who plays on it, applies
- * [pickerDecision], then [seatGate] to the profile that plays. A failed or late answer dials
- * with the saved pick, named by what this device saved, so a `profile-locked` close can still
- * ask for its password. [link] is a link's `as=`. [ask] shows the picker and returns once the
- * player has answered; [wait] shows the seat wait, and hides it with `null`.
+ * The profile a connect to [host] dials as: asks the host who plays on it, then [decideProfile].
+ * [link] is a link's `as=`. [ask] shows the picker and returns once the player has answered;
+ * [wait] shows the seat wait, and hides it with `null`.
  */
 suspend fun chooseProfile(
     store: KnownHostStore,
@@ -211,23 +231,46 @@ suspend fun chooseProfile(
     val answer = withContext(Dispatchers.IO) {
         HostProfiles.fetch(identity, host.address, host.effectiveMgmtPort, host.fpHex, host.port)
     }
+    return decideProfile(answer, saved, store, identity, host, link, wait, ask)
+}
+
+/**
+ * What a connect does with the host's [answer]: [pickerDecision], then [seatGate] to the profile
+ * that plays. Only a remembered [saved] pick dials without asking; any other leads the picker.
+ * The picker's pick is saved as remembered when the player turned Remember on, else the saved
+ * pick is forgotten. A failed or late answer dials with the remembered pick, named by what this
+ * device saved, so a `profile-locked` close can still ask for its password.
+ */
+internal suspend fun decideProfile(
+    answer: ProfilesAnswer,
+    saved: ProfilePick?,
+    store: KnownHostStore,
+    identity: ClientIdentity,
+    host: KnownHost,
+    link: String?,
+    wait: (ProfileWait?) -> Unit,
+    ask: suspend (ProfileAsk) -> Unit,
+): ProfileChoice {
+    val remembered = saved?.takeIf { it.remember }
     val listed = when (answer) {
         is ProfilesAnswer.Listed -> answer.rows.takeIf { it.isNotEmpty() }
         ProfilesAnswer.NoProfiles -> null
         is ProfilesAnswer.Failed -> {
-            val id = link ?: saved?.id ?: return ProfileChoice.Dial(null)
+            val id = link ?: remembered?.id ?: return ProfileChoice.Dial(null)
             return ProfileChoice.Dial(id, savedRow(id, saved))
         }
     }
-    val d = pickerDecision(listed, saved, link)
+    val d = pickerDecision(listed, remembered, link)
     if (!d.picker) {
-        if (d.remember != saved) HostRecords.savePick(store, host, d.remember)
+        // A host's old seat of this device is its word for who plays here: it stays remembered.
+        val keep = d.remember?.copy(remember = true)
+        if (keep != remembered) HostRecords.savePick(store, host, keep)
         return gateSeat(d.send, listed, identity, host, wait)
     }
     val asked = ProfileAsk(host, listed.orEmpty(), d.gone)
     ask(asked)
     val pick = asked.answer.await() ?: return ProfileChoice.Cancelled
-    HostRecords.savePick(store, host, pick)
+    HostRecords.savePick(store, host, pick.takeIf { it.remember })
     return gateSeat(pick.id, listed, identity, host, wait)
 }
 
@@ -276,17 +319,17 @@ private suspend fun gateSeat(
 internal fun SeatWaitDialog(wait: ProfileWait, onCancel: () -> Unit) {
     AlertDialog(
         onDismissRequest = onCancel,
-        title = { Text(wait.title) },
+        title = { Text(wait.title.asString()) },
         text = {
             Column {
                 wait.detail?.let {
-                    Text(it, style = MaterialTheme.typography.bodyMedium)
+                    Text(it.asString(), style = MaterialTheme.typography.bodyMedium)
                     Spacer(Modifier.height(12.dp))
                 }
                 CircularProgressIndicator()
             }
         },
-        confirmButton = { TextButton(onClick = onCancel) { Text("Cancel") } },
+        confirmButton = { TextButton(onClick = onCancel) { Text(stringResource(R.string.common_cancel)) } },
     )
 }
 
@@ -356,9 +399,13 @@ internal fun ProfileFace(
 }
 
 /**
- * Who plays on [hostName]: one circle per profile, the saved pick first and ringed, a lock by the
- * name of one that asks for a password where this shell can prompt. [answer] is `null` while the
- * host is asked. A pick calls [onPick]; the dialog never saves anything itself.
+ * Who plays on [hostName]: one circle per profile, [saved] first and ringed, a lock by the name of
+ * one that asks for a password where this shell can prompt. [answer] is `null` while the host is
+ * asked. A pick calls [onPick]; the dialog never saves anything itself.
+ *
+ * Before a connect ([onAskEveryTime] null) a Remember on this device switch, off until turned on,
+ * sets the pick's `remember`. Switching profile ([onAskEveryTime] set) remembers every pick, and
+ * a last circle, Ask every time, calls [onAskEveryTime] once the host lists two profiles or more.
  */
 @Composable
 internal fun ProfilePickerDialog(
@@ -369,17 +416,20 @@ internal fun ProfilePickerDialog(
     art: ProfileArt?,
     onPick: (ProfilePick) -> Unit,
     onDismiss: () -> Unit,
+    onAskEveryTime: (() -> Unit)? = null,
 ) {
     val context = LocalContext.current
     val marksLocks = remember { promptsUnlock(context) }
+    var keep by remember { mutableStateOf(false) }
+    val remembers = onAskEveryTime != null || keep
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("Who’s playing on $hostName?") },
+        title = { Text(stringResource(R.string.profile_title, hostName)) },
         text = {
             Column {
                 if (gone != null) {
                     Text(
-                        "$gone is gone from this host.",
+                        stringResource(R.string.profile_gone, gone),
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.error,
                     )
@@ -387,11 +437,11 @@ internal fun ProfilePickerDialog(
                 }
                 when (answer) {
                     null -> CircularProgressIndicator()
-                    ProfilesAnswer.NoProfiles -> Text("No profiles on this host.")
-                    is ProfilesAnswer.Failed -> Text("Couldn’t load the profiles.")
+                    ProfilesAnswer.NoProfiles -> Text(stringResource(R.string.profile_none))
+                    is ProfilesAnswer.Failed -> Text(stringResource(R.string.profile_load_failed))
                     is ProfilesAnswer.Listed -> {
                         if (answer.rows.isEmpty()) {
-                            Text("No profiles on this host.")
+                            Text(stringResource(R.string.profile_none))
                         } else {
                             val rows = answer.rows.sortedByDescending { it.id == saved?.id }
                             Row(
@@ -403,12 +453,13 @@ internal fun ProfilePickerDialog(
                                         Modifier
                                             .width(88.dp)
                                             .clip(MaterialTheme.shapes.medium)
-                                            .clickable { onPick(p.pick()) }
+                                            .clickable { onPick(p.pick().copy(remember = remembers)) }
                                             .padding(4.dp),
                                         horizontalAlignment = Alignment.CenterHorizontally,
                                     ) {
                                         ProfileFace(
-                                            p.displayName, 72, p.accent, ringed = p.id == saved?.id,
+                                            p.displayName, 72, p.accent,
+                                            ringed = onAskEveryTime != null && p.id == saved?.id,
                                             picture = p.avatar, art = art,
                                         )
                                         Spacer(Modifier.height(6.dp))
@@ -416,7 +467,7 @@ internal fun ProfilePickerDialog(
                                             if (marksLocks && p.unlock != UnlockNeed.NONE) {
                                                 Icon(
                                                     Icons.Filled.Lock,
-                                                    contentDescription = "Locked",
+                                                    contentDescription = stringResource(R.string.profile_locked),
                                                     modifier = Modifier.size(14.dp).padding(end = 2.dp),
                                                 )
                                             }
@@ -429,7 +480,7 @@ internal fun ProfilePickerDialog(
                                         }
                                         p.note()?.let {
                                             Text(
-                                                it,
+                                                it.asString(),
                                                 style = MaterialTheme.typography.labelSmall,
                                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                                 textAlign = TextAlign.Center,
@@ -439,6 +490,43 @@ internal fun ProfilePickerDialog(
                                         }
                                     }
                                 }
+                                if (onAskEveryTime != null && rows.size > 1) {
+                                    Column(
+                                        Modifier
+                                            .width(88.dp)
+                                            .clip(MaterialTheme.shapes.medium)
+                                            .clickable { onAskEveryTime() }
+                                            .padding(4.dp),
+                                        horizontalAlignment = Alignment.CenterHorizontally,
+                                    ) {
+                                        ProfileFace("?", 72, ringed = rows.none { it.id == saved?.id })
+                                        Spacer(Modifier.height(6.dp))
+                                        Text(
+                                            stringResource(R.string.profile_ask_every_time),
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            textAlign = TextAlign.Center,
+                                            maxLines = 2,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                }
+                            }
+                            if (onAskEveryTime == null) {
+                                Row(
+                                    Modifier
+                                        .fillMaxWidth()
+                                        .padding(top = 8.dp)
+                                        .toggleable(value = keep, role = Role.Switch, onValueChange = { keep = it })
+                                        .padding(vertical = 8.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Text(
+                                        stringResource(R.string.profile_remember_device),
+                                        modifier = Modifier.weight(1f),
+                                        style = MaterialTheme.typography.bodyMedium,
+                                    )
+                                    Switch(checked = keep, onCheckedChange = null)
+                                }
                             }
                         }
                     }
@@ -447,12 +535,12 @@ internal fun ProfilePickerDialog(
         },
         confirmButton = {
             if (answer !is ProfilesAnswer.Listed || answer.rows.isEmpty()) {
-                TextButton(onClick = onDismiss) { Text("Close") }
+                TextButton(onClick = onDismiss) { Text(stringResource(R.string.common_close)) }
             }
         },
         dismissButton = {
             if (answer is ProfilesAnswer.Listed && answer.rows.isNotEmpty()) {
-                TextButton(onClick = onDismiss) { Text("Cancel") }
+                TextButton(onClick = onDismiss) { Text(stringResource(R.string.common_cancel)) }
             }
         },
     )

@@ -1,15 +1,16 @@
 // PyroWave Metal decoder tests — two layers:
 //
 // 1. Bitstream/window-walk parser tests (pure CPU): hand-crafted packet streams assert the
-//    exact wire semantics of pyrowave_decoder.cpp's push_packet walk + the Phase-4
-//    chunk-aligned framing (4-byte window prefix, FRAG chains, zeroed missing shards).
+//    exact wire semantics of pyrowave_decoder.cpp's push_packet walk + the chunk-aligned
+//    framing (4-byte window prefix, FRAG chains, zeroed missing shards).
 //
-// 2. Golden-frame PSNR tests (Metal GPU): host-encoded fixtures (crates/host/punktfunk-host
-//    encode/linux/pyrowave.rs `pyrowave_dump_golden`, run on a Vulkan box) decoded by the
-//    Metal port and PSNR-matched against upstream's own decoder output. Float wavelet math is
-//    not bit-exact across implementations (upstream ships precision variants), so the gate is
-//    PSNR, not equality. This is the §4.7 validation oracle for the hand-ported kernels —
-//    the gather/mirror addressing in idwt is the spot most likely to drift.
+// 2. Golden-frame PSNR tests (Metal GPU): host-encoded fixtures (`pyrowave_dump_golden` in
+//    crates/host/pf-encode/src/enc/linux/pyrowave_tests.rs, run on a Vulkan box) decoded by
+//    the Metal port and PSNR-matched against upstream's own decoder output. Float wavelet math
+//    is not bit-exact across implementations (upstream ships precision variants), so the gate
+//    is PSNR, not equality. This is the validation oracle (design/pyrowave-codec-plan.md §4.7)
+//    for the hand-ported kernels — the gather/mirror addressing in idwt is the spot most
+//    likely to drift.
 
 #if canImport(Metal)
 import Metal
@@ -77,9 +78,8 @@ final class PyroWaveParserTests: XCTestCase {
         XCTAssertEqual(layout.levelHeight(0), 80)
         XCTAssertEqual(layout.levelWidth(4), 8)
         XCTAssertEqual(layout.levelHeight(4), 5)
-        // Hand-summed: L4 (8x5 → 1 block) × 3 comps × 4 bands = 12; L3 (16x10 → 1) × 9 = 9;
-        // L2 (32x20 → 1) × 9 = 9; L1 (64x40 → 2x2=4... ) — trust the invariant instead:
-        // every band's count is ceil(w8/4)*ceil(h8/4) and the total is their sum.
+        // Every band's count is ceil(w8/4)*ceil(h8/4); level 4 has four bands, the others
+        // three, level 0 codes luma only, and the total is their sum.
         var expected = 0
         for level in stride(from: 4, through: 0, by: -1) {
             let w8 = (layout.levelWidth(level) + 7) / 8
@@ -129,6 +129,14 @@ final class PyroWaveParserTests: XCTestCase {
 
     func testMissingSOFIsDropped() {
         let au = packet(blockIndex: 0) + packet(blockIndex: 1)
+        XCTAssertNil(WaveletBitstream.parse(au: Data(au), chunkAligned: false, windowSize: 0))
+    }
+
+    /// The header's size fields reach 16384 a side. Past the host's 8192 wall the frame is
+    /// dropped, before a ring of planes that size is asked of the GPU.
+    func testAnOversizedSOFIsDropped() {
+        let word0 = UInt32(16384 - 1) | (UInt32(16384 - 1) << 14) | (1 << 28) | (1 << 31)
+        let au = le32(word0) + le32(UInt32(1) | (1 << 30)) + packet(blockIndex: 0)
         XCTAssertNil(WaveletBitstream.parse(au: Data(au), chunkAligned: false, windowSize: 0))
     }
 
@@ -304,7 +312,7 @@ final class PyroWaveGoldenTests: XCTestCase {
     }
 
     /// 4:4:4: the chroma components run the full pyramid like luma (no level-0 skip, no
-    /// early half-res emit) — the layout + dispatch structure Phase 4 added
+    /// early half-res emit) — the 4:4:4 layout + dispatch structure
     /// (design/pyrowave-444-hdr.md). The fixture comes from the 4:4:4 host encoder; the
     /// reference is upstream's own 4:4:4 decode (full-res chroma planes).
     func testDense444GoldenFrame() throws {
@@ -314,7 +322,7 @@ final class PyroWaveGoldenTests: XCTestCase {
         try assertMatchesReference(decoded, prefix: "ref-dense444")
     }
 
-    /// Phase-4 partial delivery: zero a mid-AU window (a lost shard) — the frame must still
+    /// Partial delivery: zero a mid-AU window (a lost shard) — the frame must still
     /// decode (blocks > half) and stay recognizably the same picture (holes reconstruct as
     /// localized blur, not garbage).
     func testPartialFrameStillDecodes() throws {
@@ -328,6 +336,45 @@ final class PyroWaveGoldenTests: XCTestCase {
         let ref = try fixture("ref-chunked-y")
         let db = psnr(decoded.y, [UInt8](ref))
         XCTAssertGreaterThan(db, 25.0, "lossy frame should still resemble the source (\(db) dB)")
+    }
+
+    /// A frame's planes stay its own while it is held: the ring steps past its slot. Decoded
+    /// into again, a frame waiting in the present store would show a later picture. With
+    /// every slot held, the next frame is dropped.
+    func testAHeldFramesSlotIsNotDecodedInto() throws {
+        try XCTSkipIf(!MetalWaveletDecoder.supported, "no capable Metal device")
+        let au = try fixture("au-dense")
+        let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
+        let queue = try XCTUnwrap(device.makeCommandQueue())
+        let decoder = try XCTUnwrap(MetalWaveletDecoder(device: device, queue: queue, ringDepth: 4))
+        // One decode, waited for; nil when the decoder dropped the frame.
+        func decodeOne() -> WaveletPlanes? {
+            let done = DispatchSemaphore(value: 0)
+            let box = ResultBox()
+            guard decoder.decode(au: au, chunkAligned: false, windowSize: 0, completion: { planes in
+                box.lock.lock()
+                box.planes = planes
+                box.lock.unlock()
+                done.signal()
+            }) else { return nil }
+            XCTAssertEqual(done.wait(timeout: .now() + 10), .success, "the decode completes")
+            box.lock.lock()
+            defer { box.lock.unlock() }
+            return box.planes
+        }
+
+        let first = try XCTUnwrap(decodeOne())
+        for _ in 0..<6 {
+            let next = try XCTUnwrap(decodeOne())
+            XCTAssertFalse(next.y === first.y, "the held frame's slot was decoded into")
+        }
+        // Metal lets go of a completed decode's handler a moment after it ran: retry.
+        var held = [first]
+        for _ in 0..<50 where held.count < 4 {
+            if let planes = decodeOne() { held.append(planes) } else { usleep(5_000) }
+        }
+        XCTAssertEqual(Set(held.map { ObjectIdentifier($0.y) }).count, 4, "one slot per held frame")
+        XCTAssertNil(decodeOne(), "no slot is free")
     }
 }
 #endif

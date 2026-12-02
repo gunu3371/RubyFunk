@@ -2,7 +2,7 @@
 //!
 //! Regenerate with `UPDATE_GOLDEN=1 cargo test -p punktfunk-setup`.
 //!
-//! Goldens embed `data/platforms.json` install lines. An edit there must fail this suite
+//! Goldens embed `packaging/platforms.json` install lines. An edit there must fail this suite
 //! until the golden is accepted — that is the drift alarm.
 //!
 //! Named `trap_*` tests assert on the command list, not the rendering, so they stay
@@ -15,7 +15,7 @@ use std::path::Path;
 use common::golden;
 use punktfunk_setup::choices::{Action, Choices, Pins};
 use punktfunk_setup::exec::{Executor, Opts};
-use punktfunk_setup::facts::{Channel, Facts, Family, Firewall, Nvidia, OsRelease};
+use punktfunk_setup::facts::{Channel, Facts, Family, Firewall, Nvidia, OsRelease, Punt};
 use punktfunk_setup::plan::{self, Phase, Plan, PlanPhase, Step, StepAction};
 use punktfunk_setup::report;
 use punktfunk_setup::seam::{BasePaths, FakeRunner};
@@ -72,6 +72,7 @@ fn fresh(id: &str, family: Family) -> Facts {
         web_bind: None,
         mgmt_bind: None,
         ip: Some("192.168.1.10".into()),
+        host_name: Some("pf-box".into()),
         user: "pf".into(),
     }
 }
@@ -273,6 +274,29 @@ fn trap_a_deck_switch_moves_the_branch_before_the_build() {
     }
 }
 
+/// Every title and note of a plan is a message: in `en-XA`, which brackets each one, none is
+/// left as an English literal. The box has no firewall, so the notes include a result line.
+#[test]
+fn plan_titles_and_notes_read_the_messages() {
+    let facts = Facts {
+        sunshine_active: true,
+        ..fresh("arch", Family::Pacman)
+    };
+    let plan = pf_l10n::with_language("en-XA", || plan_for(&facts, &pins()));
+    let bracketed = |text: &str| text.starts_with('[') && text.ends_with("~]");
+    for phase in &plan.phases {
+        assert!(bracketed(&phase.title), "title {:?}", phase.title);
+        for step in &phase.steps {
+            if let StepAction::Note(_, text) = &step.action {
+                assert!(bracketed(text), "note {text:?} in {:?}", phase.title);
+            }
+        }
+    }
+    assert!(plan
+        .steps()
+        .any(|s| matches!(s.action, StepAction::Note(..))));
+}
+
 #[test]
 fn uninstalls() {
     let un = Pins {
@@ -451,7 +475,7 @@ fn a_couch_box_gets_the_client_as_a_flatpak() {
 #[test]
 fn an_unsupported_distro_still_installs_a_client() {
     let mut facts = fresh("voidlinux", Family::Flatpak);
-    facts.host_punt = Some("no package repo for 'Void Linux' yet".into());
+    facts.host_punt = Some(Punt::Unsupported("Void Linux".into()));
     let client = Pins {
         client: true,
         ..pins()
@@ -566,7 +590,7 @@ fn the_flatpak_line_is_carried_verbatim() {
 
 /// A bare re-run on a canary machine must never drag it to stable, and must leave the repo it
 /// already has alone. It still upgrades: that is how a fixed build reaches a box carrying an
-/// older one, and skipping it left an uninstall as the only way out.
+/// older one.
 #[test]
 fn trap_channel_follows_the_box_without_an_explicit_flag() {
     let facts = installed("arch", Family::Pacman, Channel::Canary);
@@ -634,9 +658,8 @@ fn trap_pacman_switch_uses_sy_then_s_and_never_syu() {
     );
 }
 
-/// The Omarchy report this came from: a box with everything installed got no package step at
-/// all, so a build carrying a fix could not reach it and an uninstall was the only way out.
-/// The db refresh has to survive too, or `-S` upgrades against a stale database.
+/// A box with everything installed still gets a package step, so a build carrying a fix reaches
+/// it. The db refresh has to survive too, or `-S` upgrades against a stale database.
 #[test]
 fn trap_a_complete_omarchy_box_still_refreshes_and_upgrades() {
     let facts = installed("omarchy", Family::Pacman, Channel::Canary);
@@ -705,7 +728,8 @@ fn trap_every_host_install_trusts_the_console_cert_after_the_start() {
     )));
 }
 
-/// Omarchy's libalpm hook aborts any transaction carrying both -S and -u.
+/// Omarchy's libalpm hook aborts a transaction that upgrades a package when pacman ran with
+/// both -S and -u.
 #[test]
 fn trap_omarchy_installs_with_sy_then_s_not_syu() {
     let cmds = plan_for(&fresh("omarchy", Family::Pacman), &pins()).commands();
@@ -897,7 +921,7 @@ fn the_hand_off_carries_every_row_it_used_to_ask_for() {
     assert!(handoff.contains("--groups=1"), "{handoff}");
 }
 
-/// The labels live in two files — the installer emits them, the script parses them — because the
+/// The flags live in two files — the installer emits them, the script parses them — because the
 /// script ships inside the host package and is not on disk when the settings screen is drawn.
 /// This is the seam that keeps the duplication honest.
 #[test]
@@ -926,7 +950,7 @@ fn trap_every_flag_the_installer_sends_is_one_the_script_accepts() {
     );
 }
 
-/// The smoke has to be able to decline the hand-off; the sh installer's question had no twin.
+/// The Omarchy smoke (`ci/omarchy/row.sh`) declines the hand-off; the generic wiring then runs.
 #[test]
 fn trap_the_hand_off_can_be_declined() {
     let declined = Pins {
@@ -1059,7 +1083,8 @@ fn trap_a_box_with_the_host_but_no_console_still_installs() {
     );
 }
 
-/// Linger defaults only for Bazzite and Nobara. Silverblue and Bluefin are workstations.
+/// The couch defaults follow `couch_box`, which is Bazzite and Nobara only. Silverblue and
+/// Bluefin are workstations.
 #[test]
 fn trap_couch_defaults_do_not_reach_a_workstation_image() {
     let couch = Choices::derive(&fresh("bazzite", Family::Sysext), &pins());
@@ -1142,8 +1167,7 @@ fn trap_a_ujust_box_uses_the_recipe_not_usermod() {
 }
 
 /// Every host platform's platforms.json lines must appear in the dry-run text, in the
-/// no-confirm form the run uses. This is D6's drift gate, moved into the crate that embeds
-/// the file.
+/// no-confirm form the run uses. This is the drift gate for the file the crate embeds.
 #[test]
 fn every_platforms_json_install_line_is_carried_verbatim() {
     let cases = [

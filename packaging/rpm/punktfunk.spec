@@ -1,5 +1,8 @@
 ################################################################################
-# punktfunk — low-latency desktop/game streaming host (RPM for Fedora / Bazzite)
+# punktfunk — low-latency desktop/game streaming host (RPM for Fedora, Bazzite, openSUSE)
+#
+# One build serves every one of them: the hard dependencies below are libraries and files, not
+# one family's package names. A weak dependency a distro does not carry is skipped.
 #
 # Builds `punktfunk-host` from source with cargo and installs the binary, the
 # uinput udev rule (virtual gamepads), the systemd *user* unit, and the headless
@@ -70,6 +73,14 @@ ExclusiveArch:  x86_64 aarch64
 %global debug_package %{nil}
 %endif
 
+# The package manager that updates this install. The install-kind marker carries it, and the
+# console's update button runs it.
+%if 0%{?suse_version}
+%global pf_install_kind zypper
+%else
+%global pf_install_kind dnf
+%endif
+
 # --- Build toolchain ---------------------------------------------------------
 BuildRequires:  cargo
 BuildRequires:  rust
@@ -118,7 +129,8 @@ Recommends:     pipewire-pulseaudio
 # Weak-dep: Fedora desktops ship rtkit anyway, and without it the user@.service.d LimitNICE
 # drop-in below still covers the direct path from the next login.
 Recommends:     rtkit
-Requires:       libei
+# Named by library: the package is `libei` on Fedora and `libei1` on openSUSE.
+Requires:       libei.so.1()(64bit)
 # A compositor to drive. Bazzite ships gamescope; the others are user choice.
 Recommends:     gamescope
 # HDR, the real mode and the cursor in a gamescope session. Weak because a Fedora major whose
@@ -138,8 +150,8 @@ Recommends:     intel-media-driver
 # it doesn't (a COPR build without `--with web` simply has no punktfunk-web to satisfy).
 Recommends:     punktfunk-web
 # The plugin/script runner (host automation on bun). Same weak-dep story: pulled where it exists,
-# harmless where a `--with scripting`-less build didn't produce it. Its systemd --user unit ships
-# disabled — the runner is inert until you add scripts/plugins.
+# harmless where a `--with scripting`-less build didn't produce it. Its post-install scriptlet
+# enables the systemd --user unit for every user on a first install.
 Recommends:     punktfunk-scripting
 # Profile seats and Reachable without logging in (a root supervisor, shipped off). Pinned: the host
 # and the supervisor speak one socket protocol, so they move together.
@@ -159,9 +171,10 @@ Summary:        Low-latency desktop/game streaming client (punktfunk/2, GTK4)
 # Audio playback / mic capture want the PipeWire daemon; degrade gracefully without it.
 Recommends:     pipewire
 Recommends:     wireplumber
-# The session streamer loads libvulkan at runtime (ash) for its ash/Skia presenter + Vulkan
-# Video decode. vulkan-loader provides libvulkan.so.1; the ICD is the GPU's mesa/NVIDIA driver.
-Requires:       vulkan-loader
+# The session streamer loads libvulkan at runtime (ash) for its presenter and Vulkan Video
+# decode. Named by library: `vulkan-loader` on Fedora, `libvulkan1` on openSUSE. The ICD is the
+# GPU's Mesa or NVIDIA driver.
+Requires:       libvulkan.so.1()(64bit)
 
 %description client
 The native Linux client for punktfunk. Discovers hosts on the LAN (mDNS), trusts
@@ -176,12 +189,13 @@ virtual output at exactly this client's resolution and refresh rate — no scali
 Summary:        punktfunk seat supervisor (a user, a session and a host per profile)
 # What the supervisor and the door helper run: useradd/groupadd/usermod, runuser and setpriv,
 # setfacl, loginctl/systemctl, pkill in seat-session. The host requires this package at its own
-# version, so the two move together without a loop back.
+# version, so the two move together without a loop back. pkill is named by path: its package is
+# `procps-ng` on Fedora and `procps` on openSUSE.
 Requires:       shadow-utils
 Requires:       util-linux
 Requires:       acl
 Requires:       systemd
-Requires:       procps-ng
+Requires:       /usr/bin/pkill
 
 %description seats
 The root daemon behind profile seats. Each seat is a system user with its own logind session,
@@ -212,6 +226,9 @@ punktfunk-bun. Enable with `systemctl --user enable --now punktfunk-web`.
 Summary:        punktfunk plugin/script runner (Effect SDK on bun)
 # Each plugin runs in its own bwrap sandbox; without it the runner starts no plugin at all.
 Requires:       bubblewrap
+# A network plugin's namespace comes from unshare, and pasta connects it.
+Requires:       passt
+Requires:       util-linux
 # Runtime is BUN — the runner import()s the operator's .ts plugin files, which only bun can do —
 # from punktfunk-bun, pinned to this exact build. The runner itself is bundled to ONE
 # self-contained JS (effect + SDK inlined), so no node_modules ship.
@@ -251,13 +268,8 @@ export RUSTFLAGS="%{?build_rustflags}"
 # profile (and CI's canary codegen-units) decide.
 RUSTFLAGS="$(printf '%s' "$RUSTFLAGS" | sed -E 's/ ?-C(debuginfo|codegen-units)=[^ ]*//g')"
 %endif
-# Use the toolchain baked into the builder image as-is, ignoring rust-toolchain.toml. The toml
-# floats `channel = "stable"` and requests rustfmt/clippy (lint-only — not needed for a build); when
-# a newer stable lands upstream, that combination makes rustup try to UPDATE the baked, minimal-
-# profile `stable` toolchain in place, and the in-image OverlayFS rejects the staging rename with
-# EXDEV ("Invalid cross-device link"), failing %build. RUSTUP_TOOLCHAIN bypasses the toml so rustup
-# neither re-resolves the channel nor adds components — it just builds with what's installed.
-export RUSTUP_TOOLCHAIN=stable
+# No RUSTUP_TOOLCHAIN override: rust-toolchain.toml pins the compiler, and the builder image
+# bakes that version. Naming a channel here makes rustup download it on every build.
 # Stamp the exact NVR into the binary for --version / mgmt /health provenance (build.rs reads it).
 export PUNKTFUNK_BUILD_VERSION="%{version}-%{release}"
 # --locked: reproducible from (commit + Cargo.lock), matching the .deb build path.
@@ -320,7 +332,7 @@ echo "==> reusing the prebuilt web console from %{pf_prebuilt_web}"
 mkdir -p web/.output
 cp -a %{pf_prebuilt_web}/. web/.output/
 %else
-(cd web && bun install --frozen-lockfile && bun run build)
+(cd web && bun install --frozen-lockfile --ignore-scripts && bun run build)
 %endif
 # Asserted for BOTH paths on purpose. This is the check that says the artifact about to be packaged
 # is the bun preset (node cannot run Bun.serve) — a handed-over bundle deserves it at least as much
@@ -393,6 +405,8 @@ install -Dm0644 scripts/punktfunk-modules.conf %{buildroot}%{_prefix}/lib/module
 # UDP socket-buffer tuning (32 MB) — without it the kernel clamps the host's SO_SNDBUF to ~416 KB
 # and high-bitrate frames overflow it (send-side loss). systemd-sysctl applies it at boot.
 install -Dm0644 scripts/99-punktfunk-net.conf %{buildroot}%{_prefix}/lib/sysctl.d/99-punktfunk-net.conf
+# Keeps a connected Steam Frame wireless adapter out of power save, which drops the headset link.
+install -Dm0755 packaging/linux/90-punktfunk-frame-adapter %{buildroot}%{_prefix}/lib/NetworkManager/dispatcher.d/90-punktfunk-frame-adapter
 
 # Web-console-triggered updates (host-update-from-web-console.md §7): the dep-free root
 # helper + its oneshot system unit + the polkit rule scoping it to the (shipped-empty)
@@ -421,6 +435,7 @@ install -Dm0644 packaging/linux/punktfunk-seats.tmpfiles %{buildroot}%{_tmpfiles
 install -Dm0644 packaging/linux/65-punktfunk-seats.rules %{buildroot}%{_udevrulesdir}/65-punktfunk-seats.rules
 # The door: the box's host as a system service, and the root helper the console turns it on with.
 install -Dm0755 packaging/linux/door-helper %{buildroot}%{_libexecdir}/punktfunk/door-helper
+install -Dm0755 packaging/linux/door-remove.sh %{buildroot}%{_libexecdir}/punktfunk/door-remove
 for f in punktfunk-door.service punktfunk-web-door.service punktfunk-door-on@.service punktfunk-door-off@.service; do
   install -Dm0644 packaging/linux/$f %{buildroot}%{_unitdir}/$f
 done
@@ -440,7 +455,7 @@ install -Dm0644 scripts/punktfunk-host-desktop-session.conf %{buildroot}%{_datad
 # Install-kind + channel marker, read by the host's update-check surface (planning:
 # host-update-from-web-console.md §4.1). `pf_channel` is defined by build-rpm.sh (canary
 # when the release override starts `0.ci`); a plain local rpmbuild is stable.
-printf 'dnf %{?pf_channel}%{!?pf_channel:stable}\n' > %{buildroot}%{_datadir}/%{name}/install-kind
+printf '%{pf_install_kind} %{?pf_channel}%{!?pf_channel:stable}\n' > %{buildroot}%{_datadir}/%{name}/install-kind
 
 # Optional headless KDE session unit (the kwin streaming appliance): brings up `kwin --virtual` on
 # wayland-kde via the packaged run-headless-kde.sh, so the host's kwin backend has a session whose
@@ -468,6 +483,9 @@ install -Dm0644 packaging/linux/50-punktfunk-nice.conf \
 install -Dm0755 target/release/punktfunk-tray %{buildroot}%{_bindir}/punktfunk-tray
 install -Dm0644 packaging/linux/io.unom.punktfunk.starthost.desktop \
                 %{buildroot}%{_datadir}/applications/io.unom.punktfunk.starthost.desktop
+# Opens the web console signed in: a person's own inside their seat, the operator's elsewhere.
+install -Dm0644 packaging/linux/io.unom.punktfunk.webconsole.desktop \
+                %{buildroot}%{_datadir}/applications/io.unom.punktfunk.webconsole.desktop
 for sz in 22x22 48x48; do
   for png in packaging/linux/icons/hicolor/$sz/apps/*.png; do
     install -Dm0644 "$png" %{buildroot}%{_datadir}/icons/hicolor/$sz/apps/"$(basename "$png")"
@@ -520,13 +538,12 @@ install -Dm0644 packaging/linux/punktfunk.sysusers %{buildroot}%{_sysusersdir}/p
 # with a glob, so a sibling file there would be owned by both and `dnf install punktfunk
 # punktfunk-client` would fail on the conflict.
 install -d %{buildroot}%{_datadir}/punktfunk-client
-printf 'dnf %{?pf_channel}%{!?pf_channel:stable}\n' > %{buildroot}%{_datadir}/punktfunk-client/install-kind
+printf '%{pf_install_kind} %{?pf_channel}%{!?pf_channel:stable}\n' > %{buildroot}%{_datadir}/punktfunk-client/install-kind
 
 %if %{with host}
 # Headless session helpers + example config + OpenAPI doc (reference material).
 install -d %{buildroot}%{_datadir}/%{name}/headless
 install -Dm0755 scripts/headless/run-headless-kde.sh   %{buildroot}%{_datadir}/%{name}/headless/run-headless-kde.sh
-install -Dm0755 scripts/headless/run-headless-sway.sh  %{buildroot}%{_datadir}/%{name}/headless/run-headless-sway.sh
 # RemoteDesktop grant pre-seed for headless libei input (run-headless-kde.sh copies it in).
 install -Dm0644 scripts/headless/kde-authorized        %{buildroot}%{_datadir}/%{name}/headless/kde-authorized
 # Virtual "Punktfunk" speaker (null sink the host captures/streams; run-headless-kde.sh installs it).
@@ -601,14 +618,22 @@ cat > %{buildroot}%{_bindir}/punktfunk-scripting <<'WRAP'
 exec /usr/libexec/punktfunk-bun/bun /usr/share/punktfunk-scripting/runner-cli.js "$@"
 WRAP
 chmod 0755 %{buildroot}%{_bindir}/punktfunk-scripting
-# systemd --user unit — installed but NOT auto-enabled (opt-in; the runner is inert until you add
-# scripts/plugins). Enable with `systemctl --user enable --now punktfunk-scripting`.
+# systemd --user unit. The post-install scriptlet below enables it for every user on a first install;
+# `systemctl --user mask punktfunk-scripting` opts a user out.
 install -Dm0644 scripts/punktfunk-scripting.service %{buildroot}%{_userunitdir}/punktfunk-scripting.service
+install -Dm0644 scripts/punktfunk-scripting-seat@.service \
+  %{buildroot}%{_userunitdir}/punktfunk-scripting-seat@.service
 # Where AppArmor restricts unprivileged user namespaces, the generator trades the unit's namespace
 # sandbox for this profile.
 install -Dm0644 packaging/linux/apparmor/punktfunk-scripting %{buildroot}%{_sysconfdir}/apparmor.d/punktfunk-scripting
 install -Dm0755 packaging/linux/punktfunk-scripting-apparmor.generator \
   %{buildroot}%{_prefix}/lib/systemd/user-generators/punktfunk-scripting-apparmor
+# The generator starts each runner through one of these. A profile attaches by path, so each
+# profile has a file of its own.
+install -Dm0755 packaging/linux/punktfunk-scripting-apparmor-confined \
+  %{buildroot}%{_prefix}/lib/punktfunk-scripting/apparmor-confined
+install -Dm0755 packaging/linux/punktfunk-scripting-apparmor-confined \
+  %{buildroot}%{_prefix}/lib/punktfunk-scripting/apparmor-confined-seat
 %endif
 
 %if %{with web} || %{with scripting}
@@ -690,6 +715,7 @@ install -Dm0755 "$(command -v bun)" %{buildroot}%{_libexecdir}/punktfunk-bun/bun
 %{_datadir}/polkit-1/actions/io.unom.punktfunk.dm-helper.policy
 %{_prefix}/lib/modules-load.d/punktfunk.conf
 %{_prefix}/lib/sysctl.d/99-punktfunk-net.conf
+%{_prefix}/lib/NetworkManager/dispatcher.d/90-punktfunk-frame-adapter
 %{_prefix}/lib/firewalld/services/punktfunk-gamestream.xml
 %{_prefix}/lib/firewalld/services/punktfunk-native.xml
 %{_prefix}/lib/firewalld/services/punktfunk-web.xml
@@ -697,6 +723,7 @@ install -Dm0755 "$(command -v bun)" %{buildroot}%{_libexecdir}/punktfunk-bun/bun
 %{_userunitdir}/punktfunk-kde-session.service
 %{_datadir}/applications/io.unom.punktfunk.host.desktop
 %{_datadir}/applications/io.unom.punktfunk.starthost.desktop
+%{_datadir}/applications/io.unom.punktfunk.webconsole.desktop
 %{_datadir}/icons/hicolor/*/apps/punktfunk-tray*.png
 %dir /etc/gamescope-session-plus
 %dir /etc/gamescope-session-plus/sessions.d
@@ -713,6 +740,7 @@ install -Dm0755 "$(command -v bun)" %{buildroot}%{_libexecdir}/punktfunk-bun/bun
 %{_libexecdir}/punktfunk/seat-session
 %{_libexecdir}/punktfunk/seat-reap
 %{_libexecdir}/punktfunk/door-helper
+%{_libexecdir}/punktfunk/door-remove
 %{_unitdir}/punktfunk-seats.service
 %{_unitdir}/punktfunk-seat@.service
 %{_unitdir}/user@.service.d/50-punktfunk-seats.conf
@@ -770,9 +798,13 @@ install -Dm0755 "$(command -v bun)" %{buildroot}%{_libexecdir}/punktfunk-bun/bun
 %dir %{_datadir}/punktfunk-scripting
 %{_datadir}/punktfunk-scripting/runner-cli.js
 %{_userunitdir}/punktfunk-scripting.service
+%{_userunitdir}/punktfunk-scripting-seat@.service
 %dir %{_sysconfdir}/apparmor.d
 %config(noreplace) %{_sysconfdir}/apparmor.d/punktfunk-scripting
 %{_prefix}/lib/systemd/user-generators/punktfunk-scripting-apparmor
+%dir %{_prefix}/lib/punktfunk-scripting
+%{_prefix}/lib/punktfunk-scripting/apparmor-confined
+%{_prefix}/lib/punktfunk-scripting/apparmor-confined-seat
 %endif
 
 %if %{with web} || %{with scripting}
@@ -824,10 +856,12 @@ fi
 
 %if %{with host}
 %preun seats
-# No %%systemd_post: nothing here enables the daemon. door-helper enables the door's units, so
-# removal disables them. The host's %%post makes the directories and its file trigger restarts
-# the daemon, which leaves running seats up.
-%systemd_preun punktfunk-web-door.service punktfunk-door.service punktfunk-seats.service
+# No %%systemd_post: nothing here enables the daemon. A removal ($1 is 0), not an upgrade, turns
+# the door off for its owner or disables its units. The host's %%post makes the directories and
+# its file trigger restarts the daemon, which leaves running seats up.
+if [ "$1" -eq 0 ]; then
+    %{_libexecdir}/punktfunk/door-remove || :
+fi
 %endif
 
 %if %{with web}

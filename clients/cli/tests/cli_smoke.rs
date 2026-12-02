@@ -1,11 +1,11 @@
-//! Runs the REAL `punktfunk` binary and pins its self-documentation contract: help goes
-//! to stdout and exits 0, an unknown verb refuses on stderr with the not-found code.
+//! Runs the REAL `punktfunk` binary and pins its contract: help goes to stdout and exits 0,
+//! an unknown verb refuses on stderr with the not-found code, and the store verbs work
+//! against a scratch config dir.
 //!
 //! This exists so CI *executes* the shipped binary at least once per platform. A binary
-//! that compiles but is the wrong program passes every build/clippy/fmt gate — that is
-//! exactly how 0.22.0 shipped a stub as `punktfunk-session` — and only a gate that runs
-//! the thing catches the class. The help paths are the right probe: they touch no config
-//! stores and no network, so they are safe on any runner.
+//! that compiles but is the wrong program passes every build/clippy/fmt gate, and only a
+//! gate that runs the thing catches the class. The help paths are the right probe: they
+//! touch no config stores and no network, so they are safe on any runner.
 #![cfg(any(target_os = "linux", windows))]
 
 use std::process::Command;
@@ -198,6 +198,21 @@ fn unknown_verbs_refuse_with_the_not_found_code() {
     assert_eq!(out.status.code(), Some(5), "unknown help topic exits 5");
 }
 
+/// `--json` adds the stable shape a panel reads in place of the usage prose, which stays on
+/// stderr, and the exit code stays 5.
+#[test]
+fn an_unknown_verb_under_json_names_itself_on_stdout() {
+    let out = punktfunk(&["frobnicate", "--json"]);
+    assert_eq!(out.status.code(), Some(5));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("unknown command"));
+    let got: serde_json::Value = serde_json::from_slice(&out.stdout).expect("one JSON object");
+    assert_eq!(
+        got,
+        serde_json::json!({"ok": false, "error": "unknown-command"})
+    );
+    assert!(punktfunk(&["frobnicate"]).stdout.is_empty());
+}
+
 /// `discover` and `launch --request-access` document themselves. Help only — the verbs
 /// themselves browse the LAN and dial a host, which no runner may be asked to do.
 ///
@@ -264,8 +279,9 @@ fn hosts_list_prints_one_line_per_saved_host() {
 }
 
 /// `hosts list --json`: the keys a panel reads, the preset and its pins resolved against the
-/// catalog (a dangling pin drops out), the pre-rename `profile` keys mirroring them, and
-/// `online` null when nothing was probed.
+/// catalog (a dangling pin drops out), the pre-rename `profile` keys mirroring them,
+/// `online` null when nothing was probed, and `local` false for a host loopback never
+/// answers as.
 #[test]
 fn hosts_list_json_resolves_presets_and_keeps_the_old_keys() {
     let store = scratch_store(
@@ -301,6 +317,7 @@ fn hosts_list_json_resolves_presets_and_keeps_the_old_keys() {
             "profile": preset,
             "pinned_profiles": [preset],
             "online": null,
+            "local": false,
         }]})
     );
     std::fs::remove_dir_all(&store).ok();
@@ -362,8 +379,37 @@ fn hosts_add_reports_what_it_did() {
     std::fs::remove_dir_all(&store).ok();
 }
 
-/// A `--fp` with nothing after it refuses. Read as "no pin", `pair --request-access` would
-/// trust the first certificate the host shows.
+/// `device-code` prints sixteen upper-case hex digits in fours, the same on every run, and the
+/// same as JSON: the Decky panel reads it there.
+#[test]
+fn the_device_code_is_stable_and_spelled_in_fours() {
+    let store = scratch_store("device-code", "");
+    let plain = stdout_of(&punktfunk_in(&store, &["device-code"]));
+    let code = plain.trim();
+    let groups: Vec<&str> = code.split(' ').collect();
+    assert_eq!(groups.len(), 4, "{code:?}");
+    assert!(groups.iter().all(|g| g.len() == 4
+        && g.bytes()
+            .all(|b| b.is_ascii_digit() || (b'A'..=b'F').contains(&b))));
+    let out = punktfunk_in(&store, &["device-code", "--json"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_of(&out));
+    assert_eq!(stdout_of(&out).trim(), format!("{{\"code\":\"{code}\"}}"));
+    std::fs::remove_dir_all(&store).ok();
+}
+
+/// A request with no fingerprint to hold the host to refuses before it dials: no `--fp`, and
+/// nothing saved at the address.
+#[test]
+fn a_request_without_a_fingerprint_refuses() {
+    let store = scratch_store("no-fp-request", "");
+    let out = punktfunk_in(&store, &["pair", "127.0.0.1:1", "--request-access"]);
+    assert_eq!(out.status.code(), Some(5), "{}", stderr_of(&out));
+    assert!(stderr_of(&out).starts_with("no fingerprint for 127.0.0.1"));
+    assert!(!store.join("client-known-hosts.json").exists());
+    std::fs::remove_dir_all(&store).ok();
+}
+
+/// A `--fp` with nothing after it is a usage error, not a request without a pin.
 #[test]
 fn a_bare_fp_is_a_usage_error() {
     let store = scratch_store("bare-fp", "");

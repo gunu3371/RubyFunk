@@ -10,6 +10,7 @@
 import { useQueryClient } from "@tanstack/react-query";
 import Section from "@unom/ui/section";
 import { toast } from "@unom/ui/toast";
+import { motion } from "motion/react";
 import { type FC, useState } from "react";
 import {
 	getGetDisplayMonitorsQueryKey,
@@ -36,7 +37,7 @@ import { usePlatform } from "@/api/platform";
 import { useDialogs } from "@/components/dialogs";
 import { DocsLink } from "@/components/docs-link";
 import { QueryState } from "@/components/query-state";
-import { Stagger } from "@/components/stagger";
+import { ROW, Stagger } from "@/components/stagger";
 import { Card, CardContent, CardTitle } from "@/components/ui/card";
 import { RowActions } from "@/components/ui/menu";
 import { apiErrorMessage } from "@/lib/errors";
@@ -58,7 +59,7 @@ export const SectionDisplays: FC = () => {
 	const settings = useGetDisplaySettings();
 	const monitors = useGetDisplayMonitors();
 	// Create/release arrive on the event stream, so the timer only covers the one thing events
-	// cannot express: the per-second countdown on a kept display.
+	// cannot express: the countdown on a kept display.
 	const state = useGetDisplayState({
 		query: {
 			refetchInterval: (q) =>
@@ -110,9 +111,9 @@ export const SectionDisplays: FC = () => {
 	const write = (patch: Partial<DisplayPolicy>) => {
 		if (!policy) return;
 		save.mutate(
-			// `capture_monitor` is read back from the server on every write rather than carried
-			// through a component: the monitor rows own it, and a stale copy here is exactly how
-			// applying a preset used to un-pin a mirroring host.
+			// `screen` rides along from the stored policy rather than from a copy kept in a
+			// component: the monitor rows own it, and a stale copy would un-pin a mirroring host
+			// when a preset applies.
 			{ data: { ...policy, ...patch } },
 			{
 				onSuccess: () => {
@@ -173,7 +174,7 @@ export const SectionDisplays: FC = () => {
 				data: {
 					name,
 					fields: effective,
-					game_session: policy?.game_session ?? "auto",
+					game_session: policy?.game_session ?? "dedicated",
 				},
 			},
 			{ onSuccess: invalidate },
@@ -195,7 +196,7 @@ export const SectionDisplays: FC = () => {
 				data: {
 					name,
 					fields: p.fields,
-					game_session: p.game_session ?? "auto",
+					game_session: p.game_session ?? "dedicated",
 				},
 			},
 			{ onSuccess: invalidate },
@@ -216,7 +217,10 @@ export const SectionDisplays: FC = () => {
 	return (
 		<Section maxWidth={false}>
 			<div className="flex flex-col gap-card">
-				<div className="flex flex-wrap items-center gap-3">
+				<motion.div
+					variants={ROW}
+					className="flex flex-wrap items-center gap-3"
+				>
 					<h1 className="text-2xl font-semibold">{m.nav_displays()}</h1>
 					<DocsLink path="virtual-displays" className="text-sm" />
 					{kept.length > 0 && (
@@ -232,11 +236,13 @@ export const SectionDisplays: FC = () => {
 							/>
 						</div>
 					)}
-				</div>
+				</motion.div>
 
-				{/* One group, mounted once both queries settle. Errors stay with each card. */}
+				{/* One group, mounted once all three queries settle. The map card shows the settings and monitors errors. */}
 				<QueryState
-					isLoading={settings.isLoading || monitors.isLoading}
+					isLoading={
+						settings.isLoading || monitors.isLoading || state.isLoading
+					}
 					error={undefined}
 				>
 					<Stagger className="flex flex-col gap-card">
@@ -289,7 +295,9 @@ export const SectionDisplays: FC = () => {
 							overlaid={overlaid}
 							busy={busy}
 							releasing={release.isPending}
-							onPick={(connector) => write({ capture_monitor: connector })}
+							onPick={(connector) =>
+								write({ screen: connector ? { monitor: connector } : "own" })
+							}
 							onRelease={doRelease}
 							// The host says which backends honour a keep-list.
 							onKeepLit={
@@ -344,7 +352,7 @@ export const SectionDisplays: FC = () => {
 													data: {
 														name: p.name,
 														fields: effective,
-														game_session: policy.game_session ?? "auto",
+														game_session: policy.game_session ?? "dedicated",
 													},
 												},
 												{ onSuccess: invalidate },

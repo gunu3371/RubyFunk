@@ -4,8 +4,8 @@
 
 <p align="center"><b>Low-latency desktop and game streaming with first-class Linux and Windows hosts.</b></p>
 
-Run the host on a Linux or Windows PC and stream your desktop or games to a Mac, PC, phone, tablet
-or TV. Each client gets **its own virtual display at its own native resolution and refresh rate**,
+Run the host on a Linux or Windows PC or a Mac and stream your desktop or games to a Mac, PC,
+phone, tablet or TV. Each client gets **its own virtual display at its own native resolution and refresh rate**,
 so a laptop at 1080p60 and a TV at 4K can stream from one box at once without rearranging your real
 monitors.
 
@@ -13,9 +13,11 @@ monitors.
 [How it works](https://docs.punktfunk.unom.io/docs/how-it-works) ·
 [Quick start](https://docs.punktfunk.unom.io/docs/quickstart) ·
 [Support matrix](https://docs.punktfunk.unom.io/docs/support-matrix) (what works where) ·
-[Roadmap](https://docs.punktfunk.unom.io/docs/roadmap)
+[Roadmap](https://improve.unom.io/p/punktfunk/roadmap)
 
 💬 [Discord](https://discord.gg/wzEGg9y45z) · [r/Punktfunk](https://www.reddit.com/r/Punktfunk/)
+
+🐛 Bugs and ideas go on **[improve unom](https://improve.unom.io/p/punktfunk)**, where you can vote and follow them.
 
 🔒 Vulnerabilities go privately to **security@punktfunk.com**, not to an issue — [SECURITY.md](SECURITY.md).
 
@@ -61,8 +63,12 @@ winget source add -n punktfunk https://winget.punktfunk.unom.io -t Microsoft.Res
 winget install unom.PunktfunkHost
 ```
 
+On a **Mac with Apple silicon** (macOS 15+) it's a disk image from the
+[latest release](https://git.unom.io/unom/punktfunk/releases): drag **Punktfunk Host** to
+Applications and open it.
+
 Prefer to add the repo yourself? Every platform has a one-page guide — apt, dnf, pacman, the Bazzite
-sysext, NixOS, SteamOS on-device build, and the Windows `setup.exe`:
+sysext, NixOS, SteamOS on-device build, the Windows `setup.exe` and the Mac app:
 **[/docs/install](https://docs.punktfunk.unom.io/docs/install)**. Updating, rolling back and
 uninstalling are [/docs/updating](https://docs.punktfunk.unom.io/docs/updating) and
 [/docs/uninstall](https://docs.punktfunk.unom.io/docs/uninstall).
@@ -77,7 +83,7 @@ uninstalling are [/docs/updating](https://docs.punktfunk.unom.io/docs/updating) 
 | Steam Deck | The **Decky plugin** in Gaming Mode; the Flatpak in Desktop Mode |
 | Android phone or TV | The **Android app** on Google Play |
 | Windows | Native **`punktfunk-client`** — signed installer (portable zip and MSIX too) |
-| LG webOS TV | **`pf-webos`**, a community client in its own repo |
+| LG webOS TV | **`client-webos`**, in its own repo |
 | Scripts and launchers | **`punktfunk`**, the headless CLI in the Linux client packages |
 | Anything else | **Moonlight** over GameStream |
 
@@ -89,8 +95,9 @@ Every client discovers hosts automatically and does a one-time
 
 Building, testing and contributing are in the
 **[developer docs](https://docs.punktfunk.unom.io/docs/developers)**:
-[Architecture](https://docs.punktfunk.unom.io/docs/developers/architecture) (crate map and design
-invariants) ·
+[Architecture](https://docs.punktfunk.unom.io/docs/developers/architecture) ·
+[How a session works](https://docs.punktfunk.unom.io/docs/developers/sessions) ·
+[Code map](https://docs.punktfunk.unom.io/docs/developers/code-map) ·
 [Build from source](https://docs.punktfunk.unom.io/docs/developers/build-from-source) ·
 [Testing](https://docs.punktfunk.unom.io/docs/developers/testing) ·
 [Contributing](https://docs.punktfunk.unom.io/docs/developers/contributing).

@@ -1,7 +1,7 @@
 // Client settings presets — named bundles of setting overrides applied on top of the global
 // defaults (design/client-settings-profiles.md §4). The Swift half of the model whose Rust
-// original is `crates/client/pf-client-core/src/presets.rs`; the two are mirrored field for field so a
-// future export/import has one shape to speak.
+// original is `crates/client/pf-client-core/src/presets.rs`; the two are mirrored field for field,
+// bar `modifier_layout`, so a future export/import has one shape to speak.
 //
 // A preset overrides only the fields the user touched; everything else keeps following the
 // global defaults *live*, so fixing a global once fixes it everywhere. That is why an overlay is
@@ -86,8 +86,8 @@ private struct AnyKey: CodingKey {
 ///
 /// Tier-H fields (host properties like the per-host clipboard toggle) and tier-G ones (this
 /// device's hardware and audio endpoints) are deliberately absent — see the design's §3 curation.
-/// The last seven are the Apple-only additions §3 lists: presentation and modifier choices that
-/// are host-OS- and display-specific by nature.
+/// The last seven are presentation, video-format and modifier choices, host-OS- and
+/// display-specific by nature. The Rust overlay carries all of them but `modifier_layout`.
 ///
 /// The coding keys are the Rust overlay's serialized names. Two of them carry a different
 /// REPRESENTATION here — `compositor` and `gamepad` are the wire enum's ordinals on Apple and
@@ -105,6 +105,9 @@ public struct SettingsOverlay: Codable, Equatable, Sendable {
     public var videoFit: String?
     /// `"this"` or `"all"`.
     public var screens: String?
+    /// The host screen a connect with this preset asks for: `only`, `main`, `second` or
+    /// `monitor:<connector>`. nil is the pick on the host's card; no global holds it.
+    public var hostScreen: String?
     public var codec: String?
     public var hdrEnabled: Bool?
     public var compositor: Int?
@@ -114,9 +117,8 @@ public struct SettingsOverlay: Codable, Equatable, Sendable {
     /// lossless; a phone on cellular cannot), not about this device's hardware.
     ///
     /// The Rust overlay (`pf-client-core::presets`) carries the same `audio_format` key with the
-    /// same spellings, but its table stops at `opus`/`lossless48`/`lossless96`. A preset written
-    /// here as `lossless441` or `lossless882` round-trips there intact and plays as Opus, since an
-    /// unrecognized value falls back to the default rather than failing the connect.
+    /// same spellings (`AUDIO_FORMATS`); a value it does not recognise plays as Opus rather than
+    /// failing the connect.
     public var audioFormat: String?
     public var micEnabled: Bool?
     public var echoCancel: Bool?
@@ -127,6 +129,8 @@ public struct SettingsOverlay: Codable, Equatable, Sendable {
     /// The whole ring blob (design/touch-client-overlay.md D10): a preset inherits the default
     /// ring entirely or owns its own ring and shortcuts.
     public var overlayActions: String?
+    /// The whole shortcuts blob, like the ring's.
+    public var shortcuts: String?
     public var inhibitShortcuts: Bool?
     public var gamepadType: Int?
     public var gamepadForwarding: Bool?
@@ -136,7 +140,7 @@ public struct SettingsOverlay: Codable, Equatable, Sendable {
     /// PunktfunkKit, which this module must not depend on.
     public var statsVerbosity: String?
     public var fullscreenWhileStreaming: Bool?
-    // Apple-only additions (design §3).
+    // Presentation, video-format and modifier fields (design §3).
     public var enable444: Bool?
     public var tenBitSdr: Bool?
     public var presentPriority: String?
@@ -168,6 +172,7 @@ public struct SettingsOverlay: Codable, Equatable, Sendable {
         case renderScale = "render_scale"
         case videoFit = "video_fit"
         case screens
+        case hostScreen = "host_screen"
         case codec
         case hdrEnabled = "hdr_enabled"
         case compositor
@@ -180,6 +185,7 @@ public struct SettingsOverlay: Codable, Equatable, Sendable {
         case mouseMode = "mouse_mode"
         case invertScroll = "invert_scroll"
         case overlayActions = "overlay_actions"
+        case shortcuts
         case inhibitShortcuts = "inhibit_shortcuts"
         case gamepadType = "gamepad"
         case gamepadForwarding = "gamepad_forwarding"
@@ -211,6 +217,7 @@ public struct SettingsOverlay: Codable, Equatable, Sendable {
         renderScale = dbl(.renderScale)
         videoFit = str(.videoFit)
         screens = str(.screens)
+        hostScreen = str(.hostScreen)
         codec = str(.codec)
         hdrEnabled = bool(.hdrEnabled)
         compositor = int(.compositor)
@@ -223,6 +230,7 @@ public struct SettingsOverlay: Codable, Equatable, Sendable {
         mouseMode = str(.mouseMode)
         invertScroll = bool(.invertScroll)
         overlayActions = str(.overlayActions)
+        shortcuts = str(.shortcuts)
         inhibitShortcuts = bool(.inhibitShortcuts)
         gamepadType = int(.gamepadType)
         gamepadForwarding = bool(.gamepadForwarding)
@@ -256,6 +264,7 @@ public struct SettingsOverlay: Codable, Equatable, Sendable {
         try c.encodeIfPresent(renderScale, forKey: AnyKey(Key.renderScale.rawValue))
         try c.encodeIfPresent(videoFit, forKey: AnyKey(Key.videoFit.rawValue))
         try c.encodeIfPresent(screens, forKey: AnyKey(Key.screens.rawValue))
+        try c.encodeIfPresent(hostScreen, forKey: AnyKey(Key.hostScreen.rawValue))
         try c.encodeIfPresent(codec, forKey: AnyKey(Key.codec.rawValue))
         try c.encodeIfPresent(hdrEnabled, forKey: AnyKey(Key.hdrEnabled.rawValue))
         try c.encodeIfPresent(compositor, forKey: AnyKey(Key.compositor.rawValue))
@@ -268,6 +277,7 @@ public struct SettingsOverlay: Codable, Equatable, Sendable {
         try c.encodeIfPresent(mouseMode, forKey: AnyKey(Key.mouseMode.rawValue))
         try c.encodeIfPresent(invertScroll, forKey: AnyKey(Key.invertScroll.rawValue))
         try c.encodeIfPresent(overlayActions, forKey: AnyKey(Key.overlayActions.rawValue))
+        try c.encodeIfPresent(shortcuts, forKey: AnyKey(Key.shortcuts.rawValue))
         try c.encodeIfPresent(inhibitShortcuts, forKey: AnyKey(Key.inhibitShortcuts.rawValue))
         try c.encodeIfPresent(gamepadType, forKey: AnyKey(Key.gamepadType.rawValue))
         try c.encodeIfPresent(
@@ -318,6 +328,7 @@ public enum OverlayField {
         case "render_scale": overlay.renderScale = nil
         case "video_fit": overlay.videoFit = nil
         case "screens": overlay.screens = nil
+        case "host_screen": overlay.hostScreen = nil
         case "codec": overlay.codec = nil
         case "hdr_enabled": overlay.hdrEnabled = nil
         case "compositor": overlay.compositor = nil
@@ -330,6 +341,7 @@ public enum OverlayField {
         case "mouse_mode": overlay.mouseMode = nil
         case "invert_scroll": overlay.invertScroll = nil
         case "overlay_actions": overlay.overlayActions = nil
+        case "shortcuts": overlay.shortcuts = nil
         case "inhibit_shortcuts": overlay.inhibitShortcuts = nil
         case "gamepad": overlay.gamepadType = nil
         case "gamepad_forwarding": overlay.gamepadForwarding = nil
@@ -363,6 +375,7 @@ public enum OverlayField {
         case "render_scale": return o.renderScale != nil
         case "video_fit": return o.videoFit != nil
         case "screens": return o.screens != nil
+        case "host_screen": return o.hostScreen != nil
         case "codec": return o.codec != nil
         case "hdr_enabled": return o.hdrEnabled != nil
         case "compositor": return o.compositor != nil
@@ -375,6 +388,7 @@ public enum OverlayField {
         case "mouse_mode": return o.mouseMode != nil
         case "invert_scroll": return o.invertScroll != nil
         case "overlay_actions": return o.overlayActions != nil
+        case "shortcuts": return o.shortcuts != nil
         case "inhibit_shortcuts": return o.inhibitShortcuts != nil
         case "gamepad": return o.gamepadType != nil
         case "gamepad_forwarding": return o.gamepadForwarding != nil
@@ -412,8 +426,7 @@ public struct StreamPreset: Codable, Equatable, Identifiable, Sendable {
     /// User-facing and editable; unique case-insensitively (menus are ambiguous otherwise —
     /// enforced by the editing UIs via `PresetCatalog.nameTaken`).
     public var name: String
-    /// `#RRGGBB` chip color. The UI may ignore it; the schema reserves it (pinned cards use it
-    /// to tint their subtitle).
+    /// `#RRGGBB` chip color (`PresetAccent`); nil takes the brand tint (`accentColor`).
     public var accent: String?
     public var overrides: SettingsOverlay
     /// Preset keys a newer build wrote — preserved across a load→save round-trip.
@@ -427,6 +440,21 @@ public struct StreamPreset: Codable, Equatable, Identifiable, Sendable {
         self.name = name
         self.accent = accent
         self.overrides = overrides
+    }
+
+    /// The Second screen starter: the role pinned and nothing else, named after the role, or
+    /// "Second screen 2" and on while `taken` says a name is in use. The caller adds it.
+    public static func secondScreen(taken: (String) -> Bool) -> StreamPreset {
+        let base = String(localized: L10n.screenRoleSecond)
+        var name = base
+        var n = 1
+        while taken(name) {
+            n += 1
+            name = "\(base) \(n)"
+        }
+        var overrides = SettingsOverlay()
+        overrides.hostScreen = "second"
+        return StreamPreset(name: name, overrides: overrides)
     }
 
     private enum Key: String, CaseIterable {

@@ -10,7 +10,7 @@ use skia_safe::{Canvas, Rect};
 use std::collections::HashMap;
 use taffy::{AvailableSpace, Dimension, NodeId, Size, TaffyTree};
 
-/// A released fling loses 1/e of its speed every this many seconds.
+/// A released fling's speed falls to 1/e every this many seconds.
 const FLING_TAU: f32 = 0.4;
 /// Slower than this, px/s, a fling has stopped.
 const FLING_STOP: f32 = 20.0;
@@ -164,7 +164,7 @@ impl Tree {
     pub fn new() -> Tree {
         let mut taffy = TaffyTree::new();
         let mut items = TaffyTree::new();
-        // Painters take fractional rects today; rounding would move a row by up to half a pixel.
+        // Painters take fractional rects; rounding would move a row by up to half a pixel.
         taffy.disable_rounding();
         items.disable_rounding();
         Tree {
@@ -560,6 +560,15 @@ impl Tree {
         self.scrolls.get(&scroll).is_some_and(|s| s.goal.is_some())
     }
 
+    /// Where `scroll` comes to rest: a gliding follow's goal, else its offset. A reveal that
+    /// starts from here keeps a glide's target; one that starts from the moving offset aims
+    /// at a past frame's position and never rests.
+    pub fn destination(&self, scroll: Id) -> f32 {
+        self.scrolls
+            .get(&scroll)
+            .map_or(0.0, |s| s.goal.map_or(s.offset, |(goal, _)| goal))
+    }
+
     /// A finger moved the offset by `delta`. Past an end the content lags the finger,
     /// more the further it is stretched. The scroll stays parked where the finger leaves
     /// it until focus asks for somewhere new.
@@ -753,8 +762,8 @@ impl<'a> Walk<'_, 'a> {
                 let id = id.expect("El::scroll sets an id");
                 let o = l.scrollable_overflow_rect;
                 let max = match axis {
-                    Axis::Vertical => o.bottom - l.size.height,
-                    Axis::Horizontal => o.right - l.size.width,
+                    Axis::Vertical => o.bottom() - l.size.height,
+                    Axis::Horizontal => o.right() - l.size.width,
                 }
                 .max(0.0);
                 let s = self.scrolls.entry(id).or_default();

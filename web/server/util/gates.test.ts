@@ -80,19 +80,16 @@ test("a row's handler and condition are its own file's", async () => {
 	}
 });
 
-test("a row with no seat gate is a path the seat's host refuses", () => {
-	const rust = readFileSync(
-		join(repo, "crates/host/punktfunk-host/src/mgmt/profiles.rs"),
-		"utf8",
-	);
-	const list = /fn proxy_refuses[^}]*matches!\(\s*first,([^)]*)\)/.exec(
-		rust,
-	)?.[1];
-	expect(list, "proxy_refuses in mgmt/profiles.rs").toBeDefined();
-	const refused = [...(list ?? "").matchAll(/"([^"]+)"/g)].map((m) => m[1]);
-	const relayed = GATES.filter(
-		(r) => !r.open && !r.seat && !refused.includes(r.pattern.split("/")[0]),
-	);
+test("a row has a seat gate exactly when the seat proxy passes its route", () => {
+	const spec: {
+		paths: Record<string, Record<string, { "x-scope"?: string }>>;
+	} = JSON.parse(readFileSync(join(repo, "api/openapi.json"), "utf8"));
+	const box = (r: Route) =>
+		spec.paths[`/api/v1/${r.pattern}`]?.[r.method.toLowerCase()]?.[
+			"x-scope"
+		] === "box";
+	expect(GATES.filter((r) => r.seat && box(r)).map(routeFile)).toEqual([]);
+	const relayed = GATES.filter((r) => !r.open && !r.seat && !box(r));
 	expect(relayed.map(routeFile)).toEqual([]);
 });
 
@@ -186,6 +183,11 @@ const BOTH_WAYS: [Route, unknown, unknown][] = [
 		{ expires_in_secs: 0 },
 	],
 	[row("PATCH", "host/settings"), { gamestream: true }, { max_fps: 60 }],
+	[
+		row("POST", "profiles/{id}/lock"),
+		{ devices: ["ab12"], pin: "2468" },
+		{ devices: ["ab12"] },
+	],
 ];
 
 test("each conditional row is pinned both ways", () => {
@@ -222,7 +224,7 @@ describe.each(
 	});
 });
 
-test("the five plane settings ask; any other setting does not", async () => {
+test("the six plane settings ask; any other setting does not", async () => {
 	const when = row("PATCH", "host/settings").when;
 	const asks = (body: object) =>
 		when?.({ body: body as Record<string, unknown>, params: {} });
@@ -232,6 +234,7 @@ test("the five plane settings ask; any other setting does not", async () => {
 		"webtransport_origins",
 		"gamestream_encrypt",
 		"clipboard",
+		"ipv6",
 	]) {
 		expect(await asks({ [id]: null }), id).toBe(true);
 		expect(await asks({ max_fps: 60, [id]: "x" }), id).toBe(true);

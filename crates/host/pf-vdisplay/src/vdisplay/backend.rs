@@ -16,8 +16,9 @@ use super::*;
 /// attach / session-plus). See `design/gamemode-and-dedicated-sessions.md`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum DisplayOwnership {
-    /// An output on the desktop's compositor (KWin, Mutter, wlroots, Hyprland, Windows). Displays
-    /// of one backend share a group and its restore, and die with the desktop's session epoch.
+    /// An output on the desktop's compositor (KWin, Mutter, wlroots, Hyprland, niri, Umbriel,
+    /// Windows). Displays of one backend share a group and its restore, and die with the
+    /// desktop's session epoch.
     /// Default: a silent backend is owned.
     #[default]
     Owned,
@@ -95,22 +96,31 @@ pub struct VirtualOutput {
     /// `(width, height, refresh_hz)` for PipeWire format negotiation. KWin/gamescope already
     /// created at this size; Mutter sizes the virtual monitor FROM the negotiation.
     pub preferred_mode: Option<(u32, u32, u32)>,
+    /// The rate the display runs, in millihertz, where the backend knows it: read back off the
+    /// compositor, or a mirrored head's own. `None` leaves `preferred_mode`'s whole hertz and
+    /// the mode the display was asked for.
+    pub refresh_mhz: Option<u32>,
     /// DXGI adapter LUID + GDI output name; host `capture::capture_virtual_output` duplicates this.
     #[cfg(target_os = "windows")]
     pub win_capture: Option<pf_frame::dxgi::WinCaptureTarget>,
+    /// The `CGDirectDisplayID` host `capture::capture_virtual_output` opens on macOS.
+    #[cfg(target_os = "macos")]
+    pub cg_display: Option<u32>,
     /// Holds the compositor resource (and its connection/thread) until drop.
     pub keepalive: Box<dyn Send>,
-    /// Registry pools only [`DisplayOwnership::Owned`]; the rest pass through to the capturer.
+    /// Registry pools only [`DisplayOwnership::pooled`] outputs (`Owned`, `Spawned`); the rest
+    /// pass through to the capturer.
     pub ownership: DisplayOwnership,
     /// Generation when [`registry::acquire`](crate::registry::acquire) reused a kept display, so a
     /// first-frame failure can [`registry::mark_failed`](crate::registry::mark_failed) instead of
     /// retrying the same dead node. `None` on a fresh create or a non-poolable output.
     #[cfg(target_os = "linux")]
     pub reused_gen: Option<u64>,
-    /// Pool generation of this display (fresh or reused, unlike `reused_gen`). A mid-stream
-    /// mode-switch [`registry::retire`](crate::registry::retire)s the superseded display so it
-    /// does not linger. `None` for non-poolable outputs. See `design/midstream-resolution-resize.md`.
-    #[cfg(target_os = "linux")]
+    /// Generation of this display (fresh or reused, unlike `reused_gen`): the Linux pool's or
+    /// the Windows monitor's, which a joiner's output shares with its owner's. A mid-stream mode
+    /// switch [`registry::retire`](crate::registry::retire)s the superseded one;
+    /// [`registry::shared`](crate::registry::shared) counts its holders. `None` for an output
+    /// neither tracks.
     pub pool_gen: Option<u64>,
     /// Created at a sacrificial size so KWin rebuilds its format offer (refresh cap only updates
     /// on a size change while recording). Capturer holds frames until renegotiation to
@@ -161,13 +171,15 @@ impl VirtualOutput {
             #[cfg(target_os = "linux")]
             remote_fd: None,
             preferred_mode,
+            refresh_mhz: None,
             #[cfg(target_os = "windows")]
             win_capture: None,
+            #[cfg(target_os = "macos")]
+            cg_display: None,
             keepalive,
             ownership: DisplayOwnership::Owned,
             #[cfg(target_os = "linux")]
             reused_gen: None,
-            #[cfg(target_os = "linux")]
             pool_gen: None,
             #[cfg(target_os = "linux")]
             expect_exact_dims: false,
@@ -183,15 +195,25 @@ impl VirtualOutput {
     }
 }
 
-/// One session's display request: every per-session [`VirtualDisplay`] setter, in one value.
-/// No `Default`, so an open site that forgets a field does not compile. [`Self::apply`] hands
-/// it to a backend before its `create`.
+/// One session's display request: the screen it wants and every per-session
+/// [`VirtualDisplay`] setter, in one value. No `Default`, so an open site that forgets a field
+/// does not compile. [`Self::apply`] hands the setters to a backend before its `create`.
 #[derive(Clone)]
 pub struct SessionParams {
+    /// The screen this session wants, settled once with the device's access. Each open checks
+    /// it is still free and falls back to the device's own screen. `None` resolves by
+    /// `client_fp`. The opener reads it; no backend does.
+    pub screen: Option<crate::policy::DisplayTarget>,
+    /// [`VirtualDisplay::set_topology`]: the topology this session's own screen opens under,
+    /// settled once with the device's access and the first-session rule. `None` reads the
+    /// device's by `client_fp` at create.
+    pub topology: Option<crate::policy::Topology>,
     /// [`VirtualDisplay::set_client_identity`]: per-device topology, KWin slot, Mutter scale.
     pub client_fp: Option<[u8; 32]>,
     /// [`VirtualDisplay::set_client_hdr`].
     pub client_hdr: Option<pf_frame::HdrMeta>,
+    /// [`VirtualDisplay::set_display_mm`].
+    pub display_mm: Option<(u16, u16)>,
     /// [`VirtualDisplay::set_hdr`]: the session's HDR verdict, not its depth.
     pub hdr: bool,
     /// [`VirtualDisplay::set_hw_cursor`].
@@ -212,8 +234,10 @@ impl SessionParams {
     /// Hand every field to `vd`'s setter. Call it before `vd`'s next `create`.
     pub fn apply(&self, vd: &mut dyn VirtualDisplay) {
         vd.set_client_identity(self.client_fp);
+        vd.set_topology(self.topology);
         vd.set_join_live(self.join_live);
         vd.set_client_hdr(self.client_hdr);
+        vd.set_display_mm(self.display_mm);
         vd.set_hdr(self.hdr);
         vd.set_hw_cursor(self.hw_cursor);
         vd.set_quit_flag(self.quit.clone());
@@ -242,7 +266,7 @@ pub trait VirtualDisplay: Send {
     #[cfg(target_os = "linux")]
     fn set_session_cast_handoff(&mut self, _enabled: bool) {}
     /// Session-scoped ScreenCast for a named output the registry is lingering.
-    /// Hyprland and sway recast by name; default `None` (the pooled node is already live).
+    /// Hyprland, sway and niri recast by name; default `None` (the pooled node is already live).
     #[cfg(target_os = "linux")]
     fn session_cast_for(&mut self, _name: &str) -> Result<Option<SessionCastParts>> {
         let _ = _name;
@@ -282,6 +306,16 @@ pub trait VirtualDisplay: Send {
     /// Windows: EDID serial. KWin: per-slot output name. Mutter: host-side persistence (virtual
     /// monitors cannot carry identity). `None` = anonymous / GameStream → auto slot. Default no-op.
     fn set_client_identity(&mut self, _fingerprint: Option<[u8; 32]>) {}
+    /// The topology the next [`create`](Self::create) applies ([`SessionParams::topology`]).
+    /// `None` reads [`crate::effective_topology`] there. Default no-op: a backend that applies
+    /// no topology.
+    fn set_topology(&mut self, _topology: Option<crate::policy::Topology>) {}
+    /// The topology the next [`create`](Self::create) applies ([`crate::create_topology`]).
+    /// Registry reuse key: a kept display made under another one is retired, not reused.
+    /// Default `None`: a backend that applies none, whose kept displays any session may take.
+    fn topology(&self) -> Option<crate::policy::Topology> {
+        None
+    }
     /// `mode_conflict: join` admitted this session: share a live display of the same mode
     /// instead of creating one. Honored by a backend with a [`join_cast`](Self::join_cast).
     /// Default no-op.
@@ -297,8 +331,16 @@ pub trait VirtualDisplay: Send {
     fn set_quit_flag(&mut self, _quit: std::sync::Arc<std::sync::atomic::AtomicBool>) {}
     /// Client panel HDR volume (`Hello::display_hdr`) for the virtual output's EDID (CTA-861.3).
     /// Host apps then tone-map to the panel the stream lands on. `None` = unknown/SDR → default
-    /// EDID. Default no-op: only Windows pf-vdisplay mints per-monitor EDIDs.
+    /// EDID. Default no-op: Windows pf-vdisplay mints per-monitor EDIDs from it and Hyprland
+    /// writes it into its HDR monitor rule.
     fn set_client_hdr(&mut self, _hdr: Option<pf_frame::HdrMeta>) {}
+    /// The size the picture has on the client's glass, in millimetres. Windows and macOS
+    /// declare that panel at the next [`create`](Self::create) and scale the desktop as they
+    /// would on it. A Linux compositor takes no size, so its backend starts the screen at the
+    /// scale `panel_scale::for_panel` answers. gamescope has no desktop scale: its display
+    /// reports the size, and Steam scales its own interface. `None` keeps the backend's own
+    /// size and scale. Default no-op: mango and Umbriel.
+    fn set_display_mm(&mut self, _mm: Option<(u16, u16)>) {}
     /// Stream negotiated HDR (10-bit BT.2020/PQ, `bit_depth >= 10` in Welcome). Distinct from
     /// [`set_client_hdr`](Self::set_client_hdr) (panel volume for EDID). Default no-op; gamescope
     /// adds `--hdr-enabled --hdr-debug-force-support` so nested WSI surfaces are HDR and capture
@@ -326,10 +368,11 @@ pub trait VirtualDisplay: Send {
     /// as "pointer is off the recorded view" is noise there (true on Mutter). See
     /// [`PortalCursorMode::delivers_metadata`](crate::PortalCursorMode::delivers_metadata).
     ///
-    /// `None` (default, every non-portal backend, and before first `create`) means nothing was
-    /// negotiated through xdg ScreenCast: KWin/Mutter/gamescope/Windows use their own protocols.
-    /// wlr, Hyprland and [`mirror`](crate::open_mirror) report this. A pooled reuse or a join
-    /// casts again on this instance, which sets it again, so the answer is never stale.
+    /// `None` (default, and before first `create`) means nothing was negotiated through xdg
+    /// ScreenCast: KWin/Mutter/gamescope/Windows use their own protocols. wlr, Hyprland and
+    /// [`mirror`](crate::open_mirror) report the negotiated mode; niri and Umbriel capture
+    /// directly and always report `Embedded`. A pooled reuse or a join casts again on this
+    /// instance, which sets it again, so the answer is never stale.
     fn last_portal_cursor_mode(&self) -> Option<crate::PortalCursorMode> {
         None
     }
@@ -343,8 +386,8 @@ pub trait VirtualDisplay: Send {
     }
     /// Place the last [`create`](Self::create) at `(x, y)` in desktop space. Registry owns the
     /// group and calls this after `create` (auto-row or console arrangement). Never called for
-    /// origin `(0, 0)`. Default no-op (only KWin positions). Best-effort: failure keeps compositor
-    /// default. See `design/display-management.md`.
+    /// origin `(0, 0)`. Default no-op; KWin, Hyprland, sway and niri position. Best-effort:
+    /// failure keeps compositor default. See `design/display-management.md`.
     fn apply_position(&mut self, _x: i32, _y: i32) {}
     /// Topology restore this [`create`](Self::create) prepared, for the one backend that does not
     /// journal it (gamescope's darken hold). Registry lifts it into the group so it runs once,
@@ -407,7 +450,8 @@ pub trait VirtualDisplay: Send {
     /// May the registry hand this acquire a kept display that already matched every generic
     /// reuse key (backend, isolation, shape, epoch, and the mode unless
     /// [`can_resize_kept`](Self::can_resize_kept))? `identity_slot` and `output_name` are the
-    /// kept display's. Default `true`; Hyprland adds its own rule.
+    /// kept display's. Default `true`; KWin, Mutter, wlroots, Hyprland, niri and Umbriel answer
+    /// through `identity::may_reuse`, the last three also refusing a head with no name.
     fn accepts_kept(&self, _identity_slot: Option<u32>, _output_name: Option<&str>) -> bool {
         true
     }
@@ -422,14 +466,22 @@ pub trait VirtualDisplay: Send {
     fn resize_kept(&mut self, _seat: Option<&str>, _mode: Mode) -> bool {
         false
     }
+    /// The kept display on `seat` goes to this session at the mode it already has. Default
+    /// no-op; gamescope tells it the size of the screen now showing it
+    /// ([`set_display_mm`](Self::set_display_mm)).
+    fn rejoin_kept(&mut self, _seat: Option<&str>) {}
 }
 
-/// Whether [`crate::policy::Topology`] for `client_fp` darkens the desk here. `primary` logs
-/// and answers `false`: Wayland has no primary output, only a focused one, and the streamed
-/// head already holds focus.
-pub(crate) fn exclusive_wanted(tag: &str, client_fp: Option<[u8; 32]>) -> bool {
+/// Whether the session's `topology`, else `client_fp`'s ([`crate::create_topology`]), darkens
+/// the desk here. `primary` logs and answers `false`: Wayland has no primary output, only a
+/// focused one, and the streamed head already holds focus.
+pub(crate) fn exclusive_wanted(
+    tag: &str,
+    topology: Option<crate::policy::Topology>,
+    client_fp: Option<[u8; 32]>,
+) -> bool {
     use crate::policy::Topology;
-    match crate::effective_topology(client_fp) {
+    match crate::create_topology(topology, client_fp) {
         Topology::Extend | Topology::Auto => false,
         Topology::Primary => {
             tracing::info!(

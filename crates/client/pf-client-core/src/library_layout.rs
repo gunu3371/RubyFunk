@@ -39,13 +39,14 @@ impl Section {
     }
 
     pub fn label(self) -> &'static str {
+        use pf_l10n::client as m;
         match self {
-            Section::Desktops => "Desktops",
-            Section::Recent => "Recently played",
-            Section::Favorites => "Favorites",
-            Section::Launchers => "Launchers",
-            Section::Collections => "Collections",
-            Section::Games => "Games",
+            Section::Desktops => m::lib_section_desktops(),
+            Section::Recent => m::lib_section_recent(),
+            Section::Favorites => m::lib_section_favorites(),
+            Section::Launchers => m::lib_section_launchers(),
+            Section::Collections => m::lib_section_collections(),
+            Section::Games => m::lib_section_games(),
         }
     }
 }
@@ -84,45 +85,76 @@ pub fn stored_sections(sections: &[(Section, bool)]) -> String {
         .join(",")
 }
 
-/// `ms` ago, as a person says it: `just now`, `12 min ago`, `2 h ago`, `3 d ago`, `5 mo ago`.
-pub fn ago(ms: u64) -> String {
+/// A span in the one unit a person names it in.
+enum Span {
+    Now,
+    Minutes(u64),
+    Hours(u64),
+    Days(u64),
+    Months(u64),
+}
+
+fn span(ms: u64) -> Span {
     let min = ms / 60_000;
     match min {
-        0 => "just now".into(),
-        1..60 => format!("{min} min ago"),
-        60..1_440 => format!("{} h ago", min / 60),
-        1_440..43_200 => format!("{} d ago", min / 1_440),
-        _ => format!("{} mo ago", min / 43_200),
+        0 => Span::Now,
+        1..60 => Span::Minutes(min),
+        60..1_440 => Span::Hours(min / 60),
+        1_440..43_200 => Span::Days(min / 1_440),
+        _ => Span::Months(min / 43_200),
+    }
+}
+
+/// `ms` ago, as a person says it: `just now`, `12 min ago`, `2 h ago`, `3 d ago`, `5 mo ago`.
+pub fn ago(ms: u64) -> String {
+    use pf_l10n::client as m;
+    match span(ms) {
+        Span::Now => m::lib_ago_just_now().into(),
+        Span::Minutes(n) => m::lib_ago_minutes(n),
+        Span::Hours(n) => m::lib_ago_hours(n),
+        Span::Days(n) => m::lib_ago_days(n),
+        Span::Months(n) => m::lib_ago_months(n),
     }
 }
 
 /// The Details card's play line: `Last played 2 h ago · 14 h total · 12 launches`. `None`
 /// for a title never played here.
 pub fn stats_line(s: &crate::library::GameStats, now_ms: u64) -> Option<String> {
+    use pf_l10n::client as m;
     if s.last_played_unix_ms == 0 {
         return None;
     }
-    let mut parts = vec![format!(
-        "Last played {}",
-        ago(now_ms.saturating_sub(s.last_played_unix_ms))
-    )];
+    let mut parts = vec![match span(now_ms.saturating_sub(s.last_played_unix_ms)) {
+        Span::Now => m::lib_last_played_just_now().into(),
+        Span::Minutes(n) => m::lib_last_played_minutes(n),
+        Span::Hours(n) => m::lib_last_played_hours(n),
+        Span::Days(n) => m::lib_last_played_days(n),
+        Span::Months(n) => m::lib_last_played_months(n),
+    }];
     let hours = s.play_time_ms / 3_600_000;
     if hours > 0 {
-        parts.push(format!("{hours} h total"));
+        parts.push(m::lib_hours_total(hours));
     }
     if s.launch_count > 0 {
-        parts.push(format!(
-            "{} launch{}",
-            s.launch_count,
-            if s.launch_count == 1 { "" } else { "es" }
-        ));
+        parts.push(m::lib_launches(u64::from(s.launch_count)));
     }
     Some(parts.join(" \u{b7} "))
 }
 
+/// The key a shelf is kept under ([`crate::settings::LIBRARY_SHELF_KEY`]): the host's record
+/// id, else its card key, then `/` and the preset of a pinned shelf.
+pub fn shelf_key(host: &crate::connect::HostTarget, preset: Option<&str>) -> String {
+    let card = || crate::connect::CardKey::of_target(host).as_str().into();
+    let record = host.id.clone().unwrap_or_else(card);
+    match preset.filter(|p| !p.is_empty()) {
+        Some(preset) => format!("{record}/{preset}"),
+        None => record,
+    }
+}
+
 /// Where a host's favorites live in the settings document's `extra` map.
 fn favorites_key(fp_hex: &str) -> String {
-    format!("favorites.{fp_hex}")
+    format!("{}{fp_hex}", crate::settings::FAVORITES_PREFIX)
 }
 
 /// The titles marked favorite on host `fp_hex` from this device, in marking order.
@@ -210,6 +242,30 @@ mod tests {
             ..s
         };
         assert_eq!(stats_line(&never, 5), None);
+    }
+
+    /// A settings file written before keeps selecting its shelf: the record id, else the pin,
+    /// else `addr:port`, then `/preset` for a pinned shelf.
+    #[test]
+    fn a_stored_shelf_key_still_selects_its_shelf() {
+        // A saved host as the hosts file holds it: `fp_hex` empty for none, `id` optional.
+        let host = |fp_hex: &str, id: Option<&str>| {
+            let record = serde_json::json!({
+                "name": "Desk", "addr": "10.0.0.5", "port": 47984,
+                "fp_hex": fp_hex, "paired": true, "id": id,
+            });
+            let record: crate::trust::KnownHost = serde_json::from_value(record).unwrap();
+            crate::connect::HostTarget::from(&record)
+        };
+        let file = r#"{"auto_wake":true,"library_shelf":"3f2a-desk/9c1e-work"}"#;
+        let stored: Settings = serde_json::from_str(file).unwrap();
+        let kept = stored.extra[crate::settings::LIBRARY_SHELF_KEY].as_str();
+        let desk = host("ab12", Some("3f2a-desk"));
+        assert_eq!(kept, Some(shelf_key(&desk, Some("9c1e-work")).as_str()));
+        assert_eq!(shelf_key(&desk, None), "3f2a-desk");
+        assert_eq!(shelf_key(&desk, Some("")), "3f2a-desk");
+        assert_eq!(shelf_key(&host("ab12", None), None), "ab12");
+        assert_eq!(shelf_key(&host("", None), Some("w")), "10.0.0.5:47984/w");
     }
 
     #[test]

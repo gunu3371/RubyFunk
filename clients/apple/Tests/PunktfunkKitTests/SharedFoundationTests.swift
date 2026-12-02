@@ -27,19 +27,20 @@ final class SharedFoundationTests: XCTestCase {
             presetID: "a1b2c3d4e5f6", pinnedPresetIDs: ["0f0f0f0f0f0f"],
             addedAt: Date(timeIntervalSince1970: 1_600_000_000),
             osChain: "linux/fedora/bazzite", previousAddresses: ["100.64.0.7"],
-            gamePresets: ["steam:374320": "0f0f0f0f0f0f"])
+            gamePresets: ["steam:374320": "0f0f0f0f0f0f"], keepAddress: true)
 
         let data = try JSONEncoder().encode(host)
         let decoded = try JSONDecoder().decode(StoredHost.self, from: data)
         XCTAssertEqual(decoded, host)
+        XCTAssertEqual(decoded.keepAddress, true)
         XCTAssertEqual(decoded.gamePresets, ["steam:374320": "0f0f0f0f0f0f"])
         XCTAssertEqual(decoded.osChain, "linux/fedora/bazzite")
     }
 
-    /// Older saved hosts predate `mgmtPort`/`macAddresses` — and now `presetID`/
-    /// `pinnedPresetIDs` too. A missing key must decode to nil, not throw (`init(from:)` reads
-    /// every Optional with `decodeIfPresent`). This is the forward-compat guarantee the widget depends
-    /// on when reading a store written by any prior build.
+    /// Older saved hosts lack `mgmtPort`/`macAddresses` and `presetID`/`pinnedPresetIDs`. A
+    /// missing key must decode to nil, not throw (`init(from:)` reads every Optional with
+    /// `decodeIfPresent`). The widget depends on this when reading a store written by any
+    /// prior build.
     func testStoredHostDecodesLegacyJSONWithoutOptionalKeys() throws {
         let json = """
         {"id":"11111111-2222-3333-4444-555555555555","name":"Old","address":"10.0.0.5","port":9777}
@@ -58,10 +59,25 @@ final class SharedFoundationTests: XCTestCase {
         XCTAssertNil(decoded.osChain)
         XCTAssertNil(decoded.previousAddresses)
         XCTAssertNil(decoded.gamePresets)
+        XCTAssertNil(decoded.keepAddress)
         // Resolvers fall back cleanly.
         XCTAssertEqual(decoded.effectiveMgmtPort, punktfunkDefaultMgmtPort)
         XCTAssertEqual(decoded.wakeMacs, [])
         XCTAssertEqual(decoded.displayName, "Old")
+    }
+
+    /// Off is nil, and nil leaves the key out of the JSON, so a host that never turned it on
+    /// writes the bytes an older build wrote.
+    func testKeepAddressIsAbsentFromTheJSONWhenOff() throws {
+        let off = StoredHost(name: "Tower", address: "10.0.0.5")
+        XCTAssertNil(off.keepAddress)
+        let bare = try XCTUnwrap(String(data: JSONEncoder().encode(off), encoding: .utf8))
+        XCTAssertFalse(bare.contains("keepAddress"))
+
+        var on = off
+        on.keepAddress = true
+        let kept = try XCTUnwrap(String(data: JSONEncoder().encode(on), encoding: .utf8))
+        XCTAssertTrue(kept.contains(#""keepAddress":true"#))
     }
 
     /// The addresses a host left are kept, newest first, without repeats, three at most.
@@ -158,9 +174,9 @@ final class SharedFoundationTests: XCTestCase {
             .appendingPathComponent("shared/deeplink-vectors.json")
     }
 
-    /// Every case in the shared vector file — the same 44 the Rust suite's `shared_vectors` test
-    /// consumes. Refusal CODES are part of the contract, not just the happy path: a parser that
-    /// rejects the right inputs for the wrong reason has already drifted from the other one.
+    /// Every case in the shared vector file — the same ones the Rust suite's `shared_vectors`
+    /// test consumes. Refusal CODES are part of the contract, not just the happy path: a parser
+    /// that rejects the right inputs for the wrong reason has already drifted from the other one.
     func testDeepLinkSharedVectors() throws {
         let url = Self.vectorFileURL
         XCTAssertTrue(
@@ -270,7 +286,7 @@ final class SharedFoundationTests: XCTestCase {
         XCTAssertEqual(
             try resolve("punktfunk://connect/desk?launch=steam:570"), .confirm(desk))
         // A stale id with the recovery parameter: the address finds the record anyway — and, being
-        // an address, behind the confirmation exactly as its own doc always said.
+        // an address, behind the confirmation.
         XCTAssertEqual(
             try resolve(
                 "punktfunk://connect/00000000-0000-4000-8000-000000000000?host=192.168.1.50"),
@@ -321,9 +337,9 @@ final class SharedFoundationTests: XCTestCase {
             StreamPreset(name: "Game", id: "111111111111", accent: "#ff8800"),
             StreamPreset(name: "Work", id: "222222222222"),
         ])
-        // Stored order is the order they were added. Basement has no `addedAt` at all — it was
-        // saved before the field existed, which is why it sits at the FRONT of the store: undated
-        // hosts are always the oldest ones, never scattered through the middle.
+        // Stored order is the order they were added. Basement has no `addedAt` at all: undated
+        // hosts are always the oldest ones, so it sits at the FRONT of the store, never
+        // scattered through the middle.
         let basement = StoredHost(name: "Basement", address: "10.0.0.3")
         var desk = StoredHost(name: "Desk", address: "10.0.0.1",
                               addedAt: Date(timeIntervalSince1970: 100))
@@ -355,11 +371,11 @@ final class SharedFoundationTests: XCTestCase {
         }
     }
 
-    /// The default is the order the grid had before it could sort at all — an update must not
-    /// rearrange anyone's hosts. Each host is followed by its own pinned cards.
+    /// The default keeps the stored order, so an update does not rearrange anyone's hosts.
+    /// Each host is followed by its own pinned cards.
     ///
     /// Undated hosts sort FIRST, because having no date means predating the field means being
-    /// older. In a real store they are a prefix (everything saved before the upgrade), so the
+    /// older. In a real store they are a prefix (everything saved before the field), so the
     /// result is the stored order exactly — which is the point.
     func testHostSortByDateAddedKeepsTheStoredOrder() {
         let group = arranged(.added)[0]
@@ -381,17 +397,18 @@ final class SharedFoundationTests: XCTestCase {
     func testHostSortByLastConnectedPutsNeverConnectedLast() {
         let names = arranged(.lastConnected)[0].cards.map(\.host.name)
         XCTAssertEqual(names.prefix(4).map { $0 }, ["Couch", "Couch", "Couch", "Desk"])
-        // The two never-connected ones tie, so they keep their stored order — `sorted` is not
-        // stable in Swift, and equal rows swapping between redraws is a visible bug.
+        // The two never-connected ones tie, so they keep their stored order: equal rows swapping
+        // between redraws would be a visible bug.
         XCTAssertEqual(names.suffix(2).map { $0 }, ["Basement", "attic"])
     }
 
-    /// ⭐ The regression this was written for: a PINNED card belongs to the preset it connects
-    /// with, not to whatever its host is bound to. Grouping on the binding alone filed every
-    /// pinned card under "No Preset" — including the ones visibly wearing a preset chip.
+    /// A PINNED card belongs to the preset it connects with, not to whatever its host is bound
+    /// to. Grouping on the binding alone would file every pinned card under "No Preset" —
+    /// including the ones visibly wearing a preset chip.
     func testHostGroupingFilesPinnedCardsUnderTheirOwnPreset() {
         let groups = arranged(.name, .preset)
-        XCTAssertEqual(groups.map(\.title), ["Game", "Work", "No Preset"])
+        XCTAssertEqual(
+            groups.map(\.title), ["Game", "Work", String(localized: L10n.hostsGroupNoPreset)])
         // Desk is BOUND to Game; Couch merely pinned it. Both belong in the Game band.
         XCTAssertEqual(labels(groups[0]), ["Couch·Game", "Desk"])
         XCTAssertEqual(labels(groups[1]), ["attic", "Couch·Work"])
@@ -406,19 +423,19 @@ final class SharedFoundationTests: XCTestCase {
         let unused = PresetCatalog(presets: [StreamPreset(name: "Travel", id: "333333333333")])
         let groups = HostArrangement.groups(
             hosts: hosts, catalog: unused, online: [], sort: .name, grouping: .preset)
-        XCTAssertEqual(groups.map(\.title), ["No Preset"])
+        XCTAssertEqual(groups.map(\.title), [String(localized: L10n.hostsGroupNoPreset)])
         // The pins point at presets this catalog doesn't have, so they produce no cards either.
         XCTAssertEqual(labels(groups[0]), ["attic", "Basement", "Couch", "Desk"])
     }
 
-    /// A dangling binding resolves as no preset (§4.4), so it lands in the unbound band rather
-    /// than in one named after a preset that no longer exists.
+    /// A dangling binding resolves as no preset (design/client-settings-profiles.md §4.4), so it
+    /// lands in the unbound band rather than in one named after a preset that no longer exists.
     func testHostGroupingDropsDanglingBindings() {
         var host = StoredHost(name: "Desk", address: "10.0.0.1")
         host.presetID = "deadbeefdead"
         let groups = HostArrangement.groups(
             hosts: [host], catalog: PresetCatalog(), online: [], sort: .name, grouping: .preset)
-        XCTAssertEqual(groups.map(\.title), ["No Preset"])
+        XCTAssertEqual(groups.map(\.title), [String(localized: L10n.hostsGroupNoPreset)])
     }
 
     func testHostGroupingByStatus() {
@@ -433,14 +450,19 @@ final class SharedFoundationTests: XCTestCase {
         // By name, not by index: the fixture's order is a fact about `.added`, not about this.
         let up = hosts.filter { ["Desk", "Couch"].contains($0.name) }.map(\.id)
         let some = groups(online: Set(up))
-        XCTAssertEqual(some.map(\.title), ["Online", "Offline"])
+        XCTAssertEqual(
+            some.map(\.title),
+            [String(localized: L10n.hostsGroupOnline), String(localized: L10n.hostsGroupOffline)])
         // A pinned card follows its host's status — same record, same reachability.
         XCTAssertEqual(labels(some[0]), ["Couch", "Couch·Game", "Couch·Work", "Desk"])
         XCTAssertEqual(labels(some[1]), ["attic", "Basement"])
 
         // All offline: no empty "Online" band.
-        XCTAssertEqual(groups(online: []).map(\.title), ["Offline"])
-        XCTAssertEqual(groups(online: Set(hosts.map(\.id))).map(\.title), ["Online"])
+        XCTAssertEqual(
+            groups(online: []).map(\.title), [String(localized: L10n.hostsGroupOffline)])
+        XCTAssertEqual(
+            groups(online: Set(hosts.map(\.id))).map(\.title),
+            [String(localized: L10n.hostsGroupOnline)])
     }
 
     // MARK: - Settings presets
@@ -486,6 +508,19 @@ final class SharedFoundationTests: XCTestCase {
         var moved = base
         moved.bitrateKbps = 50_000
         XCTAssertEqual(moved.applying(pin).bitrateKbps, 20_000)
+    }
+
+    /// A preset's host screen, as another client writes it, applies over a global that is always
+    /// empty: no defaults key holds it.
+    func testHostScreenIsAPresetFieldWithNoGlobal() throws {
+        let overlay = try JSONDecoder().decode(
+            SettingsOverlay.self, from: Data(#"{"host_screen":"monitor:HDMI-A-1"}"#.utf8))
+        XCTAssertTrue(overlay.extra.isEmpty)
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: "host-screen-tests"))
+        defaults.set("second", forKey: "host_screen")
+        XCTAssertEqual(EffectiveSettings(defaults: defaults).hostScreen, "")
+        XCTAssertEqual(EffectiveSettings().applying(overlay).hostScreen, "monitor:HDMI-A-1")
+        defaults.removePersistentDomain(forName: "host-screen-tests")
     }
 
     /// `clear` is the explicit way back to inheriting, including the resolution tri-state one row
@@ -777,6 +812,62 @@ final class SharedFoundationTests: XCTestCase {
         XCTAssertEqual([set.width, set.height, set.hz], [1_920, 1_080, 120])
     }
 
+    /// A session on its old screen's Native takes the new screen's; a picked size, a ring pick
+    /// and a mode the new screen already gives stay. A native rate follows on its own.
+    func testANativeSessionFollowsItsScreen() {
+        let glasses = (width: 1_920, height: 1_080, hz: 120)
+        let sideBySide = (width: 3_840, height: 1_080, hz: 60)
+        var s = EffectiveSettings()
+        (s.width, s.height, s.refreshHz) = (0, 0, 0)
+        let followed = s.followedMode(from: glasses, to: sideBySide, live: (1_920, 1_080, 120))
+        XCTAssertEqual(followed.map { [$0.width, $0.height, $0.hz] }, [3_840, 1_080, 60])
+        XCTAssertNil(s.followedMode(from: glasses, to: sideBySide, live: (1_280, 720, 120)))
+        XCTAssertNil(s.followedMode(from: glasses, to: glasses, live: (1_920, 1_080, 120)))
+        (s.width, s.height, s.refreshHz) = (1_920, 1_080, 120)
+        XCTAssertNil(s.followedMode(from: glasses, to: sideBySide, live: (1_920, 1_080, 120)))
+        s.refreshHz = 0
+        let rate = s.followedMode(from: glasses, to: sideBySide, live: (1_920, 1_080, 120))
+        XCTAssertEqual(rate.map { [$0.width, $0.height, $0.hz] }, [1_920, 1_080, 60])
+    }
+
+    /// Native asks for the display's exact rate; a picked rate is whole hertz as picked.
+    func testNativeRefreshIsTheDisplaysExactRate() {
+        var s = EffectiveSettings()
+        s.refreshHz = 0
+        XCTAssertEqual(s.streamRefreshMilliHz(nativeMilliHz: 59_940), 59_940)
+        XCTAssertEqual(s.streamRefreshMilliHz(nativeMilliHz: 23_976), 30_000)
+        s.refreshHz = 60
+        XCTAssertEqual(s.streamRefreshMilliHz(nativeMilliHz: 59_940), 60_000)
+        XCTAssertEqual(RefreshRate.whole(milliHz: 59_940), 60)
+        XCTAssertEqual(RefreshRate.whole(milliHz: 119_880), 120)
+        XCTAssertEqual(RefreshRate.label(milliHz: 144_000), "144")
+        let fraction = RefreshRate.label(milliHz: 59_940)
+        XCTAssertTrue(fraction == "59.94" || fraction == "59,94", fraction)
+    }
+
+    /// Above 1x the connect names the chosen size as its view beside the scaled mode; 1x and
+    /// below name none. An override that brings the mode down to the view drops it. The desktop
+    /// twin is `the_connect_names_the_view_above_1x`.
+    func testStreamViewRidesAScaledMode() {
+        var s = EffectiveSettings()
+        (s.width, s.height, s.codec) = (1_366, 768, "hevc")
+        let native = (width: 1_920, height: 1_080, hz: 60)
+        func ask(_ scale: Double, lines: UInt32? = nil) -> [UInt32] {
+            s.renderScale = scale
+            let own = s.streamMode(native: native)
+            let mode = GameOverrides(lines: lines).fit(own, native: native, codecMax: 8_192)
+            let view = s.streamView(native: native, mode: mode)
+            return [mode.width, mode.height] + (view.map { [$0.width, $0.height] } ?? [])
+        }
+        XCTAssertEqual(ask(1.5), [2_048, 1_152, 1_366, 768])
+        XCTAssertEqual(ask(2.0), [2_732, 1_536, 1_366, 768])
+        XCTAssertEqual(ask(1.0), [1_366, 768])
+        XCTAssertEqual(ask(0.5), [682, 384])
+        XCTAssertEqual(ask(2.0, lines: 1_080), [1_920, 1_080, 1_366, 768])
+        XCTAssertEqual(ask(2.0, lines: 768), [1_366, 768])
+        XCTAssertEqual(ask(2.0, lines: 720), [1_280, 720])
+    }
+
     // MARK: - The audio format a preset carries
 
     /// `AudioFormatChoice`'s raw values are a CROSS-CLIENT contract, not an implementation detail:
@@ -810,13 +901,10 @@ final class SharedFoundationTests: XCTestCase {
     /// stay exactly `48 000`/`16`, which is byte-for-byte a pre-lossless request and is what keeps
     /// the default session on the legacy connect path.
     ///
-    /// The five rates are `punktfunk_core::audio::pcm::rate_is_supported`. 44.1/88.2/176.4 were
-    /// absent until the jitter policy stopped dividing by 1 000 before it multiplied
-    /// (design/hi-res-audio.md §4.1); nothing else ever blocked them.
+    /// The five rates are `punktfunk_core::audio::pcm::rate_is_supported`.
     func testAudioFormatWireMappingCoversBothRateFamilies() {
         XCTAssertEqual(AudioFormatChoice.opus.wire.rateHz, 48_000)
         XCTAssertEqual(AudioFormatChoice.opus.wire.bits, 16)
-        XCTAssertFalse(AudioFormatChoice.opus.isLossless)
 
         let expected: [(AudioFormatChoice, UInt32)] = [
             (.lossless441, 44_100), (.lossless48, 48_000), (.lossless882, 88_200),
@@ -825,7 +913,6 @@ final class SharedFoundationTests: XCTestCase {
         for (choice, rateHz) in expected {
             XCTAssertEqual(choice.wire.rateHz, rateHz, "\(choice.rawValue)")
             XCTAssertEqual(choice.wire.bits, 24, "\(choice.rawValue): 24-bit earns the bandwidth")
-            XCTAssertTrue(choice.isLossless, "\(choice.rawValue)")
         }
         XCTAssertEqual(
             expected.count + 1, AudioFormatChoice.allCases.count,

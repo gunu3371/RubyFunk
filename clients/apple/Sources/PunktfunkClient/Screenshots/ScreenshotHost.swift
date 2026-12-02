@@ -47,8 +47,7 @@ struct ScreenshotHostView: View {
     init(scene: ShotScene) {
         self.scene = scene
         // Pin the palette for the capture. The console reads the LIVE `uiPalette` default,
-        // and a reused Simulator (or a dev Mac) carries whatever was last picked there — the
-        // Apple TV set once shipped out on a sunset palette that a test device had persisted.
+        // and a reused Simulator (or a dev Mac) carries whatever was last picked there.
         // Idempotent, and only ever runs in shot mode (this view exists behind that gate).
         UserDefaults.standard.set(
             ProcessInfo.processInfo.environment["PUNKTFUNK_SHOT_PALETTE"] ?? "violet",
@@ -131,14 +130,19 @@ private struct MacShotWindowConfigurator: NSViewRepresentable {
             // NavigationStack / Form / material chrome follow the appearance, not the SwiftUI
             // colorScheme. App-wide, so the Settings window and sheets a scene opens match.
             NSApp.appearance = NSAppearance(named: scene.colorScheme == .dark ? .darkAqua : .aqua)
-            let size = ShotDevice.mac.points(scene.orientation)
+            let size = Self.pointsOverride ?? ShotDevice.mac.points(scene.orientation)
+            let fullScreen = scene.macFullScreen && !Self.windowed
             let name = scene.name
             let area = NSScreen.screens.lazy
                 .filter { $0.backingScaleFactor == ShotDevice.mac.scale }
-                .map { scene.macFullScreen ? $0.frame : $0.visibleFrame }
+                .map { fullScreen ? $0.frame : $0.visibleFrame }
                 .first { $0.width >= size.width && $0.height >= size.height }
-            if scene.macFullScreen { window.styleMask = [.borderless] }
-            if let area {
+            if fullScreen { window.styleMask = [.borderless] }
+            if Self.pointsOverride != nil, !fullScreen {
+                // A window with desktop around it sits where macOS opens one.
+                window.setFrame(NSRect(origin: .zero, size: size), display: true)
+                window.center()
+            } else if let area {
                 let top = area.maxY.rounded(.down)
                 window.setFrame(NSRect(x: area.minX, y: top - size.height,
                                        width: size.width, height: size.height), display: true)
@@ -151,6 +155,18 @@ private struct MacShotWindowConfigurator: NSViewRepresentable {
             MacSelfCapture.canvas = Self.globalRect(window.frame)
             Self.announce(window, name, size)
         }
+    }
+
+    /// PUNKTFUNK_SHOT_MAC_POINTS=WxH sizes the window, for a shot with desktop around it.
+    private static var pointsOverride: CGSize? {
+        let parts = ProcessInfo.processInfo.environment["PUNKTFUNK_SHOT_MAC_POINTS"]?
+            .split(separator: "x").compactMap { Double($0) } ?? []
+        return parts.count == 2 ? CGSize(width: parts[0], height: parts[1]) : nil
+    }
+
+    /// PUNKTFUNK_SHOT_MAC_WINDOWED keeps the title bar on a full-screen scene.
+    private static var windowed: Bool {
+        ProcessInfo.processInfo.environment["PUNKTFUNK_SHOT_MAC_WINDOWED"] != nil
     }
 
     /// `frame` in the top-left global space that window captures take.
@@ -172,7 +188,7 @@ private struct MacShotWindowConfigurator: NSViewRepresentable {
 /// PUNKTFUNK_SHOT_SELFCAPTURE=<dir>: once the scene is ready the app captures its own windows
 /// through ScreenCaptureKit and exits. A process may capture its own windows without a Screen
 /// Recording grant (macOS 14.4+), and materials come out as on screen. Only this process's
-/// windows go in, front to back over the canvas: sheets and the Settings window land in the
+/// windows go in, back to front over the canvas: sheets and the Settings window land in the
 /// shot, the menu bar, the desktop and other apps do not.
 enum MacSelfCapture {
     /// The canvas in the top-left global space, set by the window configurator.
@@ -309,12 +325,10 @@ private struct IOSOrientationConfigurator: UIViewControllerRepresentable {
 
 /// Asks the window scene to rotate, from a place where there IS a window.
 ///
-/// The previous version made the request inside `updateUIViewController`, where `view.window` is
-/// still nil: SwiftUI makes exactly one update pass for a representable mounted as a `.background`,
-/// before the hierarchy is in a window, so the `guard` fell through and nothing ever asked again.
-/// Every scene declared `.landscape` — the stream hero and the trust card — was therefore captured
-/// in PORTRAIT at the portrait App Store size. Overriding `supportedInterfaceOrientations` as well
-/// keeps the scene from rotating back if the simulator reports a device orientation change.
+/// SwiftUI makes exactly one update pass for a representable mounted as a `.background`, before
+/// the hierarchy is in a window, so `view.window` is still nil there: `applyGeometry` falls back
+/// to the connected scene, and `viewDidAppear` asks again. Overriding `supportedInterfaceOrientations` as well keeps the scene from rotating back
+/// if the simulator reports a device orientation change.
 final class ShotOrientationController: UIViewController {
     var mask: UIInterfaceOrientationMask
 
@@ -339,8 +353,7 @@ final class ShotOrientationController: UIViewController {
         let scene = view.window?.windowScene
             ?? UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first
         guard let scene else { return }
-        // Report a refusal instead of silently shipping the wrong orientation — that is exactly
-        // how every landscape scene went out as a portrait PNG for as long as it did.
+        // Report a refusal instead of silently shipping the wrong orientation.
         scene.requestGeometryUpdate(.iOS(interfaceOrientations: mask)) { error in
             print("PF_SHOT_ORIENTATION_REFUSED \(error.localizedDescription)")
             fflush(stdout)

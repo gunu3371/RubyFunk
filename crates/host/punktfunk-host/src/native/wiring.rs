@@ -6,12 +6,19 @@
 
 use super::*;
 use crate::native::bitrate::EncoderCeiling;
+use crate::native::geometry::{Intent, Picture, Tenure, TenureCell};
 
-/// The mode and video format epoch `epoch` delivers, from the stream thread. `corrects`: the mode
-/// is not what the client was last told, so a client without `StreamConfig` gets a second
-/// `Reconfigured`.
+/// What epoch `epoch` delivers, from the stream thread's geometry, and its video format.
+/// `corrects`: the mode is not what the client was last told, so a client without
+/// `StreamConfig` gets a second `Reconfigured`.
 pub(crate) struct Delivered {
-    pub(crate) mode: punktfunk_core::Mode,
+    /// What the epoch runs: the client's ask, or the mode the source delivered.
+    pub(crate) intent: Intent,
+    /// The display's mode, as captured: what the client asked for, not what is encoded.
+    pub(crate) delivered: punktfunk_core::Mode,
+    /// The size the encoder takes the picture to, at the rate delivered: a view, a mirror's fit,
+    /// or the captured size.
+    pub(crate) picture: Picture,
     pub(crate) format: punktfunk_core::quic::VideoFormat,
     pub(crate) epoch: u8,
     pub(crate) corrects: bool,
@@ -67,7 +74,7 @@ pub(crate) struct SessionShared {
     /// The encoder-applied rate, not the request. With [`Self::encoder_ceiling`] and
     /// [`Self::cadence_degraded`], the encoder truth a `SetBitrate` resolves against.
     pub(crate) live_bitrate: Arc<AtomicU32>,
-    /// A ceiling the encoder taught and re-tests (`0` = none). The data plane learns it; the
+    /// A ceiling the encoder taught and re-tests. The data plane learns it; the
     /// control task is the one place it decides an ask.
     pub(crate) encoder_ceiling: Arc<std::sync::Mutex<EncoderCeiling>>,
     /// While set, climbs are refused: more bits are not the fix.
@@ -94,8 +101,8 @@ pub(crate) struct SessionShared {
     /// Both ends' ports, from the handshake: the pacer's floor and hard ceiling, and the
     /// bound on every probe.
     pub(crate) ports: crate::send_pacing::Ports,
-    /// Queues a resend of `(frame, shards)` beside the frames on the send thread; `false`
-    /// when its queue is full. `None` until the send thread exists.
+    /// Queues a resend of `(frame, shards)` ahead of the frames on the send thread; `false`
+    /// once the thread is gone. `None` until the send thread exists.
     pub(crate) resend: Arc<std::sync::Mutex<Option<ResendFn>>>,
     /// The newest frame the client confirmed it decoded and the sixteen before it,
     /// `last << 16 | mask`; [`NONE_ACKED`] until the first.
@@ -103,6 +110,8 @@ pub(crate) struct SessionShared {
     /// A report window showed loss. The stream loop takes it and holds the encoder on
     /// confirmed references until ten seconds past the last.
     pub(crate) lossy_window: Arc<AtomicBool>,
+    /// No wave heals the client's decoder (`Feedback::no_wave`): the encoder starts none.
+    pub(crate) no_wave: Arc<AtomicBool>,
     /// The bring-up ramp's window: probe requests are served on the bound data plane without
     /// the control task's spacing until the send thread takes the session (`stream::ramp`).
     /// Open from the handshake, because the client asks as soon as its session starts.
@@ -118,6 +127,9 @@ pub(crate) struct SessionShared {
     pub(crate) offload_switch: Arc<AtomicBool>,
     /// Screens past the first: their keyframe asks and the first screen's share of the video.
     pub(crate) screens: Arc<ScreenWire>,
+    /// The display the stream last adopted: the control task refuses a switch while it is
+    /// held. A joiner's is held until its stream knows the display it joined.
+    pub(crate) tenure: Arc<TenureCell>,
 }
 
 /// [`SessionShared::acked`] before the client confirmed a frame.
@@ -135,7 +147,7 @@ pub(crate) type ArrivalPoke = Arc<std::sync::Mutex<Option<Arc<dyn Fn() + Send + 
 
 /// The control task's halves.
 pub(crate) struct ControlEnds {
-    pub(crate) reconfig_tx: std::sync::mpsc::Sender<punktfunk_core::Mode>,
+    pub(crate) reconfig_tx: std::sync::mpsc::Sender<Intent>,
     /// A codec ask the control task vetted; [`FormatOutcome`] comes back on `format_result_rx`.
     pub(crate) format_tx: std::sync::mpsc::Sender<crate::encode::Codec>,
     pub(crate) format_result_rx: tokio::sync::mpsc::UnboundedReceiver<FormatOutcome>,
@@ -161,7 +173,7 @@ pub(crate) struct ControlEnds {
 
 /// The stream thread's halves.
 pub(crate) struct StreamEnds {
-    pub(crate) reconfig: std::sync::mpsc::Receiver<punktfunk_core::Mode>,
+    pub(crate) reconfig: std::sync::mpsc::Receiver<Intent>,
     pub(crate) format_rx: std::sync::mpsc::Receiver<crate::encode::Codec>,
     pub(crate) format_result_tx: tokio::sync::mpsc::UnboundedSender<FormatOutcome>,
     pub(crate) keyframe: std::sync::mpsc::Receiver<()>,
@@ -204,11 +216,12 @@ pub(crate) struct SessionWiring {
 }
 
 impl SessionWiring {
-    /// Seeded from what Welcome promised. Synthetic-abr aliases `fec_requested` to
-    /// `fec_target`: it re-derives frame bytes from FEC every frame and has no retarget to
-    /// coordinate.
+    /// Seeded from what Welcome promised and the session's `tenure`. Synthetic-abr aliases
+    /// `fec_requested` to `fec_target`: it re-derives frame bytes from FEC every frame and has no
+    /// retarget to coordinate.
     pub(crate) fn new(
         welcome: &Welcome,
+        tenure: &Tenure,
         source: Punktfunk1Source,
         ports: crate::send_pacing::Ports,
     ) -> SessionWiring {
@@ -292,11 +305,13 @@ impl SessionWiring {
                 resend: Arc::default(),
                 acked: Arc::new(AtomicU64::new(NONE_ACKED)),
                 lossy_window: Arc::default(),
+                no_wave: Arc::default(),
                 ramp_open: Arc::new(AtomicBool::new(
                     welcome.host_caps2 & punktfunk_core::quic::HOST_CAP2_RAMP != 0,
                 )),
                 cursor_client_draws: Arc::new(AtomicBool::new(true)),
                 screens: Arc::new(ScreenWire::new()),
+                tenure: Arc::new(TenureCell::new(tenure)),
             },
         }
     }

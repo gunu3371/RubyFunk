@@ -37,6 +37,8 @@ pub struct DisplayInfo {
     pub display_index: u32,
     /// Desktop-space top-left. Auto-row, or the console's manual arrangement.
     pub position: (i32, i32),
+    /// The compositor's scale for it: its desktop extent is `mode` over this.
+    pub scale: f64,
     /// Persistent-config / manual-layout key. `None` = shared/anonymous.
     pub identity_slot: Option<u32>,
     /// `"extend"` | `"primary"` | `"exclusive"`.
@@ -160,6 +162,7 @@ pub fn snapshot() -> Snapshot {
                 group: 1,
                 display_index: idx as u32,
                 position: i.position,
+                scale: 1.0,
                 identity_slot: (i.slot_id != 0).then_some(i.slot_id),
                 topology: topology_str(),
             })
@@ -172,7 +175,13 @@ pub fn snapshot() -> Snapshot {
             displays: linux::snapshot(),
         }
     }
-    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+    #[cfg(target_os = "macos")]
+    {
+        Snapshot {
+            displays: crate::macos::snapshot(),
+        }
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
     {
         Snapshot::default()
     }
@@ -222,8 +231,7 @@ pub fn mark_failed(generation: u64) {
     let _ = generation;
 }
 
-/// Force-release a superseded kept display by generation
-/// (`design/midstream-resolution-resize.md`). A mode-switch lease drop looks
+/// Force-release a superseded kept display by generation. A mode-switch lease drop looks
 /// like a disconnect, so linger/forever would keep stale-mode monitors. Called
 /// once the new pipeline is up. Active entries are refused; already-gone is a
 /// no-op. No-op off Linux (Windows resizes in place).
@@ -234,11 +242,30 @@ pub fn retire(generation: u64) {
     let _ = generation;
 }
 
+/// Another session holds the display of `generation` ([`crate::VirtualOutput::pool_gen`]): a
+/// `join` session shares it, or it shares its owner's. Read under the pool lock on Linux and off
+/// the manager's last commit on Windows. `false` for a generation neither tracks, and elsewhere.
+pub fn shared(generation: u64) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        linux::shared(generation)
+    }
+    #[cfg(target_os = "windows")]
+    {
+        super::manager::shared(generation)
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+    {
+        let _ = generation;
+        false
+    }
+}
+
 /// Seat key of the pooled display with this `pool_gen` ([`crate::VirtualOutput::seat`]).
 ///
 /// The session already carries its pool generation, so this hands the seat to the launch, the
 /// exit watch and the cursor source without threading it through the pipeline. `None` for a
-/// non-poolable output — discovery then falls back to unscoped, as it was before seats.
+/// non-poolable output — discovery then falls back to unscoped.
 #[cfg(target_os = "linux")]
 pub fn seat_for(pool_gen: u64) -> Option<String> {
     linux::seat_for(pool_gen)
@@ -268,6 +295,14 @@ pub fn invalidate_backend(backend: &str) {
 #[cfg(target_os = "linux")]
 pub(crate) fn live_identity_slots() -> std::collections::BTreeSet<u32> {
     linux::live_identity_slots()
+}
+
+/// Identity slots of the pooled displays, live or kept, in a group one of whose members was made
+/// `exclusive`: the group keeps the host's monitors off until it empties
+/// ([`crate::monitors_off_by`]).
+#[cfg(target_os = "linux")]
+pub(crate) fn dark_slots() -> Vec<Option<u32>> {
+    linux::dark_slots()
 }
 
 /// Linux displays [`admission`](crate::admission) counts against `max_displays` for `req`: live
@@ -304,6 +339,8 @@ mod pool {
         pub(super) keepalive: Box<dyn Send>,
         pub(super) node_id: u32,
         pub(super) preferred_mode: Option<(u32, u32, u32)>,
+        /// [`VirtualOutput::refresh_mhz`] as the backend reported it at create.
+        pub(super) refresh_mhz: Option<u32>,
         /// Compositor output name ([`VirtualOutput::output_name`]). Kept across
         /// reuse so the reused head answers with the same name as a fresh create.
         pub(super) output_name: Option<String>,
@@ -313,10 +350,15 @@ mod pool {
         /// (`VirtualDisplay::join_cast`). Unset until the backend knows it.
         pub(super) join_name: Option<crate::backend::JoinName>,
         pub(super) mode: Mode,
+        /// The compositor's scale for the output at create ([`DisplayInfo::scale`]).
+        pub(super) scale: f64,
         pub(super) backend: &'static str,
         /// Identity slot at create (`None` = anonymous). Kept across reuse; keys
         /// group arrangement and `/display/state`.
         pub(super) identity_slot: Option<u32>,
+        /// Topology at create ([`crate::VirtualDisplay::topology`]). Reuse requires an exact
+        /// match; a kept display a claimant would take under another one is retired instead.
+        pub(super) topology: Option<crate::policy::Topology>,
         /// Per-group topology restore: re-enable physicals that `exclusive`
         /// disabled. At most one entry per group holds it; teardown hands it to
         /// a sibling, and it runs only when the last member drops.
@@ -481,8 +523,9 @@ mod pool {
         }
     }
 
-    /// Live display a `mode_conflict: join` session shares: Active, same backend, mode,
-    /// isolation, colourimetry and epoch, and its join name known. The first match is the
+    /// Live display a `mode_conflict: join` session shares: Active, same backend, size and
+    /// whole rate, isolation, colourimetry and epoch, and its join name known. A joiner asks
+    /// in whole hertz and streams at the entry's own exact rate. The first match is the
     /// oldest, which is the session admission named. The cursor mode rides each session's
     /// own cast, so it is not a key.
     pub(super) fn join_target(
@@ -496,12 +539,19 @@ mod pool {
         entries.iter().position(|e| {
             matches!(e.life, lifecycle::State::Active { .. })
                 && e.backend == backend
-                && e.mode == mode
+                && (e.mode.width, e.mode.height, e.mode.refresh_hz)
+                    == (mode.width, mode.height, mode.refresh_hz)
                 && e.isolation == *isolation
                 && e.hdr == hdr
                 && epoch_matches(e.ownership, e.epoch, cur_epoch)
                 && e.join_name.as_ref().is_some_and(|n| n.get().is_some())
         })
+    }
+
+    /// More than one session holds the display of `generation`. Joins do not re-stamp it, so
+    /// owner and joiners name the same entry.
+    pub(super) fn shared(entries: &[Entry], generation: u64) -> bool {
+        (entries.iter()).any(|e| e.generation == generation && e.life.refs() > 1)
     }
 
     /// Display group: one per desktop compositor backend. A spawned compositor is a group of
@@ -518,12 +568,18 @@ mod pool {
         pub(super) fn group(&self) -> String {
             group_key(self.backend, self.ownership, self.generation)
         }
+
+        /// The rate this display runs, in millihertz: what its backend reported, else the
+        /// mode it was last set to.
+        pub(super) fn rate_mhz(&self) -> u32 {
+            self.refresh_mhz.unwrap_or(self.mode.millihz())
+        }
     }
 
     /// Group membership for restore hand-off, first-in-group, and layout.
     ///
     /// `supersedes` is the display a mode switch is replacing (create-before-drop).
-    /// It is still Active but leaving; counting it made the newcomer defer
+    /// It is still Active but leaving; counting it would make the newcomer defer
     /// topology and auto-row one width to the right on every resize.
     ///
     /// Lifecycle is ignored: a lingering/pinned entry still occupies desktop
@@ -537,7 +593,7 @@ mod pool {
     /// before dropping the keepalive (the compositor must not see zero outputs).
     ///
     /// `group` is the departing display's [`Entry::group`]: keyed on backend alone, a
-    /// spawned compositor's restore floated onto another client's spawn.
+    /// spawned compositor's restore would float onto another client's spawn.
     pub(super) fn hand_off_restore(
         remaining: &mut [Entry],
         group: &str,
@@ -622,7 +678,7 @@ mod pool {
     }
 
     /// `resized` is the compositor's own answer to a mode it was asked to take; a refusal or a
-    /// timeout is `false`, and then this is the retire-and-spawn a mode mismatch always got.
+    /// timeout is `false`, and then this is the retire-and-spawn of a mode mismatch.
     pub(super) fn kept_verdict(alive: bool, resized: bool) -> Kept {
         match (alive, resized) {
             (false, _) => Kept::Dead,
@@ -738,6 +794,7 @@ mod pool {
         pub(super) backend: &'static str,
         pub(super) ownership: DisplayOwnership,
         pub(super) mode: Mode,
+        pub(super) scale: f64,
         pub(super) identity_slot: Option<u32>,
         pub(super) state: &'static str,
         pub(super) expires_in_ms: Option<u64>,
@@ -809,7 +866,7 @@ mod pool {
                 .iter()
                 .map(|&i| Member {
                     identity_slot: rows[i].identity_slot,
-                    width: rows[i].mode.width as i32,
+                    width: layout::desktop_extent(rows[i].mode.width.into(), rows[i].scale),
                 })
                 .collect();
             let places = layout::arrange(&members, layout_policy);
@@ -829,6 +886,7 @@ mod pool {
                     group: ids.get(key).copied().unwrap_or(0),
                     display_index: ord as u32,
                     position: (p.x, p.y),
+                    scale: row.scale,
                     identity_slot: row.identity_slot,
                     topology: topology.to_string(),
                 });
@@ -852,6 +910,7 @@ mod pool {
                 keepalive: Box::new(()),
                 node_id: 0,
                 preferred_mode: None,
+                refresh_mhz: None,
                 output_name: None,
                 input_output: None,
                 join_name: None,
@@ -859,9 +918,12 @@ mod pool {
                     width: 1920,
                     height: 1080,
                     refresh_hz: 60,
+                    refresh_mhz: 0,
                 },
+                scale: 1.0,
                 backend,
                 identity_slot: None,
+                topology: None,
                 topology_restore: restore,
                 undo_seqs: Vec::new(),
                 ownership: DisplayOwnership::Owned,
@@ -952,6 +1014,7 @@ mod pool {
                 width: 1920,
                 height: 1080,
                 refresh_hz: 60,
+                refresh_mhz: 0,
             };
             let live = |generation, name: Option<&str>| {
                 let mut e = test_entry("hyprland", generation, None);
@@ -981,11 +1044,45 @@ mod pool {
             assert_eq!(join_target(&pool, "hyprland", m, &None, false, 0), Some(2));
             let other = Mode { width: 1280, ..m };
             assert_eq!(join_target(&pool, "hyprland", other, &None, false, 0), None);
+            // A joiner asks in whole hertz; an owner at 59.94 Hz still takes it.
+            let exact = Mode::exact(1920, 1080, 59_940);
+            assert_eq!(
+                join_target(&pool, "hyprland", exact, &None, false, 0),
+                Some(2)
+            );
             let iso = Some("seat-2".to_string());
             assert_eq!(join_target(&pool, "hyprland", m, &iso, false, 0), None);
             assert_eq!(join_target(&pool, "hyprland", m, &None, true, 0), None);
             assert_eq!(join_target(&pool, "hyprland", m, &None, false, 1), None);
             assert_eq!(join_target(&pool, "kwin", m, &None, false, 0), None);
+            let mut pool = pool;
+            for e in &mut pool {
+                e.mode = exact;
+            }
+            assert_eq!(join_target(&pool, "hyprland", m, &None, false, 0), Some(2));
+            let fifty = Mode {
+                refresh_hz: 50,
+                ..m
+            };
+            assert_eq!(join_target(&pool, "hyprland", fifty, &None, false, 0), None);
+        }
+
+        /// A display is shared while a second hold is on it: a joiner's beside its owner's.
+        /// A kept display and an unknown generation are nobody's.
+        #[test]
+        fn a_display_is_shared_while_a_second_session_holds_it() {
+            let mut pool = vec![test_entry("kwin", 1, None), test_entry("kwin", 2, None)];
+            pool[0].life.acquire();
+            pool[1].life.acquire();
+            assert!(!shared(&pool, 1), "its owner alone");
+            pool[0].life.acquire();
+            assert!(shared(&pool, 1), "owner and joiner");
+            assert!(!shared(&pool, 2), "another display");
+            assert!(!shared(&pool, 9), "no such display");
+            pool[0].life.release(Instant::now(), Linger::Forever);
+            assert!(!shared(&pool, 1), "one of the two left");
+            pool[0].life.release(Instant::now(), Linger::Forever);
+            assert!(!shared(&pool, 1), "kept");
         }
 
         #[test]
@@ -1070,9 +1167,9 @@ mod pool {
             );
         }
 
-        /// S1: a kept spawn is retired so the acquire that follows never runs a second one.
-        /// Two live gamescopes lose the `gamescope-N` lock, and Steam then hands the URL to the
-        /// older instance and exits, killing the new spawn's primary child.
+        /// A kept spawn is retired so the acquire that follows never runs a second one.
+        /// A second gamescope takes the next `gamescope-N` socket, but Steam's single instance
+        /// hands the URL to the older one and exits, killing the new spawn's primary child.
         #[test]
         fn a_sole_instance_acquire_retires_every_kept_sibling() {
             let mut pinned = test_entry("gamescope", 1, None);
@@ -1208,11 +1305,13 @@ mod pool {
                 width: 1920,
                 height: 1080,
                 refresh_hz: 60,
+                refresh_mhz: 0,
             };
             let other = Mode {
                 width: 1280,
                 height: 720,
                 refresh_hz: 60,
+                refresh_mhz: 0,
             };
             let mut e = test_entry("gamescope", 1, None);
             e.mode = other;
@@ -1255,8 +1354,8 @@ mod pool {
             }
         }
 
-        /// The compositor's own answer decides. A refusal or a timeout is the retire-and-spawn a
-        /// mode mismatch always got; only a dead one is dropped where it stands.
+        /// The compositor's own answer decides. A refusal or a timeout is the retire-and-spawn of
+        /// a mode mismatch; only a dead one is dropped where it stands.
         #[test]
         fn a_kept_display_that_will_not_take_the_mode_is_spawned_past_not_buried() {
             assert_eq!(kept_verdict(true, true), Kept::Reuse);
@@ -1273,11 +1372,13 @@ mod pool {
                 width: 1280,
                 height: 720,
                 refresh_hz: 60,
+                refresh_mhz: 0,
             };
             let kept = Mode {
                 width: 1920,
                 height: 1080,
                 refresh_hz: 120,
+                refresh_mhz: 0,
             };
             let sdr = (false, false);
             assert_eq!(park_mode_for(&[], sdr, record, false), Some(record));
@@ -1354,7 +1455,9 @@ mod pool {
                     width: w,
                     height: 1080,
                     refresh_hz: 60,
+                    refresh_mhz: 0,
                 },
+                scale: 1.0,
                 identity_slot: slot,
                 state: "active",
                 expires_in_ms: None,
@@ -1394,6 +1497,26 @@ mod pool {
             assert_ne!(mutter.group, kwin[0].group);
             assert_eq!(mutter.display_index, 0);
             assert_eq!(mutter.position, (0, 0));
+        }
+
+        /// The compositor positions in desktop units: two 2560-pixel outputs at 150% sit
+        /// 1706 apart, not 2560, which left a third of a screen between them.
+        #[test]
+        fn a_scaled_output_rows_out_at_its_desktop_width() {
+            let rows = vec![
+                Row {
+                    scale: 1.5,
+                    ..row(1, "kwin", 2560, Some(1))
+                },
+                Row {
+                    scale: 1.5,
+                    ..row(2, "kwin", 2560, Some(2))
+                },
+            ];
+            let ids = ids_for(&rows);
+            let out = assemble_displays(rows, &Layout::default(), "extend", &ids);
+            assert_eq!(out[1].position, (1706, 0));
+            assert_eq!(out[1].scale, 1.5);
         }
 
         /// A reuse re-stamps `generation`; the row keeps the order the outputs were created
@@ -1590,8 +1713,8 @@ mod linux {
     }
 
     /// Bound on waiting out another create for the same seat. A create publishes its entry within
-    /// its own budget — gamescope's node wait is 15 s — and a waiter past this creates anyway: a
-    /// second compositor is recoverable, a connect that never returns is not.
+    /// its own budget (a bare gamescope spawn waits 15 s for its node), and a waiter past this
+    /// creates anyway: a second compositor is recoverable, a connect that never returns is not.
     const SEAT_CREATE_WAIT: Duration = Duration::from_secs(30);
 
     /// Creates in flight, [`slot_key`] and the thread running each.
@@ -1600,9 +1723,9 @@ mod linux {
 
     /// Hold this seat's create slot for the length of a create.
     ///
-    /// A create publishes no pool entry for about a second, so two on one seat — a pre-warm and
-    /// that device's own connect — leave two compositors under one Steam home, each killing the
-    /// other's. The waiter takes the slot only once the entry it wanted exists, so the reuse
+    /// A create publishes its pool entry only once it finishes, so two on one seat — a pre-warm
+    /// and that device's own connect — leave two compositors under one Steam home, each killing
+    /// the other's. The waiter takes the slot only once the entry it wanted exists, so the reuse
     /// probe under the same slot finds it. Shared-plane backends are never keyed.
     ///
     /// LOCK ORDER: this slot, then the pool lock. Never the reverse.
@@ -1721,6 +1844,20 @@ mod linux {
         es.iter().filter_map(|e| e.identity_slot).collect()
     }
 
+    /// [`super::dark_slots`]. Takes the pool lock — never call while holding it.
+    pub(super) fn dark_slots() -> Vec<Option<u32>> {
+        let Some(r) = REG.get() else {
+            return Vec::new();
+        };
+        let es = r.entries.lock().unwrap();
+        let exclusive = |e: &&Entry| e.topology == Some(policy::Topology::Exclusive);
+        let dark: Vec<String> = es.iter().filter(exclusive).map(Entry::group).collect();
+        es.iter()
+            .filter(|e| dark.contains(&e.group()))
+            .map(|e| e.identity_slot)
+            .collect()
+    }
+
     /// [`budget_count`] of the pool for `req`, whose own displays their slot owner names. `0`
     /// before the first acquire (registry not initialised).
     pub(super) fn budget_display_count(req: Option<[u8; 32]>) -> u32 {
@@ -1737,6 +1874,9 @@ mod linux {
         policy::prefs().linger(crate::identity::slot_owner(identity_slot).as_deref())
     }
 
+    /// The linger reaper. It parks while no display is registered; [`acquire`] unparks it.
+    static REAPER: std::sync::OnceLock<std::thread::Thread> = std::sync::OnceLock::new();
+
     /// Do not wrap `spawn` in `Once` and discard `Result`: a failed spawn
     /// (EAGAIN / RLIMIT_NPROC) would consume the Once and leave kept displays
     /// unreaped for the process lifetime. Set the flag only on success; the
@@ -1752,11 +1892,20 @@ mod linux {
             .spawn(|| {
                 let mut watch = crate::suspend::Watch::new();
                 loop {
-                    std::thread::sleep(Duration::from_millis(500));
+                    if reg().entries.lock().unwrap().is_empty() {
+                        std::thread::park();
+                        // Sleep while nothing was registered ages nothing.
+                        watch = crate::suspend::Watch::new();
+                    } else {
+                        std::thread::sleep(Duration::from_millis(500));
+                    }
                     reap(crate::session_epoch(), watch.missed());
                 }
             }) {
-            Ok(_) => *started = true,
+            Ok(reaper) => {
+                let _ = REAPER.set(reaper.thread().clone());
+                *started = true;
+            }
             Err(e) => tracing::error!(
                 error = %e,
                 "virtual display: could not start the keep-alive linger reaper — kept displays \
@@ -1816,7 +1965,7 @@ mod linux {
     #[allow(clippy::too_many_arguments)]
     fn output_for(
         node_id: u32,
-        preferred_mode: Option<(u32, u32, u32)>,
+        (preferred_mode, refresh_mhz): (Option<(u32, u32, u32)>, Option<u32>),
         (output_name, input_output): (Option<String>, Option<String>),
         seat: Option<String>,
         generation: u64,
@@ -1832,6 +1981,7 @@ mod linux {
                 slept_at: crate::suspend::slept(),
             }),
         );
+        out.refresh_mhz = refresh_mhz;
         // Same head as at create, so it answers with the same name.
         out.output_name = output_name;
         out.input_output = input_output;
@@ -1869,7 +2019,7 @@ mod linux {
         let backend = vd.name();
         // Reuse keys: isolation must match; epoch is current. The launch command is deliberately
         // NOT one — a kept spawn serves any title and the session launches into it. Keying on it
-        // spawned a second compositor per game, which broke the socket lock and Steam.
+        // would spawn a second compositor per game, which breaks the socket lock and Steam.
         let isolation = vd.isolation_key();
         let cur_epoch = crate::session_epoch();
         let r = reg();
@@ -1954,7 +2104,9 @@ mod linux {
     /// Reuse a kept display that matches this acquire and that the backend accepts (who may take
     /// it is [`VirtualDisplay::accepts_kept`]'s answer), resizing it in place when the mode is
     /// the only mismatch. `None` means create: nothing matched, the kept one refused the mode,
-    /// its compositor was dead (torn down here, restore handed on), or the recast failed.
+    /// was made under another topology (retired here, so its group's restore gives the monitors
+    /// back first), its compositor was dead (torn down here, restore handed on), or the recast
+    /// failed.
     ///
     /// Liveness and resize may block (`pw-dump`, the compositor), so they run outside the pool
     /// lock: snapshot the candidate, probe, then re-find it by generation. A concurrent reuse
@@ -1984,10 +2136,11 @@ mod linux {
                 lifecycle::State::Lingering { .. } | lifecycle::State::Pinned
             )
         };
-        let (cand_gen, node_id, pid, cand_mode, cand_seat) = {
+        let topology = vd.topology();
+        let (cand_gen, node_id, pid, cand_mode, cand_seat, cand_topology) = {
             let es = r.entries.lock().unwrap();
             es.iter()
-                .find(|e| {
+                .filter(|e| {
                     kept(e)
                         && reuse_keys_match(
                             e,
@@ -2001,14 +2154,31 @@ mod linux {
                         )
                         && vd.accepts_kept(e.identity_slot, e.output_name.as_deref())
                 })
-                .map(|e| (e.generation, e.node_id, e.pid, e.mode, e.seat.clone()))
+                // One made under this acquire's topology first.
+                .min_by_key(|e| e.topology != topology)
+                .map(|e| {
+                    let seat = e.seat.clone();
+                    (e.generation, e.node_id, e.pid, e.mode, seat, e.topology)
+                })
         }?;
+        if cand_topology != topology {
+            release_kept(Some(cand_gen), "retired (made under another topology)");
+            return None;
+        }
         // A dead compositor is dead whatever PipeWire still lists under its node id.
         let alive = pid.is_none_or(crate::proc::pid_alive) && vd.kept_display_alive(node_id);
         // A kept display whose only mismatch is the mode moves to it instead of being retired,
         // so the Steam a pre-warm booted inside it survives the change. A refusal falls through
-        // to the create, which is the retire-and-spawn this always did.
-        let resized = cand_mode == mode || (alive && vd.resize_kept(cand_seat.as_deref(), mode));
+        // to the create, which retires the kept display and spawns. One already at the mode
+        // only hears that another session takes it.
+        let resized = if cand_mode == mode {
+            if alive {
+                vd.rejoin_kept(cand_seat.as_deref());
+            }
+            true
+        } else {
+            alive && vd.resize_kept(cand_seat.as_deref(), mode)
+        };
         if alive && !resized {
             tracing::info!(
                 backend,
@@ -2095,6 +2265,7 @@ mod linux {
             let from = e.mode;
             e.mode = mode;
             e.preferred_mode = Some((mode.width, mode.height, mode.refresh_hz));
+            e.refresh_mhz = None;
             tracing::info!(
                 backend,
                 node_id,
@@ -2122,13 +2293,25 @@ mod linux {
         }
         output_for(
             node_id,
-            e.preferred_mode,
+            (e.preferred_mode, Some(e.rate_mhz())),
             (e.output_name.clone(), e.input_output.clone()),
             e.seat.clone(),
             generation,
             quit.clone(),
             true,
         )
+    }
+
+    /// The scale the compositor shows output `name` at, from its head list. 1 where the backend
+    /// lists no heads (Mutter, gamescope: they position nothing) or not this one.
+    fn desktop_scale(vd: &dyn VirtualDisplay, name: Option<&String>) -> f64 {
+        let Some(name) = name else {
+            return 1.0;
+        };
+        vd.heads()
+            .ok()
+            .and_then(|heads| heads.into_iter().find(|h| &h.connector == name))
+            .map_or(1.0, |h| h.scale)
     }
 
     /// File a fresh poolable display in the pool, place it in its group, and attach the
@@ -2150,12 +2333,14 @@ mod linux {
         let identity_slot = vd.last_identity_slot();
         let node_id = real.node_id;
         let preferred_mode = real.preferred_mode;
+        let refresh_mhz = real.refresh_mhz;
         let output_name = real.output_name.clone();
-        // KWin and Mutter report their cast name apart from `output_name`, which drives
-        // input aiming and direct capture. The rest cast by the output name.
+        // KWin, Mutter and gamescope report their join name apart from `output_name`, which
+        // drives input aiming and direct capture. The rest join by the output name.
         let join_name = vd
             .last_join_name()
             .or_else(|| output_name.clone().map(|n| Arc::new(OnceLock::from(n))));
+        let scale = desktop_scale(&**vd, join_name.as_ref().and_then(|n| n.get()));
         // Fresh create may start at a sacrificial mode (KWin >60 Hz) that must
         // renegotiate before frames count. Reuse already did; leave the flag off.
         let expect_exact_dims = real.expect_exact_dims;
@@ -2170,12 +2355,15 @@ mod linux {
             keepalive: real.keepalive,
             node_id,
             preferred_mode,
+            refresh_mhz,
             output_name: output_name.clone(),
             input_output: real.input_output.clone(),
             join_name,
             mode,
+            scale,
             backend,
             identity_slot,
+            topology: vd.topology(),
             topology_restore,
             undo_seqs,
             ownership: real.ownership,
@@ -2210,20 +2398,23 @@ mod linux {
                         e.ordinal,
                         Member {
                             identity_slot: e.identity_slot,
-                            width: e.mode.width as i32,
+                            width: crate::layout::desktop_extent(e.mode.width.into(), e.scale),
                         },
                     )
                 })
                 .collect();
             let new_member = Member {
                 identity_slot,
-                width: mode.width as i32,
+                width: crate::layout::desktop_extent(mode.width.into(), scale),
             };
             let first = existing.is_empty();
             let pos = position_for_new(existing, new_member, &layout_policy);
             es.push(entry);
             (pos, first)
         };
+        if let Some(reaper) = REAPER.get() {
+            reaper.unpark();
+        }
         // In the pool: this is the display whose teardown reports `Released`.
         crate::emit_display_event(crate::DisplayEvent::Created {
             backend: backend.to_string(),
@@ -2239,7 +2430,7 @@ mod linux {
         }
         let mut out = output_for(
             node_id,
-            preferred_mode,
+            (preferred_mode, refresh_mhz),
             (output_name, real.input_output.clone()),
             real.seat.clone(),
             generation,
@@ -2282,7 +2473,7 @@ mod linux {
             );
             let out = output_for(
                 e.node_id,
-                e.preferred_mode,
+                (e.preferred_mode, Some(e.rate_mhz())),
                 (e.output_name.clone(), e.input_output.clone()),
                 e.seat.clone(),
                 e.generation,
@@ -2455,6 +2646,7 @@ mod linux {
                         backend: e.backend,
                         ownership: e.ownership,
                         mode: e.mode,
+                        scale: e.scale,
                         identity_slot: e.identity_slot,
                         state: e.life.label(),
                         expires_in_ms,
@@ -2510,9 +2702,13 @@ mod linux {
         release_kept(Some(generation), "retired (superseded by a mode switch)");
     }
 
-    /// Tear down every kept display of `backend` sharing `isolation`, so a sole-instance
-    /// backend never runs two. Active entries are left alone (`force_release` refuses them):
-    /// a live session keeps its own compositor, and this acquire creates alongside it.
+    /// [`super::pool::shared`] under the pool lock. `false` before the first acquire.
+    pub(super) fn shared(generation: u64) -> bool {
+        REG.get()
+            .is_some_and(|r| super::pool::shared(&r.entries.lock().unwrap(), generation))
+    }
+
+    /// Seat key of the pooled display with this `pool_gen`, under the pool lock.
     pub(super) fn seat_for(pool_gen: u64) -> Option<String> {
         let r = REG.get()?;
         let es = r.entries.lock().unwrap();
@@ -2529,6 +2725,9 @@ mod linux {
             .and_then(|e| e.pid)
     }
 
+    /// Tear down every kept display of `backend` sharing `isolation`, so a sole-instance
+    /// backend never runs two. Active entries are left alone (`force_release` refuses them):
+    /// a live session keeps its own compositor, and this acquire creates alongside it.
     pub(super) fn retire_incompatible(backend: &'static str, isolation: &Option<String>) {
         let Some(r) = REG.get() else { return };
         let doomed = {
@@ -2564,8 +2763,8 @@ mod linux {
         }
     }
 
-    /// Tear down kept (lingering/pinned) entries — all, or one by generation —
-    /// with keepalive drops outside the lock. Shared by [`force_release`] and [`retire`].
+    /// Tear down the seat's Game Mode display ([`is_seat_game_mode`]) once the seat switches to
+    /// its desktop.
     pub(super) fn release_seat_game_mode() -> usize {
         let Some(r) = REG.get() else { return 0 };
         let released = {
@@ -2577,6 +2776,9 @@ mod linux {
         released.finish("the seat switched to its desktop")
     }
 
+    /// Tear down kept (lingering/pinned) entries — all, or one by generation —
+    /// with keepalive drops outside the lock. Shared by [`force_release`], [`retire`] and the
+    /// retirements inside [`acquire`].
     fn release_kept(slot: Option<u64>, why: &'static str) -> usize {
         let Some(r) = REG.get() else { return 0 };
         let released = {
@@ -2613,7 +2815,7 @@ mod linux {
         run_undo(torn.backend, &undo);
         tracing::warn!(
             backend = torn.backend,
-            "virtual display: reused kept display was dead on first frame — torn down (A2 mark_failed)"
+            "virtual display: reused kept display was dead on first frame — torn down"
         );
         drop(torn); // keepalive Drop outside the lock (may block)
         emit_released(1);
@@ -2628,7 +2830,7 @@ mod linux {
             let mut es = r.entries.lock().unwrap();
             drain_where(&mut es, |e| e.backend == backend)
         };
-        removed.finish("invalidated — compositor instance gone (A4 session switch)");
+        removed.finish("invalidated — compositor instance gone");
     }
 
     /// Session keepalive. Drop releases the registry hold; a stale lease
@@ -2670,6 +2872,7 @@ mod tests {
             width: 1920,
             height: 1080,
             refresh_hz: 60,
+            refresh_mhz: 0,
         };
         let fake = FakeDisplay::new("pf-vdisplay");
         let quit = Arc::new(AtomicBool::new(false));
@@ -2693,6 +2896,7 @@ mod tests {
                 width: 1920,
                 height: 1080,
                 refresh_hz: 60,
+                refresh_mhz: 0,
             };
             super::acquire(&mut fake.boxed(), mode, quit(), None).expect("create");
             fake.script(|s| s.ownership = crate::DisplayOwnership::External);

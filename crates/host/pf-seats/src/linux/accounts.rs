@@ -1,9 +1,12 @@
-//! Seat users: one system-range Linux account per seat, owned by an exact GECOS marker.
+//! Seat users: one Linux account per made seat, in the system uid range, marked as the
+//! supervisor's by its GECOS field.
 //!
-//! The account is created with `useradd -r` so a display manager's greeter never lists it, with
-//! its home under the supervisor's state directory. The GECOS field carries `punktfunk-seat=<id>`; a user is
-//! touched or deleted only when that field matches exactly, so a name that collides with a
-//! person's account is refused instead of adopted.
+//! The account is created with `useradd -r`, so a display manager's greeter never lists it. Its
+//! home is under the supervisor's state directory. Its GECOS field holds `punktfunk-seat=<id>`.
+//!
+//! The supervisor changes or deletes a user only when that field matches exactly. So when a
+//! seat's name collides with a person's account, the supervisor refuses instead of taking the
+//! account over.
 
 use super::{err, run};
 use crate::backend::BackendError;
@@ -168,8 +171,9 @@ pub(super) fn check_seat_name(account: &str) -> Result<(), BackendError> {
     ))
 }
 
-/// The seat's user, created on first use. An existing user is accepted only with the seat's
-/// marker.
+/// The seat's user, created on first use with a group of its own, never a shared one such as
+/// NixOS's `users`. An empty group of its name, which `userdel` may leave, is taken over. An
+/// existing user is accepted only with the seat's marker.
 pub(super) fn ensure(seat: &Seat, state: &Path) -> Result<Passwd, BackendError> {
     if let Some(existing) = lookup(&seat.account)? {
         return if owned_by(&existing, &seat.id) {
@@ -178,6 +182,58 @@ pub(super) fn ensure(seat: &Seat, state: &Path) -> Result<Passwd, BackendError> 
             Err(not_owned(&seat.account, &seat.id))
         };
     }
+    let groups = present_groups()?;
+    let seat_dir = super::layout::seat_dir(state, &seat.id);
+    super::layout::make_dir(&seat_dir, 0o711)
+        .map_err(|e| err("seat_dirs", format!("create {}: {e}", seat_dir.display())))?;
+    let home = seat_home(state, &seat.id);
+    let comment = marker(&seat.id);
+    let groups = groups.join(",");
+    let home_arg = home.to_string_lossy();
+    let leftover = getent("group", &seat.account)?.is_some_and(|line| members(&line).is_empty());
+    let own: &[&str] = if leftover {
+        &["-g", &seat.account]
+    } else {
+        &["-U"]
+    };
+    let mut args = vec!["-r", "-m", "-d", &home_arg, "-c", &comment, "-G", &groups];
+    args.extend_from_slice(own);
+    args.push(&seat.account);
+    run("useradd_failed", "useradd", &args)?;
+    lookup(&seat.account)?.ok_or_else(|| err("useradd_failed", "useradd left no passwd entry"))
+}
+
+/// Moves the seat user `passwd` onto a group of its own, named after it, when its primary group
+/// is another. The seat's group-readable files are then its alone. Waits for a start with no
+/// process of the user, whose old group a lingering manager would hand on. Refused while the
+/// group of that name has members. `true` when the group changed.
+pub(super) fn own_group(passwd: &Passwd) -> Result<bool, BackendError> {
+    let primary = getent("group", &passwd.gid.to_string())?;
+    if primary.is_some_and(|line| line.split(':').next() == Some(passwd.name.as_str()))
+        || runs_as(Path::new("/proc"), passwd.uid)
+    {
+        return Ok(false);
+    }
+    match getent("group", &passwd.name)? {
+        Some(line) if !members(&line).is_empty() => {
+            return Err(err(
+                "group_taken",
+                format!("group {} has members", passwd.name),
+            ))
+        }
+        Some(_) => {}
+        None => run("groupadd_failed", "groupadd", &["--system", &passwd.name]).map(drop)?,
+    }
+    run(
+        "usermod_failed",
+        "usermod",
+        &["-g", &passwd.name, &passwd.name],
+    )?;
+    Ok(true)
+}
+
+/// The [`GROUPS`] this box has, each in `/etc/group`.
+fn present_groups() -> Result<Vec<&'static str>, BackendError> {
     let mut groups = Vec::new();
     for group in GROUPS {
         if group_gid(group)?.is_some() {
@@ -185,34 +241,41 @@ pub(super) fn ensure(seat: &Seat, state: &Path) -> Result<Passwd, BackendError> 
             groups.push(group);
         }
     }
-    let seat_dir = super::shared::seat_dir(state, &seat.id);
-    super::shared::make_dir(&seat_dir, 0o711)
-        .map_err(|e| err("seat_dirs", format!("create {}: {e}", seat_dir.display())))?;
-    let home = seat_home(state, &seat.id);
-    let comment = marker(&seat.id);
-    let groups = groups.join(",");
-    let home_arg = home.to_string_lossy();
-    run(
-        "useradd_failed",
-        "useradd",
-        &[
-            "-r",
-            "-m",
-            "-d",
-            &home_arg,
-            "-c",
-            &comment,
-            "-G",
-            &groups,
-            &seat.account,
-        ],
-    )?;
-    lookup(&seat.account)?.ok_or_else(|| err("useradd_failed", "useradd left no passwd entry"))
+    Ok(groups)
+}
+
+/// Adds the seat user `account` to each of [`GROUPS`] it is missing. Run at each start: a group
+/// made after the account, or made again, has no members, and the games folder admits only them.
+pub(super) fn join_groups(account: &str) -> Result<(), BackendError> {
+    let mut missing = Vec::new();
+    for group in present_groups()? {
+        let line = getent("group", group)?.unwrap_or_default();
+        if !is_member(&line, account) {
+            missing.push(group);
+        }
+    }
+    if missing.is_empty() {
+        return Ok(());
+    }
+    let groups = missing.join(",");
+    run("usermod_failed", "usermod", &["-a", "-G", &groups, account]).map(drop)
+}
+
+/// The members `line`, a group as `getent group` prints it, lists.
+fn members(line: &str) -> Vec<&str> {
+    let list = line.trim_end().splitn(4, ':').nth(3).unwrap_or("");
+    list.split(',')
+        .filter(|member| !member.is_empty())
+        .collect()
+}
+
+fn is_member(line: &str, account: &str) -> bool {
+    members(line).contains(&account)
 }
 
 /// The home `useradd` is given for `id`'s user.
 fn seat_home(state: &Path, id: &SeatId) -> PathBuf {
-    super::shared::seat_dir(state, id).join("home")
+    super::layout::seat_dir(state, id).join("home")
 }
 
 /// The seat id in `passwd`'s marker, whichever seat that is.
@@ -288,9 +351,10 @@ pub(super) fn require_owner(account: &str) -> Result<Passwd, BackendError> {
     }
 }
 
-/// The person a new row may adopt as `account`: an existing ordinary user whom no row holds and
-/// who is not the box owner, the one `door-helper` recorded in `state` or the one the owner's
-/// row names. The uid is read here, from the system, and no caller's.
+/// The person that a new row may adopt as `account`. It must be an existing ordinary user that
+/// no row holds. It must not be the box owner: neither the account that `door-helper` recorded
+/// in `state`, nor the account that the owner's row names. The uid is read here, from the
+/// system, and never taken from a caller.
 pub(super) fn adoptable(
     account: &str,
     ledger: &Ledger,
@@ -320,17 +384,22 @@ fn check_adoptable(
         return Err(err(
             "account_is_owner",
             format!("{name} is this machine's owner, who has a profile of their own."),
-        ));
+        )
+        .said("account_is_owner")
+        .param("account", name));
     }
-    let held = ledger
-        .seats
-        .iter()
-        .any(|seat| seat.adopted_uid == Some(found.uid) || seat.account.eq_ignore_ascii_case(name));
+    // A person's row by uid; the owner's is answered above.
+    let held = ledger.seats.iter().any(|seat| {
+        (seat.kind.is_person() && seat.kind.uid() == Some(found.uid))
+            || seat.account.eq_ignore_ascii_case(name)
+    });
     if held {
         return Err(err(
             "account_taken",
             format!("Another profile already uses {name}."),
-        ));
+        )
+        .said("account_taken")
+        .param("account", name));
     }
     Ok(())
 }
@@ -344,19 +413,25 @@ fn require_ordinary(account: &str) -> Result<Passwd, BackendError> {
         Some(_) => Err(err(
             "account_not_ordinary",
             format!("{account} is a system account, not a person's."),
-        )),
+        )
+        .said("account_not_ordinary")
+        .param("account", account)),
         None => Err(err(
             "account_missing",
             format!("There is no account called {account} on this machine."),
-        )),
+        )
+        .said("account_missing")
+        .param("account", account)),
     }
 }
 
 /// The user a person's row adopted: its name must still resolve to the uid the row recorded. A
-/// name given to another user since, or to none, is refused; nothing runs as a stranger.
+/// name given to another user since, or to none, is refused; nothing runs as a stranger. Any
+/// other row is refused too: the owner's uid is no person's.
 pub(super) fn require_person(seat: &Seat) -> Result<Passwd, BackendError> {
     let account = &seat.account;
-    match (lookup(account)?, seat.adopted_uid) {
+    let uid = seat.kind.uid().filter(|_| seat.kind.is_person());
+    match (lookup(account)?, uid) {
         (Some(found), Some(uid)) if found.uid == uid => Ok(found),
         (Some(_), _) => Err(err(
             "account_not_owned",
@@ -512,14 +587,19 @@ pub(super) fn delete(account: &str, id: &SeatId) -> Result<(), BackendError> {
 
 /// Ends everything the user still runs: at its seat's stop, and before its account is deleted or
 /// rehomed. Its user manager outlives the seat's unit by seconds, and `userdel` or `usermod`
-/// refuse a busy user.
+/// refuse a busy user. Done when no process runs as the user: logind keeps an empty user's
+/// record for `UserStopDelaySec` (10 s by default), as long as this whole wait. A linger the user
+/// set goes first: it would start their manager at boot, before the seat's drop-in exists.
 pub(super) fn quiesce(account: &str) -> Result<(), BackendError> {
-    let present = || run("loginctl_failed", "loginctl", &["show-user", account]).is_ok();
-    if present() {
+    let Some(user) = lookup(account)? else {
+        return Ok(());
+    };
+    let _ = run("loginctl_failed", "loginctl", &["disable-linger", account]);
+    if run("loginctl_failed", "loginctl", &["show-user", account]).is_ok() {
         let _ = run("loginctl_failed", "loginctl", &["terminate-user", account]);
     }
     for attempt in 0..40 {
-        if !present() {
+        if !runs_as(Path::new("/proc"), user.uid) {
             return Ok(());
         }
         if attempt == 12 {
@@ -534,6 +614,26 @@ pub(super) fn quiesce(account: &str) -> Result<(), BackendError> {
     ))
 }
 
+/// Whether a process in `proc` has `uid` as its real, effective or saved user, the test `userdel`
+/// makes. An unreadable `proc` counts as busy.
+fn runs_as(proc: &Path, uid: u32) -> bool {
+    let Ok(entries) = std::fs::read_dir(proc) else {
+        return true;
+    };
+    entries.flatten().any(|entry| {
+        std::fs::read_to_string(entry.path().join("status")).is_ok_and(|status| {
+            status
+                .lines()
+                .find_map(|line| line.strip_prefix("Uid:"))
+                .is_some_and(|ids| {
+                    ids.split_whitespace()
+                        .take(3)
+                        .any(|id| id.parse::<u32>().ok() == Some(uid))
+                })
+        })
+    })
+}
+
 fn not_owned(account: &str, id: &SeatId) -> BackendError {
     err(
         "account_not_owned",
@@ -544,6 +644,50 @@ fn not_owned(account: &str, id: &SeatId) -> BackendError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_group_s_members_are_its_fourth_field() {
+        let line = "punktfunk-games:x:947:gamestream,pf-seat-1\n";
+        assert!(is_member(line, "pf-seat-1"));
+        assert!(is_member(line, "gamestream"));
+        assert!(!is_member(line, "pf-seat-10"), "a prefix is not a member");
+        assert!(
+            !is_member("punktfunk-games:x:947:\n", "pf-seat-1"),
+            "a remade group is empty"
+        );
+        assert!(
+            !is_member("pf-seat-1:x:946:", "pf-seat-1"),
+            "a group's name is not a member"
+        );
+        assert!(
+            members("pf-seat-1:x:946:\n").is_empty(),
+            "a leftover group is empty"
+        );
+    }
+
+    #[test]
+    fn a_user_is_busy_while_a_process_has_it_as_real_effective_or_saved_user() {
+        let proc = tempfile::tempdir().unwrap();
+        let status = |pid: &str, uids: &str| {
+            std::fs::create_dir(proc.path().join(pid)).unwrap();
+            let text = format!("Name:\tx\nUid:\t{uids}\nGid:\t0\t0\t0\t0\n");
+            std::fs::write(proc.path().join(pid).join("status"), text).unwrap();
+        };
+        status("1", "0\t0\t0\t0");
+        status("70", "0\t0\t0\t1001");
+        std::fs::create_dir(proc.path().join("sys")).unwrap();
+        assert!(
+            !runs_as(proc.path(), 1001),
+            "the filesystem uid alone is not the user's"
+        );
+        assert!(!runs_as(proc.path(), 1002));
+        status("71", "0\t0\t1001\t1001");
+        assert!(runs_as(proc.path(), 1001), "a saved uid is the user's");
+        assert!(
+            runs_as(&proc.path().join("missing"), 1002),
+            "an unreadable proc is busy"
+        );
+    }
 
     fn id() -> SeatId {
         SeatId::parse("0123456789abcdef0123456789abcdef").unwrap()
@@ -764,7 +908,7 @@ mod tests {
             };
             let mut ledger = Ledger::new();
             let mut seat = ledger.allocate_adopted_user(request, 1500).unwrap();
-            seat.adopted_uid = Some(uid);
+            seat.kind = crate::model::RowKind::linux_person(uid);
             seat
         };
         assert_eq!(
@@ -778,6 +922,18 @@ mod tests {
             "account_missing"
         );
         assert_eq!(require_person(&seat("root", 0)).unwrap().uid, 0);
+    }
+
+    /// The owner's row is no person's, even with its account on the very uid it recorded.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_owner_row_is_never_a_person_s() {
+        let mut owner = Ledger::new().allocate_owner("root").unwrap();
+        owner.kind = owner.kind.prepared(0);
+        assert_eq!(
+            require_person(&owner).unwrap_err().code,
+            "account_not_owned"
+        );
     }
 
     /// A miss means gone only where no passwd source could have been silent.
@@ -811,12 +967,13 @@ mod tests {
     /// Creating a seat takes the names the door and the CLI send and no other, even a valid one.
     #[test]
     fn a_seat_account_is_named_pf_seat_and_its_number() {
-        for good in ["pf-seat-1", "pf-seat-2", "pf-seat-3", "pf-seat-4"] {
-            assert!(check_seat_name(good).is_ok(), "{good}");
+        for n in 1..=MAX_SEATS {
+            let good = format!("pf-seat-{n}");
+            assert!(check_seat_name(&good).is_ok(), "{good}");
         }
         for bad in [
             "pf-seat-0",
-            "pf-seat-5",
+            "pf-seat-9",
             "pf-seat-01",
             "pf-seat-+1",
             "pf-seat-",

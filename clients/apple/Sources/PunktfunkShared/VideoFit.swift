@@ -1,6 +1,6 @@
-// Where a decoded frame lands in a view — the twin of `punktfunk_core::video_fit`. Every case in
-// `clients/shared/video-fit-vectors.json` runs against both (`VideoFitTests`); change the rule
-// there first.
+// Where a decoded frame lands in a view — the twin of `punktfunk_core::video_fit` and Android's
+// `VideoFit.kt`. Every case in `clients/shared/video-fit-vectors.json` runs against all three
+// (`VideoFitTests` here); change the rule there first.
 //
 // `dst` is the whole-pixel rect inside the view the picture fills; `src` the part of the frame
 // that stays visible. A scale within `snapPixels` / `snapRelative` of a whole number snaps to it,
@@ -31,9 +31,9 @@ public enum VideoFit: String, CaseIterable, Sendable {
     /// The picker label every client shares.
     public var label: String {
         switch self {
-        case .fit: return "Fit"
-        case .crop: return "Crop to fill"
-        case .stretch: return "Stretch to fill"
+        case .fit: return String(localized: L10n.playerVideoFitFit)
+        case .crop: return String(localized: L10n.playerVideoFitCrop)
+        case .stretch: return String(localized: L10n.playerVideoFitStretch)
         }
     }
 

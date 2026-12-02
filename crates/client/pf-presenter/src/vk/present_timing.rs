@@ -63,7 +63,7 @@ pub(crate) struct PresentedSample {
 pub(crate) struct Job {
     pub(crate) swapchain: vk::SwapchainKHR,
     pub(crate) present_id: u64,
-    /// The submit's timeline signal, waited before the present.
+    /// The submit's timeline signal, waited before the present wait.
     pub(crate) done: Option<(vk::Semaphore, u64)>,
     /// The present asked the engine for a stamp.
     pub(crate) stamped: bool,
@@ -343,7 +343,9 @@ impl PresentTimer {
     }
 
     /// Wait until no wait still names a swapchain. Required before
-    /// `vkDestroySwapchainKHR` / `oldSwapchain` create. Capped at 250 ms.
+    /// `vkDestroySwapchainKHR` / `oldSwapchain` create. Each queued job ends within its two
+    /// 250 ms waits. There is no deadline: giving up mid-wait would destroy the swapchain
+    /// under `vkWaitForPresentKHR`.
     pub(crate) fn drain(&self) {
         while self.pending.load(Ordering::Acquire) > 0 {
             std::thread::sleep(std::time::Duration::from_millis(1));

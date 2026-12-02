@@ -35,7 +35,8 @@ impl NativeClient {
         rt.block_on(async move {
             let remote = dial_addr(host, port).await?;
             // quinn's driver is spawned on the current runtime.
-            let (ep, observed) = endpoint::client_pinned_with_identity(None, Some(identity));
+            let (ep, observed) =
+                endpoint::client_pinned_with_identity(None, Some(identity), remote.ip());
             let ep = ep.map_err(|e| PunktfunkError::Io(std::io::Error::other(e.to_string())))?;
 
             // Never close here; the caller does, then flushes, so an early
@@ -130,13 +131,14 @@ impl NativeClient {
     /// starts a stream. An older host admits a session instead; that admission is the
     /// approval, and the session is closed before it streams.
     ///
-    /// `pin` is the advertised fingerprint; `None` trusts on first use. Setting `cancel`
-    /// withdraws the request.
+    /// `pin` is the fingerprint the host must show: its advert's, or a link's. A host with
+    /// none pairs by PIN, which proves the host; a request proves only this device. Setting
+    /// `cancel` withdraws the request.
     pub fn request_access(
         host: &str,
         port: u16,
         identity: (&str, &str),
-        pin: Option<[u8; 32]>,
+        pin: [u8; 32],
         name: &str,
         timeout: Duration,
         cancel: Option<Arc<AtomicBool>>,
@@ -147,7 +149,7 @@ impl NativeClient {
             .map_err(PunktfunkError::Io)?;
         rt.block_on(async move {
             let remote = dial_addr(host, port).await?;
-            let (ep, observed) = endpoint::client_pinned_with_identity(pin, Some(identity));
+            let (ep, observed) = endpoint::client_pinned_with_identity(Some(pin), Some(identity), remote.ip());
             let ep = ep.map_err(|e| PunktfunkError::Io(std::io::Error::other(e.to_string())))?;
             let knock = async {
                 let conn = ep
@@ -156,7 +158,7 @@ impl NativeClient {
                     .await
                     .map_err(|e| {
                         let seen = *observed.lock().unwrap();
-                        if pin.is_some() && seen.is_some() && seen != pin {
+                        if seen.is_some_and(|seen| seen != pin) {
                             PunktfunkError::Crypto
                         } else if endpoint::refused_alpn(&e) {
                             PunktfunkError::Rejected(
@@ -229,6 +231,7 @@ async fn knock_once(conn: &quinn::Connection, name: &str) -> Result<()> {
                 width: 1280,
                 height: 720,
                 refresh_hz: 60,
+                refresh_mhz: 0,
             },
             compositor: crate::config::CompositorPref::Auto,
             gamepad: crate::config::GamepadPref::Auto,
@@ -249,6 +252,7 @@ async fn knock_once(conn: &quinn::Connection, name: &str) -> Result<()> {
             audio_bitstreams: 0,
         },
         client_label: Some(super::client_label()),
+        platform: Some(crate::quic::PLATFORM.into()),
         abr_features: 0,
         preset: None,
         link: Default::default(),
@@ -261,6 +265,9 @@ async fn knock_once(conn: &quinn::Connection, name: &str) -> Result<()> {
         profile: None,
         access_only: true,
         screens: Vec::new(),
+        view: None,
+        screen_wish: None,
+        display_mm: None,
     };
     v2io::send(&mut send, &hello).await?;
     let mut waiting = false;

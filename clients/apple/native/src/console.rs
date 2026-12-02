@@ -2,9 +2,10 @@
 //! hands over each display-link tick. Swift keeps the device, the queue and the drawables, and
 //! presents after `punktfunk_console_frame` returns; Skia's work is already on that queue.
 //!
-//! The shell is bound to the thread that created it: `frame`, `menu`, `pointer`, `key`, `text`,
-//! `phase` and `free` run there (the main thread). `push`, `art`, `next_event` and `drain_cmds`
-//! are safe from any thread. The JSON is `pf_console_ui::bridge`'s, which Android speaks too.
+//! The shell is bound to the thread that created it: `frame`, `wants_frame`, `menu`, `at_root`,
+//! `holds_launch`, `pointer`, `key`, `text`, `phase` and `free` run there (the main thread).
+//! `push`, `art`, `avatar`, `take_unlock`, `next_event` and `drain_cmds` are safe from any
+//! thread. The JSON is `pf_console_ui::bridge`'s, which Android speaks too.
 
 use pf_client_core::console::OverlayAction;
 use pf_console_ui::bridge::{
@@ -13,9 +14,9 @@ use pf_console_ui::bridge::{
 };
 use pf_console_ui::console::FrameCost;
 use pf_console_ui::{
-    Console, ConsoleEntry, ConsoleHandles, HostRow, InputSource, Insets, LicenseSection,
-    PadTestState, PairStatus, Platform, ProfilesAnswer, Prompt, SnapshotStore, SpeedPhase,
-    Viewport, WakeStatus,
+    Console, ConsoleEntry, ConsoleHandles, HiddenAnswer, HideAnswer, HostRow, InputSource, Insets,
+    LicenseSection, PadTestState, PairStatus, Platform, ProfilesAnswer, Prompt, SnapshotStore,
+    SpeedPhase, Viewport, WakeStatus,
 };
 use punktfunk_core::quic::v2::msg::{ProfileUnlock, UNLOCK_PASSWORD, UNLOCK_PASSWORD_MAX};
 use skia_safe::gpu::{self, mtl, DirectContext, SurfaceOrigin};
@@ -73,8 +74,8 @@ pub const PUNKTFUNK_CONSOLE_PUSH_LIBRARY_CACHED: u8 = 8;
 pub const PUNKTFUNK_CONSOLE_PUSH_LIBRARY_RUNNING: u8 = 9;
 /// `0` fresh, `1` waking, `2` offline.
 pub const PUNKTFUNK_CONSOLE_PUSH_LIBRARY_STALE: u8 = 10;
-/// `[{"app_id", "state", "done_bytes", …}]` — the host's downloads, pushed before the same
-/// read's [`PUNKTFUNK_CONSOLE_PUSH_LIBRARY_RUNNING`].
+/// `{"downloads": [{"app_id", "state", "done_bytes", …}], "grants": n}` — the host's
+/// downloads, pushed before the same read's [`PUNKTFUNK_CONSOLE_PUSH_LIBRARY_RUNNING`].
 pub const PUNKTFUNK_CONSOLE_PUSH_LIBRARY_DOWNLOADS: u8 = 19;
 /// `Settings` changed elsewhere; the shell reads it on its next mutation. Not a save.
 pub const PUNKTFUNK_CONSOLE_PUSH_SETTINGS: u8 = 11;
@@ -82,9 +83,11 @@ pub const PUNKTFUNK_CONSOLE_PUSH_SETTINGS: u8 = 11;
 pub const PUNKTFUNK_CONSOLE_PUSH_PRESETS: u8 = 12;
 /// `KnownHosts` — the records `punktfunk://` links are built from.
 pub const PUNKTFUNK_CONSOLE_PUSH_KNOWN_HOSTS: u8 = 13;
-/// `{"label", "pref", "pads": [PadInfo]}` — the connected controllers.
+/// `{"label", "pref", "pads": [..], "others": [..]}` — the connected controllers and the other
+/// input devices; `pf_console_ui::bridge::PadsJson` has the fields.
 pub const PUNKTFUNK_CONSOLE_PUSH_PADS: u8 = 14;
-/// `{}` for Home, `{"library": HostRow}` for a shelf — re-roots on the next frame.
+/// `{}` for Home, else one key holding a `HostRow`: `library` (its shelf), `stream` (the shelf
+/// plus a connect to its desktop) or `pair` (its Pair screen). Re-roots on the next frame.
 pub const PUNKTFUNK_CONSOLE_PUSH_NAVIGATE: u8 = 15;
 /// `{"id", "title", "message", "choices": [..]}` — a question over the top screen; the
 /// answer comes back as the `PromptAnswer` command.
@@ -97,6 +100,11 @@ pub const PUNKTFUNK_CONSOLE_PUSH_PAD_TEST: u8 = 18;
 /// `{"fp_hex": "…", "answer": ProfilesAnswer}` — the answer to the `FetchProfiles` command:
 /// `{"Listed": [rows]}`, `"NoProfiles"` or `{"Failed": "why"}`.
 pub const PUNKTFUNK_CONSOLE_PUSH_PROFILES: u8 = 20;
+/// `{"fp_hex": "…", "profile": "…", "answer": HiddenAnswer}` — the answer to the `FetchHidden`
+/// command: `{"Listed": [LibraryGame]}` or `{"Failed": "why"}`.
+pub const PUNKTFUNK_CONSOLE_PUSH_HIDDEN: u8 = 21;
+/// `HideAnswer` — the answer to the `SetHidden` command, echoing its host, profile and title.
+pub const PUNKTFUNK_CONSOLE_PUSH_HIDE: u8 = 22;
 
 /// The room `punktfunk_console_take_unlock` needs: the longest password the wire takes.
 pub const PUNKTFUNK_CONSOLE_UNLOCK_MAX: usize = 512;
@@ -120,12 +128,41 @@ struct Shell {
     context: DirectContext,
     published: Published,
     cost: FrameCost,
-    /// When the last frame was drawn, and at what size.
-    drawn: Option<(Instant, u32, u32)>,
+    clock: IdleClock,
     /// The colour type the layer's texture last wrapped as. Swift owns the format; Skia
     /// refuses a mismatch, so a refused wrap tries [`COLOR_TYPES`] and sticks with the one
     /// that takes.
     color_type: ColorType,
+}
+
+/// The idle redraw's clock. `wants_frame` asks before Swift takes a drawable, and the frame
+/// that follows judges and stamps by that same instant, so the interval between idle frames is
+/// measured at one point of the tick.
+#[derive(Default)]
+struct IdleClock {
+    /// When the last frame was drawn, and at what size.
+    drawn: Option<(Instant, u32, u32)>,
+    /// The instant `wants_frame` read on this tick, for the frame that follows.
+    asked: Option<Instant>,
+}
+
+impl IdleClock {
+    /// An idle console redraws at most every [`IDLE_FRAME`]; a new size draws at once.
+    fn holds(&self, idle: bool, now: Instant, width: u32, height: u32) -> bool {
+        self.drawn
+            .is_some_and(|(at, w, h)| idle && now - at < IDLE_FRAME && (w, h) == (width, height))
+    }
+
+    /// `wants_frame` at `now`: whether a frame draws, with `now` kept for that frame.
+    fn ask(&mut self, idle: bool, now: Instant, width: u32, height: u32) -> bool {
+        self.asked = Some(now);
+        !self.holds(idle, now, width, height)
+    }
+
+    /// The instant a frame judges and stamps by: the one this tick asked at, else `now`.
+    fn tick(&mut self, now: Instant) -> Instant {
+        self.asked.take().unwrap_or(now)
+    }
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -231,7 +268,8 @@ pub unsafe extern "C" fn punktfunk_console_new(
         let cache_bytes = opts.gpu_cache_bytes;
         // SAFETY: a live device and a queue on it, per this function's contract; Skia retains
         // both for the context's lifetime.
-        let backend = unsafe { mtl::BackendContext::new(mtl_device as _, mtl_queue as _) };
+        let backend =
+            unsafe { mtl::BackendContext::new(mtl_device.cast_const(), mtl_queue.cast_const()) };
         let Some(mut context) = gpu::direct_contexts::make_metal(&backend, None) else {
             tracing::error!("console: Skia's Metal context did not come up");
             return std::ptr::null_mut();
@@ -253,7 +291,7 @@ pub unsafe extern "C" fn punktfunk_console_new(
                 context,
                 published,
                 cost: FrameCost::default(),
-                drawn: None,
+                clock: IdleClock::default(),
                 color_type: ColorType::BGRA1010102,
             }),
             handles,
@@ -287,8 +325,8 @@ pub unsafe extern "C" fn punktfunk_console_free(c: *mut PunktfunkConsole) {
 }
 
 /// Draw one frame into `mtl_texture` (`width`×`height`) and submit it to the queue.
-/// `scale` is design units per pixel; `0` takes the shell's own formula. `false` = nothing
-/// drawn (idle, or the texture could not be wrapped): present nothing.
+/// `scale` is device pixels per design unit; `0` takes the shell's own formula. `false` =
+/// nothing drawn (idle, or the texture could not be wrapped): present nothing.
 ///
 /// # Safety
 /// `c` is live. `mtl_texture` is an `id<MTLTexture>` from the console's device, render-target
@@ -319,15 +357,14 @@ pub unsafe extern "C" fn punktfunk_console_frame(
         if let Some(prompt) = lock(&c.prompt).take() {
             shell.console.prompt(prompt);
         }
-        let now = Instant::now();
-        if let Some((at, w, h)) = shell.drawn {
-            if shell.console.idle() && now - at < IDLE_FRAME && (w, h) == (width, height) {
-                return false;
-            }
+        let now = shell.clock.tick(Instant::now());
+        if shell.clock.holds(shell.console.idle(), now, width, height) {
+            return false;
         }
+        let started = Instant::now();
         // SAFETY: a live texture from this device, per the contract; Skia retains it while
         // the render target lives.
-        let info = unsafe { mtl::TextureInfo::new(mtl_texture as _) };
+        let info = unsafe { mtl::TextureInfo::new(mtl_texture.cast_const()) };
         let target = gpu::backend_render_targets::make_mtl((width as i32, height as i32), &info);
         let mut wrapped = None;
         for ct in std::iter::once(shell.color_type).chain(COLOR_TYPES) {
@@ -349,6 +386,7 @@ pub unsafe extern "C" fn punktfunk_console_frame(
             return false;
         };
         if shell
+            .clock
             .drawn
             .is_none_or(|(_, w, h)| (w, h) != (width, height))
         {
@@ -376,10 +414,10 @@ pub unsafe extern "C" fn punktfunk_console_frame(
             );
         }
         drop(surface);
-        shell.context.flush_and_submit();
+        let _ = shell.context.flush_and_submit();
         let done = Instant::now();
-        shell.drawn = Some((now, width, height));
-        if let Some(r) = shell.cost.add(done - now, done) {
+        shell.clock.drawn = Some((now, width, height));
+        if let Some(r) = shell.cost.add(done - started, done) {
             tracing::info!(
                 "console: {width}×{height}, {} frames in {:?} — {:.1} ms/frame mean, {:.1} ms peak",
                 r.frames,
@@ -390,6 +428,32 @@ pub unsafe extern "C" fn punktfunk_console_frame(
         }
         c.publish(&mut shell);
         true
+    })
+}
+
+/// Whether `punktfunk_console_frame` at `width`×`height` would draw now. Ask before taking a
+/// drawable: a tick an idle console holds then takes none, and the frame that follows judges
+/// by this call's instant. A pushed navigate or prompt draws.
+///
+/// # Safety
+/// `c` is live.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn punktfunk_console_wants_frame(
+    c: *const PunktfunkConsole,
+    width: u32,
+    height: u32,
+) -> bool {
+    guard(true, || {
+        // SAFETY: live per the contract.
+        let Some(c) = (unsafe { c.as_ref() }) else {
+            return false;
+        };
+        let Some(mut shell) = c.shell() else {
+            return false;
+        };
+        let idle = shell.console.idle();
+        let draws = shell.clock.ask(idle, Instant::now(), width, height);
+        draws || lock(&c.navigate).is_some() || lock(&c.prompt).is_some()
     })
 }
 
@@ -627,6 +691,13 @@ struct ProfilesJson {
     answer: ProfilesAnswer,
 }
 
+#[derive(serde::Deserialize)]
+struct HiddenJson {
+    fp_hex: String,
+    profile: String,
+    answer: HiddenAnswer,
+}
+
 /// Hand the console a model update; `kind` is a `PUNKTFUNK_CONSOLE_PUSH_*`. A bad kind or bad
 /// JSON is a logged no-op.
 ///
@@ -658,6 +729,11 @@ pub unsafe extern "C" fn punktfunk_console_push(
             }
             PUNKTFUNK_CONSOLE_PUSH_PROFILES => {
                 json::<ProfilesJson>(text).map(|v| console.set_profiles(&v.fp_hex, v.answer))
+            }
+            PUNKTFUNK_CONSOLE_PUSH_HIDDEN => json::<HiddenJson>(text)
+                .map(|v| console.set_hidden_list(&v.fp_hex, &v.profile, v.answer)),
+            PUNKTFUNK_CONSOLE_PUSH_HIDE => {
+                json::<HideAnswer>(text).map(|v| console.set_hide_answer(v))
             }
             PUNKTFUNK_CONSOLE_PUSH_LIBRARY_BEGIN => {
                 library.begin_fetch();
@@ -767,7 +843,7 @@ pub unsafe extern "C" fn punktfunk_console_next_event(c: *const PunktfunkConsole
     })
 }
 
-/// Every `ConsoleCmd` queued since the last call, as a JSON array (`[]` when none). Free with
+/// Every `ConsoleCmd` queued since the last call, as a JSON array, or NULL when none. Free with
 /// `punktfunk_console_string_free`.
 ///
 /// # Safety
@@ -780,6 +856,9 @@ pub unsafe extern "C" fn punktfunk_console_drain_cmds(c: *const PunktfunkConsole
             return std::ptr::null_mut();
         };
         let cmds = c.handles.bus.drain();
+        if cmds.is_empty() {
+            return std::ptr::null_mut();
+        }
         out_string(serde_json::to_string(&cmds).unwrap_or_else(|_| "[]".into()))
     })
 }
@@ -790,9 +869,26 @@ pub unsafe extern "C" fn punktfunk_console_drain_cmds(c: *const PunktfunkConsole
 pub extern "C" fn punktfunk_console_palettes() -> *mut c_char {
     guard(std::ptr::null_mut(), || {
         let list: Vec<_> = (pf_console_ui::palette::PALETTES.iter())
-            .map(|p| serde_json::json!({ "id": p.id, "name": p.name }))
+            .map(|p| serde_json::json!({ "id": p.id, "name": (p.name)() }))
             .collect();
         out_string(serde_json::Value::from(list).to_string())
+    })
+}
+
+/// Word the Rust side's text in the first of `languages_json` that Punktfunk ships, a JSON
+/// array of BCP-47 tags, most preferred first. `punktfunk_console_new` does this from its
+/// `languages`; call it first when the palettes or the PyroWave warning are read with no
+/// console. NULL or bad JSON leaves the language as it was.
+///
+/// # Safety
+/// `languages_json` is NULL or a NUL-terminated string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn punktfunk_console_set_languages(languages_json: *const c_char) {
+    guard((), || {
+        // SAFETY: NULL or NUL-terminated per this function's contract.
+        if let Some(tags) = unsafe { str_arg(languages_json) }.and_then(json::<Vec<String>>) {
+            pf_l10n::set_languages(&tags);
+        }
     })
 }
 
@@ -818,6 +914,71 @@ mod tests {
         ProfileUnlock::new(kind, Zeroizing::new(secret.to_vec()), stay, 0, Vec::new()).unwrap()
     }
 
+    /// Asking before the drawable arrives keeps the idle cadence of a frame call that judged
+    /// alone: the check and the stamp move together, so the drawable's wait cancels out.
+    #[test]
+    fn asking_first_keeps_the_idle_cadence() {
+        const W: u32 = 1920;
+        const H: u32 = 1080;
+        let late = Duration::from_millis(3); // the drawable comes this long after the ask
+        for period in [Duration::from_micros(16_667), Duration::from_micros(8_333)] {
+            let start = Instant::now();
+            let (mut alone, mut asked) = (IdleClock::default(), IdleClock::default());
+            for i in 0..600 {
+                let at = start + period * i;
+                let before = !alone.holds(true, at + late, W, H);
+                if before {
+                    alone.drawn = Some((at + late, W, H));
+                }
+                let after = asked.ask(true, at, W, H) && {
+                    let now = asked.tick(at + late);
+                    let draws = !asked.holds(true, now, W, H);
+                    if draws {
+                        asked.drawn = Some((now, W, H));
+                    }
+                    draws
+                };
+                assert_eq!(before, after, "tick {i} at {period:?}");
+            }
+        }
+    }
+
+    /// The palette names the picker offers are messages, read in the thread's language.
+    #[test]
+    fn palette_names_are_worded_from_messages() {
+        let names = |tag: &str| {
+            pf_l10n::with_language(tag, || {
+                let raw = punktfunk_console_palettes();
+                // SAFETY: a NUL-terminated string from `punktfunk_console_palettes`, freed once.
+                let text = unsafe { CStr::from_ptr(raw) }.to_str().unwrap().to_owned();
+                // SAFETY: as above, and not used again.
+                unsafe { punktfunk_console_string_free(raw) };
+                serde_json::from_str::<Vec<serde_json::Value>>(&text).unwrap()
+            })
+        };
+        let (plain, pseudo) = (names("en"), names("en-XA"));
+        assert!(!plain.is_empty());
+        for (p, x) in plain.iter().zip(&pseudo) {
+            assert_eq!(p["id"], x["id"]);
+            assert!(!p["name"].as_str().unwrap().starts_with('['));
+            assert!(x["name"].as_str().unwrap().starts_with('['));
+        }
+    }
+
+    /// Bad input leaves the language alone; a list it ships is taken.
+    #[test]
+    fn set_languages_takes_a_list_and_ignores_the_rest() {
+        let before = pf_l10n::language();
+        // SAFETY: NULL, or a NUL-terminated literal.
+        unsafe {
+            punktfunk_console_set_languages(std::ptr::null());
+            punktfunk_console_set_languages(c"not json".as_ptr());
+            assert_eq!(pf_l10n::language(), before);
+            punktfunk_console_set_languages(c"[\"en-GB\"]".as_ptr());
+        }
+        assert_eq!(pf_l10n::language(), "en");
+    }
+
     /// A password that fits goes over with its switch. One that does not fit, a key proof and
     /// nothing at all leave the buffer and the switch untouched.
     #[test]
@@ -833,5 +994,23 @@ mod tests {
         assert_eq!(hand_over(proof, &mut small, &mut stay), 0);
         assert_eq!(hand_over(None, &mut small, &mut stay), 0);
         assert_eq!((small, stay), ([0, 0], false));
+    }
+
+    /// The hide pushes read every bridge sample: a `HiddenAnswer` under its host and profile,
+    /// a `HideAnswer` as it stands.
+    #[test]
+    fn hide_pushes_read_the_bridge_samples() {
+        let raw = include_str!("../../../shared/console-bridge-vectors.json");
+        let doc: serde_json::Value = serde_json::from_str(raw).unwrap();
+        for answer in doc["models"]["HiddenAnswer"].as_array().unwrap() {
+            let push = serde_json::json!({"fp_hex": "ab12", "profile": "p", "answer": answer});
+            assert!(json::<HiddenJson>(&push.to_string()).is_some(), "{push}");
+        }
+        for answer in doc["models"]["HideAnswer"].as_array().unwrap() {
+            assert!(
+                json::<HideAnswer>(&answer.to_string()).is_some(),
+                "{answer}"
+            );
+        }
     }
 }

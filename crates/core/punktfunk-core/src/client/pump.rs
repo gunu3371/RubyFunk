@@ -22,6 +22,7 @@ mod datagram_task;
 mod handshake;
 mod input_task;
 mod rx_gap;
+mod touchpad_task;
 
 /// What the control task tells the data pump, in arrival order. The pump drains the channel
 /// once per iteration.
@@ -48,8 +49,8 @@ pub(super) type CtlSend = quinn::SendStream;
 pub(super) type CtlRecv = crate::quic::v2::io::FrameReader<quinn::RecvStream>;
 
 /// The client's connection. A datagram carries its kind; this adds and strips it, so every
-/// task keeps sending and reading the datagrams it always did. Everything else is the quinn
-/// connection underneath.
+/// task sends and reads the tag-led payload alone. Everything else is the quinn connection
+/// underneath.
 #[derive(Clone)]
 pub(super) struct ClientConn {
     conn: quinn::Connection,
@@ -79,14 +80,15 @@ impl ClientConn {
         }
     }
 
-    /// The next datagram the session logic reads; a kind it takes nothing from is skipped.
+    /// The payload of the next datagram the session logic reads, sharing quinn's buffer; a kind
+    /// it takes nothing from is skipped.
     pub(super) async fn read_datagram(
         &self,
-    ) -> std::result::Result<Vec<u8>, quinn::ConnectionError> {
+    ) -> std::result::Result<impl std::ops::Deref<Target = [u8]>, quinn::ConnectionError> {
         loop {
             let b = self.conn.read_datagram().await?;
             if let Some(p) = crate::quic::v2::dgram::client_payload(&b) {
-                return Ok(p.to_vec());
+                return Ok(b.slice_ref(p));
             }
         }
     }
@@ -126,6 +128,7 @@ pub(super) async fn run_pump(mut args: WorkerArgs) {
         input_rx,
         mut mic_rx,
         mut rich_input_rx,
+        touchpad_rx,
         pad_touch_rx,
         ctrl_rx,
         ctrl_tx,
@@ -171,17 +174,26 @@ pub(super) async fn run_pump(mut args: WorkerArgs) {
     // Unchanged across a mode switch; the pump recomputes the stream-shape cap from them.
     let bit_depth = welcome.bit_depth;
     let chroma_format = welcome.chroma_format;
-    // ABR holds the probe-measured link ceiling to this. Computed here (Welcome
-    // geometry); the data pump stays codec-agnostic. PyroWave's is the host's pin,
-    // and its floor the same rule at `BPP_FLOOR`.
+    // ABR holds the probe-measured link ceiling to this. Computed here, at the picture the
+    // host encodes; the data pump stays codec-agnostic. PyroWave's is the host's pin, and its
+    // floor the same rule at `BPP_FLOOR`.
+    let (width, height) = negotiated
+        .picture
+        .unwrap_or((welcome.mode.width, welcome.mode.height));
+    let priced = crate::config::Mode {
+        width,
+        height,
+        ..welcome.mode
+    };
+    shared.anchor.lock().unwrap().priced = priced;
     let pyrowave = welcome.codec == crate::quic::CODEC_PYROWAVE;
     let stream_cap_kbps = if pyrowave {
         resolved_bitrate_kbps
     } else {
         crate::abr::stream_ceiling_kbps(
-            welcome.mode.width,
-            welcome.mode.height,
-            welcome.mode.refresh_hz,
+            priced.width,
+            priced.height,
+            priced.refresh_hz,
             welcome.codec,
             welcome.bit_depth,
             welcome.chroma_format,
@@ -189,14 +201,14 @@ pub(super) async fn run_pump(mut args: WorkerArgs) {
     };
     let pyrowave_floor_kbps = pyrowave.then(|| {
         crate::pyrowave::kbps_for(
-            &welcome.mode,
+            &priced,
             welcome.chroma_format == crate::quic::CHROMA_IDC_444,
             welcome.bit_depth,
             crate::pyrowave::BPP_FLOOR,
         )
         .min(stream_cap_kbps)
     });
-    // ABR encode-threshold unit ([`BitrateController::encode_thresholds`]). Negotiated
+    // ABR encode-threshold unit (`abr::verdict::encode_thresholds`). Negotiated
     // refresh, not the request still sitting in `shared.mode` (60-for-120 must score at 60).
     let refresh_hz = welcome.mode.refresh_hz;
     // Feedback datagrams leave on this connection from any thread that asks.
@@ -235,8 +247,8 @@ pub(super) async fn run_pump(mut args: WorkerArgs) {
     // older host reads the whole flags word as the pad index.
     let gamepad_snapshots = host_caps & crate::quic::HOST_CAP_GAMEPAD_STATE != 0;
     let pad_audio_arrivals = host_caps & crate::quic::HOST_CAP_PAD_AUDIO != 0;
-    // Key and mouse-button edges ride the control stream toward a host that reads them there,
-    // so a lost release cannot hold one down; an older host gets every event as a datagram.
+    // Key, mouse-button and text events ride the control stream toward a host that reads them
+    // there, so none is lost or reordered; an older host gets every event as a datagram.
     let reliable_edges = welcome.host_caps2 & crate::quic::HOST_CAP2_INPUT_EDGES != 0;
     tokio::spawn(input_task::run(
         conn.clone(),
@@ -292,6 +304,12 @@ pub(super) async fn run_pump(mut args: WorkerArgs) {
             let _ = rich_conn.send_datagram(d);
         }
     });
+
+    tokio::spawn(touchpad_task::run(
+        conn.clone(),
+        touchpad_rx,
+        shared.clone(),
+    ));
 
     // ABR encode signal ([`EncodeLatAcc`]): datagram task samples 0xCF; pump drains a window mean.
     let encode_lat = Arc::new(Mutex::new(super::frame_channel::EncodeLatAcc::default()));

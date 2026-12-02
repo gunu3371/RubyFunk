@@ -4,8 +4,8 @@
 // Stage-1 hands compressed samples to AVSampleBufferDisplayLayer, which decodes AND presents
 // internally with no per-frame callback — so neither decode-completion nor present can be
 // stamped, and frames can't be hand-paced. Here we drive VTDecompressionSession ourselves: the
-// output callback delivers a decoded CVPixelBuffer, we stamp decode-completion, and push it into
-// a ready ring the presenter's display link drains. See docs apple-stage2-presenter.md.
+// output callback delivers a decoded CVPixelBuffer, we stamp decode-completion and hand the frame
+// to `onDecoded`. Stage2Pipeline's header describes where it goes from there.
 
 import CoreMedia
 import CoreVideo
@@ -14,15 +14,16 @@ import VideoToolbox
 
 /// A decoded frame's pixels — which present path they take. VideoToolbox codecs deliver a
 /// biplanar `CVPixelBuffer` (NV12/P010/444v/x444); the PyroWave Metal decoder delivers three
-/// separate R8 plane textures straight off its compute pass (there is no CVPixelBuffer — the
-/// planes never leave the GPU).
+/// separate plane textures (R8, or R16 for 10-bit) straight off its compute pass (there is no
+/// CVPixelBuffer — the planes never leave the GPU).
 public enum ReadyImage: @unchecked Sendable {
-    /// 8-bit NV12 / 4:4:4 biplanar (SDR) or 10-bit P010 / x444 (HDR), Metal-compatible.
-    /// `isHDR` = the stream is BT.2020 PQ and the presenter must configure EDR output.
+    /// 8-bit NV12 / 444v or 10-bit P010 / x444 (HDR or 10-bit SDR), biplanar, Metal-compatible.
+    /// `isHDR` = the frame carries a PQ or HLG transfer, or no transfer and 10 bits
+    /// (`VideoDecoder.handleDecoded`); the presenter must configure EDR output.
     case video(CVPixelBuffer, isHDR: Bool)
     #if canImport(Metal)
-    /// PyroWave planar output (Y full-res + Cb/Cr half-res, 8-bit SDR) with its precomputed
-    /// CSC rows — presented by `MetalVideoPresenter.renderPlanar`.
+    /// PyroWave planar output (Y full-res, Cb/Cr half-res or full-res for 4:4:4; 8- or 16-bit
+    /// planes) with its precomputed CSC rows — presented by `MetalVideoPresenter.renderPlanar`.
     case planar(WaveletPlanes)
     #endif
 }
@@ -34,10 +35,9 @@ public struct ReadyFrame: @unchecked Sendable {
     public let ptsNs: UInt64
     /// Client `CLOCK_REALTIME` instant the AU left `nextAU` (`AccessUnit.pulledNs`, threaded
     /// through the decode via the frame refcon), in nanoseconds — the decode stage's start
-    /// point. (Named for its historical role; since the ABI v9 receipt split the true
-    /// reassembly receipt lives on `AccessUnit.receivedNs`, and receipt→pull is the HUD's own
-    /// client-queue term.) 0 when unknown (a caller that didn't stamp) — the decode-stage meter
-    /// then drops the sample via its sanity guard.
+    /// point. Not the reassembly receipt, which is `AccessUnit.receivedNs`. 0 when unknown (a
+    /// caller that didn't stamp) — the decode-stage meter then drops the sample via its sanity
+    /// guard.
     public let receivedNs: Int64
     /// Client `CLOCK_REALTIME` instant decode completed, in nanoseconds.
     public let decodedNs: Int64
@@ -53,33 +53,19 @@ public struct ReadyFrame: @unchecked Sendable {
     /// latency intent, which has no clock and presents on arrival. May be in the PAST: that is a
     /// late frame, and the contract is "already due ⇒ present at the next opportunity".
     public var dueMediaTime: CFTimeInterval?
-
-    /// The VideoToolbox path's buffer; nil for a PyroWave planar frame. (Kept as the accessor
-    /// the decode round-trip tests assert against.)
-    public var pixelBuffer: CVPixelBuffer? {
-        if case .video(let buffer, _) = image { return buffer }
-        return nil
-    }
-
-    /// Whether this frame presents on the HDR path. PyroWave planar frames are 8-bit SDR by
-    /// contract.
-    public var isHDR: Bool {
-        if case .video(_, let hdr) = image { return hdr }
-        return false
-    }
 }
 
-/// Per-frame context threaded through the VideoToolbox frame refcon: the AU's receipt instant (for
+/// Per-frame context threaded through the VideoToolbox frame refcon: the AU's pull instant (for
 /// the decode-stage meter) and its wire `user_flags` (for the re-anchor gate). Retained across the
 /// async decode and reclaimed exactly once — by the output callback for every frame VideoToolbox
 /// accepts, or by `decode`'s error branch for a frame `DecodeFrame` rejected outright (the callback
 /// then never fires). A tiny per-frame allocation, the price of smuggling two values (a 64-bit
 /// instant plus the flags) through the single `void*` a bit-pattern scalar can't hold.
 private final class FrameContext {
-    let receivedNs: Int64
+    let pulledNs: Int64
     let flags: UInt32
-    init(receivedNs: Int64, flags: UInt32) {
-        self.receivedNs = receivedNs
+    init(pulledNs: Int64, flags: UInt32) {
+        self.pulledNs = pulledNs
         self.flags = flags
     }
 }
@@ -87,7 +73,7 @@ private final class FrameContext {
 /// The C output callback can't capture context, so VideoToolbox hands it the refcon we set at
 /// session creation — a pointer back to the owning `VideoDecoder`. The per-frame refcon is the
 /// retained `FrameContext` set at submit; reclaim it here (balancing `passRetained`) and unpack the
-/// AU's receipt instant (for the decode stage) and wire flags (for the re-anchor gate).
+/// AU's pull instant (for the decode stage) and wire flags (for the re-anchor gate).
 private let decoderOutputCallback: VTDecompressionOutputCallback = {
     refcon, frameRefcon, status, infoFlags, imageBuffer, pts, _ in
     guard let refcon else { return }
@@ -96,14 +82,14 @@ private let decoderOutputCallback: VTDecompressionOutputCallback = {
         .takeUnretainedValue()
         .handleDecoded(
             status: status, imageBuffer: imageBuffer, pts: pts,
-            receivedNs: ctx?.receivedNs ?? 0, flags: ctx?.flags ?? 0,
+            pulledNs: ctx?.pulledNs ?? 0, flags: ctx?.flags ?? 0,
             dropped: infoFlags.contains(.frameDropped))
 }
 
-/// Owns a `VTDecompressionSession` rebuilt whenever the format description changes (every IDR /
-/// mode change, the same trigger stage-1 uses). Thread-safe: `decode` runs on the pump thread,
-/// the output callback on a VT-managed thread; the only shared mutable state is the session +
-/// format, guarded by `lock`. `@unchecked Sendable` — the lock enforces the contract.
+/// Owns a `VTDecompressionSession`, rebuilt when a new format description differs and the live
+/// session cannot accept it, or its HDR-ness flips (`decode`). Thread-safe: `decode` runs on the
+/// pump thread, the output callback on a VT-managed thread; the session, its format and the
+/// decode settings are guarded by `lock`. `@unchecked Sendable` — the lock enforces the contract.
 public final class VideoDecoder: @unchecked Sendable {
     private let lock = NSLock()
     private var session: VTDecompressionSession?
@@ -111,22 +97,22 @@ public final class VideoDecoder: @unchecked Sendable {
 
     /// Called on the VT thread for each successfully decoded frame — stamp + enqueue, don't block.
     private let onDecoded: @Sendable (ReadyFrame) -> Void
-    /// Called on the VT thread when a frame fails to decode (bad data / decoder reset) so the
-    /// pump can re-gate on the next IDR.
+    /// Called when a frame fails to decode (bad data / decoder reset): on the VT thread for an
+    /// async failure, on the pump thread when `DecodeFrame` refuses the frame outright.
     private let onDecodeError: @Sendable (OSStatus) -> Void
 
-    /// Whether the negotiated stream is full-chroma 4:4:4 (`connection.isChroma444`), set once at
-    /// session start before any decode. Selects the 4:4:4 decode pixel format (orthogonal to bit
-    /// depth / HDR). Read inside `createSessionLocked` under `lock`.
+    /// Whether the stream is full-chroma 4:4:4 (`connection.isChroma444`). Selects the 4:4:4
+    /// decode pixel format (orthogonal to bit depth / HDR). Read inside `createSessionLocked`
+    /// under `lock`.
     private var chroma444 = false
 
-    /// The negotiated codec (`connection.videoCodec`), set once at session start. Drives the
-    /// bitstream framing (H.264/HEVC NAL parsing vs AV1 OBU repack). Read under `lock`.
+    /// The stream's codec (`connection.videoCodec`). Drives the bitstream framing (H.264/HEVC NAL
+    /// parsing vs AV1 OBU repack). Read under `lock`.
     private var codec: VideoCodec = .hevc
 
-    /// The negotiated encode depth (`connection.bitDepth`), set once at session start. 10 asks
-    /// the decoder for a 10-bit buffer whether or not the stream is HDR: 10-bit SDR is Main10
-    /// under BT.709. Read inside `createSessionLocked` under `lock`.
+    /// The stream's encode depth (`connection.bitDepth`). 10 asks the decoder for a 10-bit buffer
+    /// whether or not the stream is HDR: 10-bit SDR is Main10 under BT.709. Read inside
+    /// `createSessionLocked` under `lock`.
     private var bitDepth: UInt8 = 8
 
     /// Where the core assembles the AUs, for samples over the AU itself. PUMP THREAD, which is
@@ -143,26 +129,25 @@ public final class VideoDecoder: @unchecked Sendable {
 
     deinit { teardown() }
 
-    /// Select the chroma subsampling of the decode output (4:2:0 vs full-chroma 4:4:4). Call once at
-    /// session start, before decoding, from `connection.isChroma444`. Takes effect on the next
-    /// session (re)build. Thread-safe.
+    /// Select the chroma subsampling of the decode output (4:2:0 vs full-chroma 4:4:4) from
+    /// `connection.isChroma444`, at session start and on each new-format AU. Takes effect on the
+    /// next session (re)build. Thread-safe.
     public func setChroma444(_ on: Bool) {
         lock.lock()
         chroma444 = on
         lock.unlock()
     }
 
-    /// Select the negotiated codec (H.264 / HEVC / AV1). Call once at session start, before
-    /// decoding, from `connection.videoCodec`. Thread-safe.
+    /// Select the codec (H.264 / HEVC / AV1) from `connection.videoCodec`, at session start and on
+    /// each new-format AU. Thread-safe.
     public func setCodec(_ c: VideoCodec) {
         lock.lock()
         codec = c
         lock.unlock()
     }
 
-    /// Select the decode bit depth from the session's negotiated depth (`connection.bitDepth`,
-    /// 8 or 10). Call once at session start, before decoding. Takes effect on the next session
-    /// (re)build. Thread-safe.
+    /// Select the decode bit depth from `connection.bitDepth` (8 or 10), at session start and on
+    /// each new-format AU. Takes effect on the next session (re)build. Thread-safe.
     public func setBitDepth(_ bits: UInt8) {
         lock.lock()
         bitDepth = bits
@@ -200,13 +185,11 @@ public final class VideoDecoder: @unchecked Sendable {
               let sample = codec.sampleBuffer(au: au, format: newFormat, in: accessUnitMemory)
         else { lock.unlock(); return false }
         var infoOut = VTDecodeInfoFlags()
-        // The AU's receipt instant + wire flags ride through as a retained context; the output
-        // callback reclaims it. Retain immediately before submit so no early return can leak it.
-        // The decode stage starts at the PULL (the AU leaving nextAU), not the reassembly
-        // receipt: both consumers — the decode-stage meter and the ABR decode signal — are
-        // specified from the pull, and the receipt→pull wait is the HUD's separate client-queue
+        // The AU's pull instant + wire flags ride through as a retained context, which the output
+        // callback reclaims; retained immediately before submit so no early return can leak it.
+        // The decode stage starts at the pull: the receipt→pull wait is the HUD's client-queue
         // term (see AccessUnit.pulledNs).
-        let ctx = FrameContext(receivedNs: au.pulledNs, flags: au.flags)
+        let ctx = FrameContext(pulledNs: au.pulledNs, flags: au.flags)
         let refcon = Unmanaged.passRetained(ctx).toOpaque()
         let status = VTDecompressionSessionDecodeFrame(
             session,
@@ -250,10 +233,11 @@ public final class VideoDecoder: @unchecked Sendable {
 
     /// True when `newFormat` carries a PQ (SMPTE ST 2084) or HLG transfer function — i.e. the host
     /// is sending HDR (BT.2020). VideoToolbox populates the transfer-function extension from the
-    /// HEVC VUI, so this picks the decode bit depth (10-bit P010/x444 vs 8-bit NV12/444v) from the
-    /// stream — and can flip mid-session (a game entering HDR re-inits the host encoder). The
-    /// presenter follows the decoded frame's resulting `isHDR`, not the Welcome's latched flag
-    /// (`render` reconciles the layer per frame via the idempotent `configure(hdr:)`).
+    /// HEVC VUI, so this (with `bitDepth`) picks the decode bit depth (10-bit P010/x444 vs 8-bit
+    /// NV12/444v) from the stream — and can flip mid-session (a game entering HDR re-inits the
+    /// host encoder). The presenter follows the decoded frame's resulting `isHDR`, not the
+    /// Welcome's latched flag (`render` reconciles the layer per frame via the idempotent
+    /// `configure(hdr:)`).
     static func isHDRFormat(_ format: CMVideoFormatDescription) -> Bool {
         guard
             let tf = CMFormatDescriptionGetExtension(
@@ -342,38 +326,32 @@ public final class VideoDecoder: @unchecked Sendable {
         return true
     }
 
-    /// VT thread. Stamp decode-completion and enqueue, or report the error. `receivedNs` is the
-    /// AU's receipt instant and `flags` its wire `user_flags`, both threaded through the frame refcon
-    /// (0 = unknown).
+    /// VT thread. Stamp decode-completion and enqueue, or report the error. `pulledNs` is the AU's
+    /// pull instant and `flags` its wire `user_flags`, both threaded through the frame refcon
+    /// (0 = unknown). `ReadyFrame.receivedNs` carries the pull instant on.
     fileprivate func handleDecoded(
-        status: OSStatus, imageBuffer: CVImageBuffer?, pts: CMTime, receivedNs: Int64,
+        status: OSStatus, imageBuffer: CVImageBuffer?, pts: CMTime, pulledNs: Int64,
         flags: UInt32, dropped: Bool
     ) {
         guard status == noErr, let imageBuffer else {
             // A frame VideoToolbox chose to DROP under load reports success with no image and the
-            // dropped flag. Reporting it as a decode error armed the display freeze and asked the
-            // host for keyframes, which is the opposite of what an overloaded decoder needs.
+            // dropped flag. Reporting it as a decode error would arm the display freeze and ask
+            // the host for keyframes, the opposite of what an overloaded decoder needs.
             if dropped, status == noErr { return }
             onDecodeError(status)
             return
         }
         let decodedNs = realtimeNowNs()
-        // pts was stamped at timescale 1e9 (AnnexB.sampleBuffer); normalize defensively.
+        // pts was stamped at timescale 1e9 (SamplePack.wrap); normalize defensively.
         let p = CMTimeConvertScale(pts, timescale: 1_000_000_000, method: .default)
         let ptsNs = p.value > 0 ? UInt64(p.value) : 0
         // HDR is the transfer function, never the depth: 10-bit SDR decodes to P010 too, and
         // calling that HDR paints the layer PQ and blows the picture out. A buffer carrying no
-        // transfer attachment falls back to depth, as this did before.
-        let fmt = CVPixelBufferGetPixelFormatType(imageBuffer)
-        let tenBitBuffer =
-            fmt == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
-            || fmt == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange
-            || fmt == kCVPixelFormatType_444YpCbCr10BiPlanarVideoRange
-            || fmt == kCVPixelFormatType_444YpCbCr10BiPlanarFullRange
-        let isHDR = Self.transferIsHDR(imageBuffer) ?? tenBitBuffer
+        // transfer attachment falls back to its depth.
+        let isHDR = Self.transferIsHDR(imageBuffer) ?? MetalVideoPresenter.tenBitBuffer(imageBuffer)
         onDecoded(
             ReadyFrame(
-                ptsNs: ptsNs, receivedNs: receivedNs, decodedNs: decodedNs,
+                ptsNs: ptsNs, receivedNs: pulledNs, decodedNs: decodedNs,
                 image: .video(imageBuffer, isHDR: isHDR), flags: flags))
     }
 }

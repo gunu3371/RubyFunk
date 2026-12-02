@@ -23,10 +23,11 @@ pub(super) struct HandshakeOut {
     pub(super) landed_at: (String, u16),
 }
 
-/// What one dial came to: a session, or the host's word that it runs elsewhere on the box.
+/// What one dial came to: a session, or the host's word that it runs elsewhere on the box,
+/// with the task that drains the redirecting connection's close.
 enum Dialed {
     Session(Box<HandshakeOut>),
-    Redirected(Redirect),
+    Redirected(Redirect, tokio::task::JoinHandle<()>),
 }
 
 /// The handshake's end: a session, or the host's `Redirect`.
@@ -48,8 +49,13 @@ pub(super) async fn connect_and_handshake(
     loop {
         match dial(args, &host, port, pin, deadline, unlock.take()).await? {
             Dialed::Session(out) => return Ok(*out),
-            Dialed::Redirected(to) => {
-                follow(&mut redirected, (&mut host, &mut port, &mut pin), &to)?
+            // A redirect refused at once ends the connect before any await: wait out the
+            // drain, or the runtime's drop takes the close with it.
+            Dialed::Redirected(to, drain) => {
+                if let Err(e) = follow(&mut redirected, (&mut host, &mut port, &mut pin), &to) {
+                    let _ = drain.await;
+                    return Err(e);
+                }
             }
         }
     }
@@ -58,7 +64,8 @@ pub(super) async fn connect_and_handshake(
 /// What this client offers. A format epoch is the embedder's promise to rebuild its decoder,
 /// screens its promise to show more than one picture, asked for at Hello or later, studio
 /// range its report that the display mishandles full range, and a profile unlock its promise
-/// to prompt, so core offers each only when the embedder made it.
+/// to prompt, so core offers each only when the embedder made it. PCM parts need no promise:
+/// the datagram task joins them before any embedder sees a packet.
 fn client_features(p: &ConnectParams) -> crate::quic::v2::features::FeatureSet {
     use crate::quic::v2::registry;
     let mut set = crate::quic::v2::features::FeatureSet::default()
@@ -66,7 +73,14 @@ fn client_features(p: &ConnectParams) -> crate::quic::v2::features::FeatureSet {
         .with(registry::FEATURE_PAD_WRITES)
         .with(registry::FEATURE_PROFILES)
         .with(registry::FEATURE_CLEAR_PLACEMENT)
-        .with(registry::FEATURE_SCROLL_AXIS_UNITS);
+        .with(registry::FEATURE_SCROLL_AXIS_UNITS)
+        .with(registry::FEATURE_PCM_PARTS);
+    // Triage switch: `PUNKTFUNK_TOUCHPAD=0` keeps the whole touchpad plane off.
+    if crate::env_on("PUNKTFUNK_TOUCHPAD") != Some(false) {
+        set = set
+            .with(registry::FEATURE_TOUCHPAD)
+            .with(registry::FEATURE_TOUCHPAD_TAPS);
+    }
     if p.rebuilds_decoder {
         set = set.with(registry::FEATURE_FORMAT_EPOCH);
     }
@@ -145,7 +159,8 @@ async fn dial(
         pin,
         identity,
         &[crate::quic::v2::registry::ALPN],
-        Some(remote.ip()),
+        remote.ip(),
+        true,
     );
     let (ep, media) = r.map_err(io_err)?;
     // Retry silence across the connect budget. One quinn dial dies after the ~8 s idle
@@ -204,7 +219,17 @@ async fn dial(
     // The host streams as soon as it has `Start`, so its address is whitelisted for media
     // before the handshake. Later is the opening IDR.
     media.set_host(conn.remote_address());
-    let _ = args.shared.reconnect.set(Box::new(media.reconnector()));
+    // Weak: the session's state holds the reconnector, which holds the socket's stats, which
+    // hold this nudge. A strong reference back would keep all three alive.
+    let session = Arc::downgrade(&args.shared);
+    let reconnect = media.reconnector(move || {
+        if let Some(shared) = session.upgrade() {
+            let fb = shared.feedback.lock().unwrap().again();
+            shared.send_feedback(&fb);
+        }
+    });
+    *args.shared.reconnect.lock().unwrap() = Some(Box::new(reconnect));
+    *args.shared.pump_wake.lock().unwrap() = Some(Box::new(media.waker()));
     // Inner future so a failure can read `conn.close_reason()`: a typed application
     // close is `Rejected`, not the generic transport error the failed read produces.
     let handshake = async {
@@ -252,18 +277,19 @@ async fn dial(
                 // Unconditional: receive buffers are `MAX_DATAGRAM_BYTES`, so every
                 // embedder accepts a mid-session shard grow (design/shard-payload-reneg.md).
                 max_shard_payload: crate::config::max_shard_payload() as u16,
-                // Asked-for format. Legacy 48 kHz / 16-bit omits both fields (Hello stays
-                // pre-hi-res). Non-legacy travels with CLIENT_CAP_AUDIO_HIRES — the bit
-                // is the opt-in, these are its parameters.
+                // Asked-for format; `0` reads back as `SAMPLE_RATE_HZ` / `BITS_16`. Non-zero
+                // travels with CLIENT_CAP_AUDIO_HIRES — the bit is the opt-in, these are
+                // its parameters.
                 audio_rate_hz: p.audio_rate_hz,
                 audio_bits: p.audio_bits,
-                // The coupling asked for; `0` (legacy) keeps the Hello byte-identical.
+                // The coupling asked for; `0` is the legacy coupling.
                 audio_layout: p.audio_layout.wire(),
                 // How this client fills its view; a host framing for another device reframes to it.
                 video_fit: p.video_fit.wire(),
                 audio_bitstreams: p.audio_bitstreams,
             },
             client_label: Some(super::super::client_label()),
+            platform: Some(crate::quic::PLATFORM.into()),
             // Core decides the ABR byte for every embedder: the controller that reads the ack's
             // reason is this crate's, so no client app can leave it clear and make one host
             // answer two ways.
@@ -286,6 +312,9 @@ async fn dial(
             profile: p.profile.clone(),
             access_only: false,
             screens: p.screens.clone(),
+            view: p.view,
+            screen_wish: p.screen_wish.clone(),
+            display_mm: p.display_mm,
         };
         v2io::send(&mut send, &hello).await?;
         if let Some(unlock) = unlock {
@@ -407,7 +436,11 @@ async fn dial(
                 clock_offset_ns,
                 clock_rtt_ns,
                 profile: server.profile.clone(),
+                screen: server.screen.clone(),
+                role: server.role,
                 scroll_axis_units: server.features.has(registry::FEATURE_SCROLL_AXIS_UNITS),
+                features: server.features,
+                picture: server.picture,
             },
         ))))
     };
@@ -440,12 +473,15 @@ async fn dial(
                 landed_at: (host.to_string(), port),
             })))
         }
-        // Nothing of this connection carries over; the next dial is a fresh handshake.
+        // Nothing of this connection carries over; the next dial is a fresh handshake. A task
+        // holds the old endpoint while its close drains, so the next dial does not wait on it.
         Ok(Step::Redirected(to)) => {
             conn.close(crate::quic::QUIT_CLOSE_CODE.into(), b"redirected");
-            let _ =
-                tokio::time::timeout(std::time::Duration::from_millis(300), ep.wait_idle()).await;
-            Ok(Dialed::Redirected(to))
+            let drain = tokio::spawn(async move {
+                let _ = tokio::time::timeout(std::time::Duration::from_millis(300), ep.wait_idle())
+                    .await;
+            });
+            Ok(Dialed::Redirected(to, drain))
         }
         Err(e) => {
             // Typed close can land after the stream error (reset/FIN vs CONNECTION_CLOSE).
@@ -520,6 +556,7 @@ mod tests {
             width: 1920,
             height: 1080,
             refresh_hz: 60,
+            refresh_mhz: 0,
         };
         let mut p = ConnectParams::new("couch-pc", 9777, mode, Duration::from_secs(1));
         assert!(!client_features(&p).has(FEATURE_SCREENS));
@@ -544,6 +581,7 @@ mod tests {
             width: 1920,
             height: 1080,
             refresh_hz: 60,
+            refresh_mhz: 0,
         };
         let mut p = ConnectParams::new("couch-pc", 9777, mode, Duration::from_secs(1));
         assert!(!client_features(&p).has(FEATURE_PROFILE_UNLOCK));
@@ -556,6 +594,7 @@ mod tests {
             width: 1280,
             height: 720,
             refresh_hz: 60,
+            refresh_mhz: 0,
         }
     }
 
@@ -565,12 +604,16 @@ mod tests {
         ProfileUnlock::new(UNLOCK_PASSWORD, secret, false, ENROLL_NONE, vec![]).unwrap()
     }
 
-    /// Two loopback hosts of one box and its pin: one identity, so the door's pin holds at the
-    /// seat.
     fn one_box() -> ([quinn::Endpoint; 2], [u8; 32]) {
+        one_box_on(std::net::Ipv4Addr::LOCALHOST.into())
+    }
+
+    /// Two hosts of one box on `ip`, and its pin: one identity, so the door's pin holds at the
+    /// seat.
+    fn one_box_on(ip: std::net::IpAddr) -> ([quinn::Endpoint; 2], [u8; 32]) {
         let (cert, key) = endpoint::generate_identity().unwrap();
         let host = || {
-            let addr = "127.0.0.1:0".parse().unwrap();
+            let addr = (ip, 0).into();
             let alpns = [crate::quic::v2::registry::ALPN];
             endpoint::server_shared(addr, &cert, &key, Duration::from_secs(10), &alpns)
                 .unwrap()
@@ -709,6 +752,53 @@ mod tests {
         );
     }
 
+    /// A connect to an IPv6 host reaches its `ClientHello` from an IPv6 address.
+    #[test]
+    fn a_connect_reaches_an_ipv6_host() {
+        let Some(v6) = crate::quic::test_util::loopback_v6("a_connect_reaches_an_ipv6_host") else {
+            return;
+        };
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let _in_rt = rt.enter();
+        let ([door, _], pin) = one_box_on(v6);
+        let port = door.local_addr().unwrap().port();
+        let door_side = rt.spawn(async move {
+            let (conn, _tx, _r, _h) = hello(&door).await;
+            let from = conn.remote_address();
+            conn.close(0u32.into(), b"");
+            from
+        });
+        let params = ConnectParams {
+            pin: Some(pin),
+            ..ConnectParams::new("::1", port, mode(), Duration::from_secs(5))
+        };
+        let _ = crate::client::NativeClient::connect(params);
+        let from = rt.block_on(tokio::time::timeout(Duration::from_secs(5), door_side));
+        assert!(from.unwrap().unwrap().is_ipv6());
+    }
+
+    /// The dial's picture size reaches the host's `ClientHello`.
+    #[test]
+    fn a_dial_carries_its_display_size() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let _in_rt = rt.enter();
+        let ([door, _], pin) = one_box();
+        let port = door.local_addr().unwrap().port();
+        let door_side = rt.spawn(async move {
+            let (conn, _tx, _r, h) = hello(&door).await;
+            conn.close(0u32.into(), b"");
+            h.display_mm
+        });
+        let params = ConnectParams {
+            pin: Some(pin),
+            display_mm: Some((600, 340)),
+            ..ConnectParams::new("127.0.0.1", port, mode(), Duration::from_secs(5))
+        };
+        let _ = crate::client::NativeClient::connect(params);
+        let got = rt.block_on(tokio::time::timeout(Duration::from_secs(5), door_side));
+        assert_eq!(got.unwrap().unwrap(), Some((600, 340)));
+    }
+
     /// Studio range is asked for only on the embedder's report, SDR and HDR each on its own.
     #[test]
     fn studio_range_is_asked_on_the_report() {
@@ -717,6 +807,7 @@ mod tests {
             width: 1920,
             height: 1080,
             refresh_hz: 60,
+            refresh_mhz: 0,
         };
         let mut p = ConnectParams::new("couch-pc", 9777, mode, Duration::from_secs(1));
         assert!(!client_features(&p).has(FEATURE_STUDIO_RANGE));

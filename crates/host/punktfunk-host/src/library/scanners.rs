@@ -11,6 +11,7 @@
 //! here. Pin: [`list_scanners`], [`set_scanner_enabled`].
 
 use super::*;
+use pf_seats::steam::shortcuts;
 
 /// One game source and its enable state — the console toggle row.
 #[derive(Clone, Debug, Serialize, ToSchema)]
@@ -31,6 +32,21 @@ pub struct ScannerInfo {
     /// Titles this source currently contributes. `None` on `Builtin` (counting would walk launcher files).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub entries: Option<usize>,
+    /// With a profile in view (`as`), who turned the source off. Only the box turns on what the
+    /// box turned off.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(required = false)]
+    pub off_by: Option<Layer>,
+}
+
+/// Whose file a value came from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, ToSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum Layer {
+    /// The box's library, which every profile sees.
+    Box,
+    /// The profile in view's own layer.
+    Profile,
 }
 
 /// Origin of a [`ScannerInfo`]. This host emits only `Plugin`.
@@ -55,22 +71,69 @@ const STORE_LABELS: &[(&str, &str)] = &[
 ];
 
 /// Providers whose titles belong to one Windows account. A seat host reading the box's library
-/// leaves them out: they are the owner's. Manifests that mark a per-account source replace this
-/// list (`windows-seat-trust-model.md` L1.1).
+/// leaves them out: they are the owner's. TODO: replace this list with the manifest's own mark,
+/// `PluginManifest::per_account` (`windows-seat-trust-model.md` L1.1).
 const PER_ACCOUNT_PROVIDERS: &[&str] = &["playnite", "windows-games", "amazon", "itch", "hydra"];
 
-/// Whether this host leaves `provider`'s titles out of every surface.
-fn left_out_here(provider: &str) -> bool {
-    PER_ACCOUNT_PROVIDERS.contains(&provider) && pf_paths::seat::box_library_dir().is_some()
+/// Whether a host that plays as `reach` leaves `provider`'s titles out of every surface.
+fn left_out(provider: &str, reach: Reach) -> bool {
+    PER_ACCOUNT_PROVIDERS.contains(&provider) && reach.own_host
 }
 
-/// Whether `e` is out of every library surface: its source is switched off (`off` from
-/// [`disabled_scanners`]), its provider's titles are one account's and this host is a seat, or
-/// this is a Linux seat and `e` doesn't play there.
-pub(crate) fn source_off(e: &CustomEntry, off: &HashSet<String>) -> bool {
-    source_id_for(e).is_some_and(|src| off.contains(src))
-        || e.provider.as_deref().is_some_and(left_out_here)
-        || (!plays_on_a_seat(e) && linux_seat())
+/// What [`source_off`] reads once per listing of a view: the sources switched off there, how its
+/// host plays, and on a seat the Steam shortcuts the seat service put into that seat's Steam.
+pub(crate) struct Gate {
+    off: HashSet<String>,
+    reach: Reach,
+    shared: Option<std::collections::BTreeSet<u32>>,
+}
+
+impl Gate {
+    pub(crate) fn of(view: &View) -> Self {
+        let shared = view.reach.seat.map(|seat| {
+            let file = pf_paths::seat::library_dir().join(shortcuts::SEAT_FILE);
+            let file = std::fs::read(file).unwrap_or_default();
+            shortcuts::shared_with(&file, &format!("{seat:032x}"))
+        });
+        Self {
+            off: disabled_scanners(view),
+            reach: view.reach,
+            shared,
+        }
+    }
+
+    /// Whether `e` is a Steam shortcut this seat's Steam doesn't have.
+    fn unshared(&self, e: &CustomEntry) -> bool {
+        let shared = self.shared.as_ref();
+        shared.is_some_and(|shared| shortcut(e).is_some_and(|id| !shared.contains(&id)))
+    }
+}
+
+/// Whether `e` is out of every library surface in a view that `gate` reads: its source is
+/// switched off, its provider's titles are one account's and the host is a seat, the host is a
+/// Linux seat and `e` doesn't play there, `e` is a shortcut the seat's Steam doesn't have, or `e`
+/// starts the operator's own command and the host is on a person's own account.
+pub(crate) fn source_off(e: &CustomEntry, gate: &Gate) -> bool {
+    source_id_for(e).is_some_and(|src| gate.off.contains(src))
+        || e.provider
+            .as_deref()
+            .is_some_and(|p| left_out(p, gate.reach))
+        || (!plays_on_a_seat(e) && gate.reach.linux_seat)
+        || gate.unshared(e)
+        || (starts_a_box_command(e) && gate.reach.own_account)
+}
+
+/// The appid of the Steam shortcut `e` starts, `None` for any other title.
+fn shortcut(e: &CustomEntry) -> Option<u32> {
+    let launch = e.launch.as_ref().filter(|l| l.kind == "steam_appid")?;
+    shortcuts::appid_of_game_id(launch.value.parse().ok()?)
+}
+
+/// Whether `e`'s launch is a program the operator wrote into the box's library, which must not
+/// run as a person on their own account ([`crate::hooks::own_account_refusal`]). A kind the host
+/// builds the command for itself names a title, not a program.
+fn starts_a_box_command(e: &CustomEntry) -> bool {
+    super::custom::privileged_field(e.launch.as_ref(), &[]).is_some()
 }
 
 /// A Linux seat reading the box's library: it plays as its own user, and has no plugins. The door
@@ -81,13 +144,13 @@ pub(crate) fn linux_seat() -> bool {
         && pf_paths::seat::box_library_dir().is_some()
 }
 
-/// Whether a Linux seat can play `e`: its own Steam sees the owner's libraries, and hermir finds
-/// the seat's own copy of an emulator. A Steam app id fits 32 bits; a non-Steam shortcut's id is
-/// wider and lives in the owner's Steam alone, as does every title another launcher starts from
-/// the owner's home. An `exec` title needs its plugin's manifest, which the owner's host holds.
+/// Whether a Linux seat can play `e`: its own Steam sees the owner's libraries and gets the
+/// owner's shortcuts ([`Gate`] keeps those it has), and hermir finds the seat's own copy of an
+/// emulator. Every title another launcher starts from the owner's home stays the owner's. An
+/// `exec` title needs its plugin's manifest, which the owner's host holds.
 fn plays_on_a_seat(e: &CustomEntry) -> bool {
     e.launch.as_ref().is_some_and(|l| match l.kind.as_str() {
-        "steam_appid" => l.value.parse::<u32>().is_ok(),
+        "steam_appid" => l.value.parse::<u32>().is_ok() || shortcut(e).is_some(),
         "steam_ui" | "emulator" => true,
         _ => false,
     })
@@ -100,34 +163,50 @@ struct ScannerSettings {
     disabled: Vec<String>,
 }
 
-fn settings_path() -> PathBuf {
-    // Beside library.json (see `custom_path` for the rationale).
-    pf_paths::seat::library_dir().join("library-scanners.json")
-}
+/// In the folder `View::path` picks for the view's layer.
+const FILE: &str = "library-scanners.json";
 
 /// Absent or malformed file → all on (warn, do not fail the library read).
-fn load_settings() -> ScannerSettings {
-    read_json_or_default(&settings_path())
+fn load_settings(view: &View) -> ScannerSettings {
+    read_json_or_default(&view.path(FILE))
 }
 
-/// Disabled source ids. [`all_games`] filters each entry on this set.
-pub(crate) fn disabled_scanners() -> HashSet<String> {
-    load_settings().disabled.into_iter().collect()
+/// The source ids the box turned off, and those the profile in view turned off itself.
+fn disabled_layers(view: &View) -> (HashSet<String>, HashSet<String>) {
+    let ids = |s: ScannerSettings| s.disabled.into_iter().collect::<HashSet<_>>();
+    let own = view
+        .own_file(FILE)
+        .map(|path| ids(read_json_or_default(&path)));
+    (
+        ids(load_settings(&View::default())),
+        own.unwrap_or_default(),
+    )
 }
 
-/// Every source on this host with its enable state: claimed stores, then
+/// Source ids switched off in `view`, by the box or the profile. [`all_games`] filters each
+/// entry on this set.
+pub(crate) fn disabled_scanners(view: &View) -> HashSet<String> {
+    let (by_box, by_profile) = disabled_layers(view);
+    by_box.into_iter().chain(by_profile).collect()
+}
+
+/// Every source in `view` with its enable state: claimed stores, then
 /// providers that have entries but never claimed a store (rom-manager, playnite), then
 /// plugins with nothing published yet whose folder requests wait for the operator — the
 /// source line is where those requests are shown. Sorted by id for the console. A seat lists no
-/// per-account source, and a Linux seat only those with a title it plays.
-pub fn list_scanners() -> Vec<ScannerInfo> {
-    let off = disabled_scanners();
+/// per-account source, a Linux seat only those with a title it plays, and no seat a shortcut its
+/// Steam doesn't have.
+pub fn list_scanners(view: &View) -> Vec<ScannerInfo> {
+    let (by_box, by_profile) = disabled_layers(view);
     let claims = crate::library::claimed_stores();
-    let mut entries = crate::library::load_custom();
-    let seat = linux_seat();
-    if seat {
-        entries.retain(plays_on_a_seat);
-    }
+    let catalog = crate::library::catalog();
+    let seat = view.reach.linux_seat;
+    let gate = Gate::of(view);
+    let entries: Vec<&CustomEntry> = catalog
+        .entries
+        .iter()
+        .filter(|e| (!seat || plays_on_a_seat(e)) && !gate.unshared(e))
+        .collect();
 
     let mut plugin_ids: Vec<(String, String)> = claims
         .iter()
@@ -141,13 +220,21 @@ pub fn list_scanners() -> Vec<ScannerInfo> {
             plugin_ids.push((provider.to_string(), provider.to_string()));
         }
     }
-    let access = crate::plugins::access::AccessStore::open(pf_paths::seat::library_dir());
-    for s in access.snapshot().unwrap_or_default() {
+    // Each plugin's requests are in the grants file where it lives: a seat's own, or the box's.
+    let open = crate::plugins::access::AccessStore::open;
+    let snapshot = |dir| open(dir).snapshot().unwrap_or_default();
+    let mut asked = snapshot(pf_paths::seat::library_dir());
+    asked.retain(|s| !crate::plugins::manifest::seat_owns(&s.plugin));
+    if crate::library::keeps_provider_rows() {
+        let own = snapshot(pf_paths::config_dir()).into_iter();
+        asked.extend(own.filter(|s| crate::plugins::manifest::seat_owns(&s.plugin)));
+    }
+    for s in asked {
         if !s.pending.is_empty() && !plugin_ids.iter().any(|(_, p)| *p == s.plugin) {
             plugin_ids.push((s.plugin.clone(), s.plugin));
         }
     }
-    plugin_ids.retain(|(_, provider)| !left_out_here(provider));
+    plugin_ids.retain(|(_, provider)| !left_out(provider, view.reach));
     if seat {
         plugin_ids.retain(|(id, _)| {
             entries
@@ -165,19 +252,26 @@ pub fn list_scanners() -> Vec<ScannerInfo> {
                 .iter()
                 .filter(|e| crate::library::source_id_for(e) == Some(id.as_str()))
                 .count();
+            let off_by = match (by_box.contains(&id), by_profile.contains(&id)) {
+                (true, _) => Some(Layer::Box),
+                (false, true) => Some(Layer::Profile),
+                (false, false) => None,
+            };
             ScannerInfo {
                 label: store_label(&id),
-                enabled: !off.contains(&id),
+                enabled: off_by.is_none(),
                 origin: SourceOrigin::Plugin,
                 provider: Some(provider),
                 entries: Some(count),
+                off_by: off_by.filter(|_| view.layer().is_some()),
                 id,
             }
         })
         .collect()
 }
 
-fn store_label(id: &str) -> String {
+/// The console's label for source `id`: a former built-in store's name, else the id.
+pub(crate) fn store_label(id: &str) -> String {
     STORE_LABELS
         .iter()
         .find(|(sid, _)| *sid == id)
@@ -185,34 +279,43 @@ fn store_label(id: &str) -> String {
         .unwrap_or_else(|| id.to_string())
 }
 
-/// True if `id` is a claimed store or a provider with entries. Unknown or never-reconciled → 404.
-fn is_known_source(id: &str) -> bool {
-    list_scanners().iter().any(|s| s.id == id)
-}
-
-/// Enable or disable one source. `None` → mgmt maps to 404. Persists and emits
-/// `library.changed` only when the state actually changed (repeated PUT is a no-op).
-pub fn set_scanner_enabled(id: &str, enabled: bool) -> Result<Option<Vec<ScannerInfo>>> {
-    if !is_known_source(id) {
+/// Enable or disable one source in `view`'s layer. `None` (unknown or never reconciled) → mgmt
+/// maps to 404. Persists and emits `library.changed` only when the layer's state changed
+/// (repeated PUT is a no-op). A profile's `enabled` clears only its own switch. Load-edit-save
+/// runs under one lock, and a file that does not parse is refused rather than replaced.
+pub fn set_scanner_enabled(
+    view: &View,
+    id: &str,
+    enabled: bool,
+) -> Result<Option<Vec<ScannerInfo>>> {
+    if !list_scanners(view).iter().any(|s| s.id == id) {
         return Ok(None);
     }
-    let mut settings = load_settings();
-    let was_disabled = settings.disabled.iter().any(|d| d == id);
-    if enabled != was_disabled {
-        return Ok(Some(list_scanners()));
+    let changed = {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _serial = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut settings: ScannerSettings = read_json_for_write(&view.path(FILE))?;
+        let was_disabled = settings.disabled.iter().any(|d| d == id);
+        if enabled != was_disabled {
+            false
+        } else {
+            if enabled {
+                settings.disabled.retain(|d| d != id);
+            } else {
+                settings.disabled.push(id.to_string());
+                settings.disabled.sort();
+                settings.disabled.dedup();
+            }
+            save_json(&view.path(FILE), &serde_json::to_string_pretty(&settings)?)?;
+            true
+        }
+    };
+    if changed {
+        crate::events::emit(crate::events::EventKind::LibraryChanged {
+            source: id.to_string(),
+        });
     }
-    if enabled {
-        settings.disabled.retain(|d| d != id);
-    } else {
-        settings.disabled.push(id.to_string());
-        settings.disabled.sort();
-        settings.disabled.dedup();
-    }
-    save_json(&settings_path(), &serde_json::to_string_pretty(&settings)?)?;
-    crate::events::emit(crate::events::EventKind::LibraryChanged {
-        source: id.to_string(),
-    });
-    Ok(Some(list_scanners()))
+    Ok(Some(list_scanners(view)))
 }
 
 #[cfg(test)]
@@ -231,9 +334,10 @@ mod tests {
         assert_eq!(store_label(""), "");
     }
 
-    /// A Linux seat plays what it can start as its own user: a Steam app, the Steam client's
-    /// tiles and a catalog emulator, never a shortcut's 64-bit id, another launcher's title or a
-    /// template only its plugin's manifest spells out.
+    /// A Linux seat plays what it can start as its own user: a Steam app, a Steam shortcut (the
+    /// gate then asks whether its Steam has it), the Steam client's tiles and a catalog emulator,
+    /// never another 64-bit id, another launcher's title or a template only its plugin's manifest
+    /// spells out.
     #[test]
     fn a_linux_seat_plays_only_what_it_can_start_itself() {
         let entry = |launch: serde_json::Value| -> CustomEntry {
@@ -244,6 +348,7 @@ mod tests {
             plays_on_a_seat(&entry(serde_json::json!({"kind": kind, "value": value})))
         };
         assert!(plays("steam_appid", "570"));
+        assert!(plays("steam_appid", "12041538347399643136"));
         assert!(plays("steam_ui", "bigpicture"));
         assert!(plays("emulator", "dolphin"));
         assert!(!plays("steam_appid", "11111111111111111111"));
@@ -251,6 +356,26 @@ mod tests {
         assert!(!plays("command", "dolphin-emu"));
         assert!(!plays("exec", "custom"));
         assert!(!plays_on_a_seat(&entry(serde_json::Value::Null)));
+    }
+
+    /// A person's own account starts no program the operator wrote into the box's library; a
+    /// title the host builds the command for stays.
+    #[test]
+    fn only_a_command_tile_is_the_box_s_program() {
+        let entry = |launch: serde_json::Value| -> CustomEntry {
+            serde_json::from_value(serde_json::json!({"id": "r", "title": "T", "launch": launch}))
+                .unwrap()
+        };
+        let box_command = |kind: &str, value: &str| {
+            starts_a_box_command(&entry(serde_json::json!({"kind": kind, "value": value})))
+        };
+        assert!(box_command("command", "rsync ~/Games nas:/backup"));
+        assert!(box_command("a-kind-nobody-listed", "x"));
+        assert!(!box_command("steam_appid", "570"));
+        assert!(!box_command("steam_ui", "bigpicture"));
+        assert!(!box_command("emulator", "dolphin"));
+        assert!(!box_command("heroic", "legendary:Fortnite"));
+        assert!(!starts_a_box_command(&entry(serde_json::Value::Null)));
     }
 
     #[test]

@@ -12,6 +12,7 @@ export const PLANE_SETTINGS = [
 	"webtransport_origins",
 	"gamestream_encrypt",
 	"clipboard",
+	"ipv6",
 ] as const;
 
 /** Whether a host-settings patch changes a plane setting. */
@@ -19,7 +20,7 @@ export const touchesPlane = (patch: object): boolean =>
 	PLANE_SETTINGS.some((id) => id in patch);
 
 /** `GRANT_ALL` in `punktfunk-core` `quic/access.rs`; an absent stored mask means it. */
-const GRANT_ALL = 0xff;
+const GRANT_ALL = 0x1ff;
 
 /** A paired device's access as the host stores it. */
 export interface StoredAccess {

@@ -2,15 +2,15 @@
 //!
 //! [`crate::collate`] groups the shelf's list. OK on a tile pushes a `LibraryScreen` with
 //! the group as its filter rather than a filtered copy, so the art pump, fetch, and shared
-//! model never learn a collection exists. Tile metrics match the home's host tile.
+//! model never learn a collection exists. A tile is as wide as the home's host tile.
 
-use crate::collate::{collate, worth_browsing, GroupBy, GroupKey, SortKey};
+use crate::collate::{regroup, GroupBy, GroupKey};
 use crate::library::{initials, LibraryGame};
 use crate::theme::{art_sampling, fill, stroke, Fonts, Frame, PanelStroke, W};
 use skia_safe::{Canvas, Color4f, Image, Matrix, Point, RRect, Rect, TileMode};
 use std::collections::HashMap;
 
-// Same numbers as home.rs — a collection tile is a host tile.
+// Same width as home.rs's host tile; the height and corner are this tile's own.
 pub(crate) const TILE_W: f64 = 340.0;
 pub(crate) const TILE_H: f64 = 224.0;
 pub(crate) const TILE_CORNER: f64 = 26.0;
@@ -44,14 +44,18 @@ pub(crate) struct Collection {
     pub fan: Vec<usize>,
 }
 
-/// The row's tiles; none unless [`worth_browsing`]. Launchers keep their own row.
-pub(crate) fn collections(games: &[LibraryGame], sort: SortKey) -> Vec<Collection> {
-    if !worth_browsing(games) {
+/// The row's tiles, each group in the order of `sorted`, the whole shelf as sorted
+/// ([`regroup`]); none with fewer than two, as [`crate::collate::worth_browsing`] says.
+/// Launchers keep their own row.
+pub(crate) fn collections(games: &[LibraryGame], sorted: &[usize]) -> Vec<Collection> {
+    let groups: Vec<_> = (regroup(games, sorted, GroupBy::Platform).into_iter())
+        .filter(|g| g.key != GroupKey::Launchers)
+        .collect();
+    if groups.len() < 2 {
         return Vec::new();
     }
-    collate(games, sort, Some(GroupBy::Platform))
+    groups
         .into_iter()
-        .filter(|g| g.key != GroupKey::Launchers)
         .map(|g| Collection {
             count: g.games.len(),
             fan: g.games.iter().copied().take(FAN).collect(),
@@ -108,7 +112,7 @@ pub(crate) fn paint_tile(
     // Never deeper than the group has titles. `have` is compact, so covers fill
     // from the front and ghosts trail.
     let slots = FAN.min(c.count.max(1));
-    // Device-pixel floor, same as `panel_highlight`: a sub-pixel hairline smears.
+    // Device-pixel floor, same as `theme::panel`: a sub-pixel hairline smears.
     let hair = fk.max(1.0) as f32;
     // Back to front so `fan[0]` (sort-first, the group's face) lands on top.
     for n in (0..slots).rev() {
@@ -151,11 +155,7 @@ pub(crate) fn paint_tile(
     // Bottom rail, full inner width — same place the host tile puts name and address.
     let max_w = f64::from(rect.width()) - 2.0 * pad;
     let sub_base = f64::from(rect.bottom) - pad;
-    let count = if c.count == 1 {
-        "1 title".to_string()
-    } else {
-        format!("{} titles", c.count)
-    };
+    let count = pf_l10n::client::lib_collection_titles(c.count as u64);
     fonts.draw_clipped(
         canvas,
         &count,
@@ -179,15 +179,18 @@ pub(crate) fn paint_tile(
     // Platform vs store, so two "Steam" buckets stay distinct. Top-right, the
     // corner the deck leaves clear.
     let kind = match &c.key {
-        GroupKey::Store(_) => "STORE",
-        GroupKey::Platform(_) | GroupKey::Launchers => "PLATFORM",
+        GroupKey::Store(_) => pf_l10n::client::lib_collection_kind_store(),
+        GroupKey::Platform(_) | GroupKey::Other | GroupKey::Launchers => {
+            pf_l10n::client::lib_collection_kind_platform()
+        }
     };
     let kind_w = f64::from(fonts.measure(kind, W::SemiBold, 11.0 * k));
     // Never left of the deck's reserved corner: a narrow tile would otherwise
-    // walk the caption back into the covers.
-    let kind_x = (f64::from(rect.right) - pad - kind_w).max(l + (FAN_W + 10.0) * fk);
+    // walk the caption back into the covers. Past the room right of it, it is cut.
+    let corner = l + (FAN_W + 10.0) * fk;
+    let kind_x = (f64::from(rect.right) - pad - kind_w).max(corner);
     let kind_y = t + 12.0 * k;
-    fonts.draw(
+    fonts.draw_clipped(
         canvas,
         kind,
         kind_x,
@@ -195,6 +198,7 @@ pub(crate) fn paint_tile(
         W::SemiBold,
         11.0 * k,
         ui.fg(0.45),
+        f64::from(rect.right) - pad - corner,
     );
 }
 
@@ -275,22 +279,22 @@ fn draw_monogram(
     let mono = initials(label);
     // Sized off the card, not `k`: deck cards are smaller than a shelf poster.
     let size = f64::from(front.height()) * 0.30;
-    let font = fonts.font(W::Bold, size);
-    let tw = font.measure_str(&mono, None).0;
-    canvas.draw_str(
+    let tw = fonts.measure(&mono, W::Bold, size);
+    fonts.draw(
+        canvas,
         &mono,
-        Point::new(
-            front.center_x() - tw / 2.0,
-            front.center_y() + (size * 0.36) as f32,
-        ),
-        &font,
-        &fill(ui.fg(0.85)),
+        f64::from(front.center_x() - tw / 2.0),
+        f64::from(front.center_y()) + size * 0.36,
+        W::Bold,
+        size,
+        ui.fg(0.85),
     );
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::collate::{filtered, SortKey};
     use crate::theme::{contrast, over};
 
     fn game(id: &str, launcher: bool, platform: Option<&str>) -> LibraryGame {
@@ -308,6 +312,7 @@ mod tests {
             running: false,
             endable: false,
             install: None,
+            overrides: None,
         }
     }
 
@@ -319,13 +324,14 @@ mod tests {
             game("a", false, None),
             game("b", false, None),
         ];
+        let sorted = |games: &[LibraryGame]| filtered(games, SortKey::HostOrder, None);
         assert!(
-            collections(&one, SortKey::HostOrder).is_empty(),
+            collections(&one, &sorted(&one)).is_empty(),
             "a launcher and one store made a row"
         );
         let mut two = one.to_vec();
         two.push(game("p", false, Some("PS2")));
-        let row = collections(&two, SortKey::HostOrder);
+        let row = collections(&two, &sorted(&two));
         let labels: Vec<&str> = row.iter().map(|c| c.label.as_str()).collect();
         assert_eq!(labels, ["PS2", "Steam"]);
         assert_eq!(row[1].fan, [1, 2], "the deck fans the group's own titles");

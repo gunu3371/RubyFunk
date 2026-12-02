@@ -1,7 +1,9 @@
 //! The known-hosts store: pinned records, the trust decisions that write them, and what
 //! adverts and connects teach them.
 
-use super::{config_dir, load_json_or_default, write_atomic};
+use super::{config_dir, load_json_or_default, read_json, write_atomic};
+use crate::connect::CardKey;
+use crate::host_list::{same_host, Adverts};
 use crate::presets::{PresetsFile, StreamPreset};
 use anyhow::Result;
 use punktfunk_core::discovery::DiscoveredHost;
@@ -34,7 +36,7 @@ pub struct KnownHost {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub os: String,
     /// Management-API port (mDNS `mgmt` TXT), distinct from `port` (native QUIC). Persisted
-    /// so a host that moved off 47990 stays reachable once the advert is gone. `None` =
+    /// so a host that moved off the default stays reachable once the advert is gone. `None` =
     /// never learned; resolve via [`KnownHost::effective_mgmt_port`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mgmt_port: Option<u16>,
@@ -42,6 +44,10 @@ pub struct KnownHost {
     /// Per-host, not global. Default off; the host must also advertise `HOST_CAP_CLIPBOARD`.
     #[serde(default)]
     pub clipboard_sync: bool,
+    /// The player's pick: dial and probe `addr` alone, never follow the host to another
+    /// address. A host on two networks, such as a direct link beside the LAN, stays put.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub keep_addr: bool,
     /// Default settings preset for a plain click (design/client-settings-profiles.md).
     /// `None` or a deleted id → global defaults; a dangling binding never blocks a connect.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -57,7 +63,8 @@ pub struct KnownHost {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub game_presets: BTreeMap<String, String>,
     /// Stable record id, minted lazily, never rewritten. Survives rename and DHCP.
-    /// No lookup here is keyed by it — `fp_hex` / `addr:port` stay the keys.
+    /// A UI card finds its record by it ([`KnownHosts::index_of_card`]); trust lookups stay
+    /// keyed by `fp_hex` / `addr:port`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
     /// Addresses this host left or was advertised at, newest first, at most
@@ -134,6 +141,7 @@ impl Default for KnownHost {
             os: String::new(),
             mgmt_port: None,
             clipboard_sync: false,
+            keep_addr: false,
             preset_id: None,
             pinned_presets: Vec::new(),
             game_presets: BTreeMap::new(),
@@ -146,17 +154,12 @@ impl Default for KnownHost {
 }
 
 impl KnownHost {
-    /// The key a host card and its probe result go by: the pin, else `addr:port`. A bare
-    /// `fp_hex` is empty for every unpaired placeholder, so they would all share one key.
-    pub fn card_key(&self) -> String {
-        if self.fp_hex.is_empty() {
-            format!("{}:{}", self.addr, self.port)
-        } else {
-            self.fp_hex.clone()
-        }
+    /// The key this host's card and its probe result go by ([`CardKey::of`]).
+    pub fn card_key(&self) -> CardKey {
+        CardKey::of(self)
     }
 
-    /// Learned mgmt port, else compiled-in 47990. Library/art calls must use this, not
+    /// Learned mgmt port, else the compiled-in default. Library/art calls must use this, not
     /// [`crate::library::DEFAULT_MGMT_PORT`] — that constant is the fallback, not the answer.
     pub fn effective_mgmt_port(&self) -> u16 {
         self.mgmt_port.unwrap_or(crate::library::DEFAULT_MGMT_PORT)
@@ -318,7 +321,7 @@ pub struct FieldError {
 
 impl HostEdit {
     /// The connection fields' text as an edit. A pasted `host:port` address wins over the port
-    /// field, and a blank port is the default 9777. `name` and `fp` stay `None`.
+    /// field, and a blank port is [`crate::deeplink::DEFAULT_PORT`]. `name` and `fp` stay `None`.
     pub fn parse(addr: &str, port: &str, macs: &str) -> Result<HostEdit, FieldError> {
         let at = |field| move |message| FieldError { field, message };
         let (addr, spelled) = Self::parse_address(addr).map_err(at(HostField::Addr))?;
@@ -332,37 +335,47 @@ impl HostEdit {
         })
     }
 
+    /// A console form's entry, whose port is already a number. The address is stored bare, as
+    /// [`Self::parse`] stores it, and a pasted port wins. Text that reads as no host stays as
+    /// typed.
+    pub fn typed(name: String, addr: String, port: u16) -> HostEdit {
+        let (addr, port) = match Self::parse_address(&addr) {
+            Ok((addr, spelled)) => (addr, spelled.unwrap_or(port)),
+            Err(_) => (addr, port),
+        };
+        HostEdit {
+            name: Some(name),
+            addr: Some(addr),
+            port: Some(port),
+            ..Default::default()
+        }
+    }
+
     /// The address field: trimmed, a pasted `host:port` split. `Err` is the sentence to show.
     pub fn parse_address(text: &str) -> Result<(String, Option<u16>), String> {
         let addr = text.trim();
         if addr.is_empty() {
-            return Err("Enter the host's address.".into());
+            return Err(pf_l10n::client::hosts_error_address_empty().into());
         }
-        crate::deeplink::split_host_port(addr).ok_or_else(|| {
-            format!(
-                "\u{201c}{addr}\u{201d} isn't an address. Use a name or an IP, like 192.168.1.20."
-            )
-        })
+        crate::deeplink::split_host_port(addr)
+            .ok_or_else(|| pf_l10n::client::hosts_error_address_invalid(addr))
     }
 
-    /// The port field; blank is the default 9777.
+    /// The port field; blank is [`crate::deeplink::DEFAULT_PORT`].
     pub fn parse_port(text: &str) -> Result<u16, String> {
         let text = text.trim();
         if text.is_empty() {
             return Ok(crate::deeplink::DEFAULT_PORT);
         }
-        text.parse::<u16>().ok().filter(|&p| p != 0).ok_or_else(|| {
-            format!("\u{201c}{text}\u{201d} isn't a port. Use a number from 1 to 65535.")
-        })
+        text.parse::<u16>()
+            .ok()
+            .filter(|&p| p != 0)
+            .ok_or_else(|| pf_l10n::client::hosts_error_port_invalid(text))
     }
 
     /// The Wake-on-LAN field: a list, or empty to clear it.
     pub fn parse_macs(text: &str) -> Result<Vec<String>, String> {
-        crate::wol::parse_mac_list(text).map_err(|bad| {
-            format!(
-                "\u{201c}{bad}\u{201d} isn't a MAC address. Use six pairs, like aa:bb:cc:dd:ee:ff."
-            )
-        })
+        crate::wol::parse_mac_list(text).map_err(pf_l10n::client::hosts_error_mac_invalid)
     }
 }
 
@@ -379,14 +392,16 @@ thread_local! {
     /// Set while this thread holds a store lock. A second lock on the sidecar would wait on
     /// the first for ever, so a nested edit runs under the outer one. One flag for every
     /// store: a thread holding one lock takes no other, so two processes never wait in a ring.
+    // Already `const`; clippy flags it anyway on an Android target.
+    #[allow(clippy::missing_const_for_thread_local)]
     static LOCK_HELD: Cell<bool> = const { Cell::new(false) };
 }
 
-/// A store's lock across processes, held for one read, apply, save: the saved hosts and the
-/// settings file each have one. It sits on a sidecar file: a save renames a new file over the
-/// store, so a lock on the store would stay with the file that was replaced. Best effort:
-/// where it can't be taken, the edit still runs. The wait has no deadline; the OS frees the
-/// lock of a holder that dies.
+/// A store's lock across processes, held for one read, apply, save: the saved hosts, the
+/// settings file and the identity key each have one. It sits on a sidecar file: a save
+/// renames a new file over the store, so a lock on the store would stay with the file that
+/// was replaced. Best effort: where it can't be taken, the edit still runs. The wait has no
+/// deadline; the OS frees the lock of a holder that dies.
 pub(crate) struct StoreLock {
     file: Option<File>,
     nested: bool,
@@ -431,26 +446,40 @@ impl Drop for StoreLock {
     }
 }
 
-/// Size and modification time of a store's files: whether a re-read could find anything new.
-/// A save renames a new file over the old one, so equal stamps mean no save landed between
-/// them. A missing file is a stamp of its own.
+/// Size, modification time and unix inode of a store's files, and how many known-hosts and
+/// preset saves this process has made: whether a re-read could find anything new. Equal stamps
+/// mean no save landed between them, except two same-size saves by another process inside one
+/// clock tick to a file that keeps its inode: on Windows, or a save written in place. A save
+/// renames a new file over the old one, which on unix always brings a new inode. A missing file
+/// is a stamp of its own.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct FileStamp(Vec<Option<(u64, Option<std::time::SystemTime>)>>);
+pub struct FileStamp(Vec<Option<(u64, Option<std::time::SystemTime>, u64)>>, u64);
+
+/// Known-hosts and preset-catalog saves by this process.
+static SAVES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 impl FileStamp {
     /// Take `paths`' stamp into `self`; `true` when it differs from the one held. A fresh
-    /// `FileStamp::default()` matches no file, so its first call is always `true`.
+    /// `FileStamp::default()` matches no file, so its first call is always `true`. The save
+    /// count is read first, so a save during the stamp shows at the next call.
     pub(crate) fn moved(&mut self, paths: &[&Path]) -> bool {
-        let now = FileStamp(
-            paths
-                .iter()
-                .map(|p| {
-                    let meta = std::fs::metadata(p).ok()?;
-                    Some((meta.len(), meta.modified().ok()))
-                })
-                .collect(),
-        );
-        std::mem::replace(self, now) != *self
+        let saves = SAVES.load(std::sync::atomic::Ordering::SeqCst);
+        let files = (paths.iter())
+            .map(|p| {
+                let meta = std::fs::metadata(p).ok()?;
+                #[cfg(unix)]
+                let inode = std::os::unix::fs::MetadataExt::ino(&meta);
+                #[cfg(not(unix))]
+                let inode = 0;
+                Some((meta.len(), meta.modified().ok(), inode))
+            })
+            .collect();
+        std::mem::replace(self, FileStamp(files, saves)) != *self
+    }
+
+    /// This process wrote a store. Call after the write lands.
+    pub(crate) fn saved() {
+        SAVES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }
 }
 
@@ -511,6 +540,7 @@ impl KnownHosts {
         std::fs::create_dir_all(p.parent().unwrap())?;
         // Temp+rename: losing this file to a torn write costs the user every pairing.
         write_atomic(p, serde_json::to_string_pretty(self)?.as_bytes())?;
+        FileStamp::saved();
         // Omarchy menu mirrors this store; this is the one door every mutation walks.
         // No-op unless `--omarchy-menu on` — a scoped test HOME never has that.
         // `desktop` too: `trust` is portable, and a TV build has no omarchy_menu to call.
@@ -521,10 +551,11 @@ impl KnownHosts {
 
     /// One edit of the store at `path`, alone: under the lock, re-read, run `f`, and write
     /// when it returns `true` beside its result. Another process's edit lands before or
-    /// after this one, never in between.
+    /// after this one, never in between. A store that exists but can't be read refuses the
+    /// edit, so no save replaces it.
     fn locked_at<R>(path: &Path, f: impl FnOnce(&mut KnownHosts) -> (bool, R)) -> Result<R> {
         let _lock = StoreLock::take(path);
-        let mut known: KnownHosts = load_json_or_default(path);
+        let mut known: KnownHosts = read_json(path)?.unwrap_or_default();
         let (write, r) = f(&mut known);
         if write {
             known.save_at(path)?;
@@ -628,8 +659,8 @@ impl KnownHosts {
     }
 
     /// Drop the record pinned to `fp_hex`. An empty fingerprint removes NOTHING: `retain`
-    /// on `!= ""` would delete every not-yet-paired host at once, which is how one Forget
-    /// used to take the whole set. Placeholders go through [`KnownHosts::remove_card`].
+    /// on `!= ""` would delete every not-yet-paired host at once. Placeholders go through
+    /// [`KnownHosts::remove_card`].
     pub fn remove_by_fp(&mut self, fp_hex: &str) -> bool {
         if fp_hex.is_empty() {
             return false;
@@ -664,18 +695,22 @@ impl KnownHosts {
 
     /// Insert or refresh an entry, keyed by fingerprint ([`same_pin`]): an entry without one
     /// is always a new record, never the first placeholder saved anywhere. `paired` only ever
-    /// upgrades (a later TOFU connect must not demote a PIN-paired host).
+    /// upgrades (a later TOFU connect must not demote a PIN-paired host). The entry's address
+    /// lands unless the record keeps its own (`keep_addr`).
     pub fn upsert(&mut self, entry: KnownHost) {
         let same = |h: &&mut KnownHost| same_pin(&h.fp_hex, &entry.fp_hex) == Some(true);
         if let Some(h) = self.hosts.iter_mut().find(same) {
             // A label the user chose is theirs. A name that is empty, or is just the address,
-            // is one the caller synthesised for want of anything better — re-pairing used to
+            // is one the caller synthesised for want of anything better: a re-pair must not
             // replace "Desk" with "192.168.1.50".
             if !entry.name.is_empty() && (entry.name != entry.addr || h.name.is_empty()) {
                 h.name = entry.name;
             }
-            h.addr = entry.addr;
-            h.port = entry.port;
+            // A kept address is the player's: a pairing elsewhere does not move it.
+            if !h.keep_addr {
+                h.addr = entry.addr;
+                h.port = entry.port;
+            }
             h.paired |= entry.paired;
             // A refresh without a timestamp must not erase the stored one.
             if entry.last_used.is_some() {
@@ -689,7 +724,7 @@ impl KnownHosts {
             if !entry.os.is_empty() {
                 h.os = entry.os;
             }
-            // Same for mgmt port: `None` on reconnect must not clear a learned 47991.
+            // Same for mgmt port: `None` on reconnect must not clear a learned one.
             if entry.mgmt_port.is_some() {
                 h.mgmt_port = entry.mgmt_port;
             }
@@ -780,9 +815,9 @@ impl KnownHosts {
     /// identity. Both OS installs of a dual-boot box answer at one lease with one MAC
     /// and a certificate each, so retiring by address takes the sibling the user
     /// paired. A re-keyed host leaves its old card behind for one Forget.
-    /// Box fields (typed name, MAC, OS, preset, pins, last_used) ride onto the survivor. Not
-    /// carried: `paired`, `clipboard_sync` (cert decisions), and the stable id (a deep
-    /// link must not silently retarget).
+    /// Box fields (typed name, MAC, OS, preset, pins, last_used, keep_addr) ride onto the
+    /// survivor. Not carried: `paired`, `clipboard_sync` (cert decisions), and the stable id
+    /// (a deep link must not silently retarget).
     ///
     /// Discovery and wake re-key stay on plain `upsert` — an unauthenticated advert
     /// must not delete a saved host by claiming its address.
@@ -843,6 +878,7 @@ impl KnownHosts {
             if h.last_used.is_none() {
                 h.last_used = old.last_used;
             }
+            h.keep_addr |= old.keep_addr;
         }
     }
 }
@@ -959,27 +995,43 @@ fn apply_advert(
 
 /// Persist name / MAC / OS / mgmt port from a live advert onto the record saved at
 /// `addr:port`, and keep the advert's address as a place [`probe_known`](super::probe_known)
-/// asks. No-op, and no disk write, when nothing changed — call it on every discovery tick.
+/// asks. `true` when the record changed and was saved. No-op, and no disk write, when nothing
+/// changed — call it on every discovery tick.
 ///
 /// Mints no record ids: `punktfunk discover` calls this, and hands none out.
-pub fn learn_from_advert(fp_hex: &str, addr: &str, port: u16, advert: &DiscoveredHost) {
+pub fn learn_from_advert(fp_hex: &str, addr: &str, port: u16, advert: &DiscoveredHost) -> bool {
     let Ok(path) = KnownHosts::path() else {
-        return;
+        return false;
     };
-    let _ = KnownHosts::locked_at(&path, |known| {
+    KnownHosts::locked_at(&path, |known| {
         let learned = learn_target(known, fp_hex, addr, port).is_some_and(|h| {
             apply_advert(h, &advert.addr, &advert.mac, &advert.os, advert.mgmt_port)
                 | h.follow_advert_name(&advert.name)
         });
-        (learned, ())
-    });
+        (learned, learned)
+    })
+    .unwrap_or(false)
+}
+
+/// What each saved host's advert teaches it: for every record in `known`, the advert
+/// [`same_host`] matches, through [`learn_from_advert`]. `true` when a record changed. Call it
+/// after a discovery event or a store change; it writes nothing when nothing moved.
+pub fn learn_from_adverts(known: &KnownHosts, adverts: &Adverts) -> bool {
+    let mut changed = false;
+    for k in &known.hosts {
+        if let Some(a) = adverts.values().find(|a| same_host(k, a)) {
+            changed |= learn_from_advert(&k.fp_hex, &k.addr, k.port, a);
+        }
+    }
+    changed
 }
 
 /// Re-point a saved host at the address it now answers at, matched by fingerprint, keeping
-/// the one it leaves in `prev_addrs`. No-op, and no disk write, when unchanged. Only for an
-/// address where the pin answered: an mDNS advert's address is not proof of who is there.
+/// the one it leaves in `prev_addrs`. No-op, and no disk write, when unchanged or when the
+/// host keeps its address. Only for an address where the pin answered: an mDNS advert's
+/// address is not proof of who is there.
 pub fn rekey_addr(fp_hex: &str, addr: &str, port: u16) {
-    KnownHosts::update_by_fp(fp_hex, |h| h.move_to(addr, port));
+    KnownHosts::update_by_fp(fp_hex, |h| !h.keep_addr && h.move_to(addr, port));
 }
 
 /// Stamp now as this host's last successful connect. No-op if the fingerprint is not stored:
@@ -1035,7 +1087,7 @@ mod tests {
             port: 9777,
             ..Default::default()
         };
-        assert_eq!(placeholder("10.0.0.2").card_key(), "10.0.0.2:9777");
+        assert_eq!(placeholder("10.0.0.2").card_key().as_str(), "10.0.0.2:9777");
         assert_ne!(
             placeholder("10.0.0.2").card_key(),
             placeholder("10.0.0.3").card_key()
@@ -1044,7 +1096,7 @@ mod tests {
             fp_hex: "ab".repeat(32),
             ..placeholder("10.0.0.2")
         };
-        assert_eq!(pinned.card_key(), "ab".repeat(32));
+        assert_eq!(pinned.card_key().as_str(), "ab".repeat(32));
     }
 
     /// 64-hex fingerprint of one repeated digit — readable and distinct per letter.
@@ -1107,6 +1159,44 @@ mod tests {
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
+    /// A store that exists but does not parse is set aside as `.bad` before the edit
+    /// saves over it, and the saved store is valid.
+    #[test]
+    fn an_edit_keeps_an_unparsable_store_beside_the_new_one() {
+        let _guard = crate::trust::store_health_lock();
+        let path = scratch_store("hosts-unparsable");
+        // UTF-16 with a BOM: a store an editor re-saved in another encoding.
+        let utf16: Vec<u8> = "\u{feff}{\"hosts\":[]}"
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        for bad in [utf16, b"{\"hosts\":[{".to_vec()] {
+            let _ = std::fs::remove_file(path.with_extension("json.bad"));
+            std::fs::write(&path, &bad).unwrap();
+            KnownHosts::locked_at(&path, |k| (true, k.hosts.push(named("fresh")))).unwrap();
+            assert_eq!(std::fs::read(path.with_extension("json.bad")).unwrap(), bad);
+            let stored: KnownHosts = load_json_or_default(&path);
+            assert_eq!(stored.hosts.len(), 1);
+        }
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// A store that exists but can't be read refuses the edit before it runs, so no save
+    /// replaces every pairing with the one edit.
+    #[test]
+    fn an_unreadable_store_refuses_the_edit() {
+        let _guard = crate::trust::store_health_lock();
+        let path = scratch_store("hosts-unreadable");
+        std::fs::create_dir_all(&path).unwrap();
+        let mut ran = false;
+        let edit = KnownHosts::locked_at(&path, |k| {
+            ran = true;
+            (true, k.hosts.push(named("fresh")))
+        });
+        assert!(edit.is_err() && !ran);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
     /// An edit made from inside another on one thread runs under the outer lock rather than
     /// waiting on it, and `false` leaves the file as the inner edit wrote it.
     #[test]
@@ -1138,6 +1228,19 @@ mod tests {
         assert!(!seen.moved(&[&path]));
         KnownHosts::locked_at(&path, |k| (true, k.hosts.push(named("two")))).unwrap();
         assert!(seen.moved(&[&path]), "a save that grew the file");
+        // A save in the same clock tick at the same size: the file looks untouched.
+        let at = std::fs::metadata(&path).unwrap().modified().unwrap();
+        KnownHosts::locked_at(&path, |k| (true, k.hosts[1].name = "TWO".into())).unwrap();
+        let file = std::fs::File::options().write(true).open(&path).unwrap();
+        file.set_modified(at).unwrap();
+        assert!(seen.moved(&[&path]), "this process's own save");
+        assert!(!seen.moved(&[&path]));
+        // Another process's save, same tick and size: on unix the rename brings a new inode.
+        let bytes = std::fs::read(&path).unwrap();
+        crate::trust::write_atomic(&path, &bytes).unwrap();
+        let file = std::fs::File::options().write(true).open(&path).unwrap();
+        file.set_modified(at).unwrap();
+        assert_eq!(seen.moved(&[&path]), cfg!(unix), "another process's save");
         std::fs::remove_file(&path).unwrap();
         assert!(seen.moved(&[&path]), "the file went");
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
@@ -1280,9 +1383,10 @@ mod tests {
                 last_used: Some(1000),
                 mac: vec!["aa:bb:cc:dd:ee:ff".into()],
                 os: "linux/fedora/bazzite".into(),
-                // Not 47990: the default would make the keep-on-upsert assertions pass vacuously.
+                // Not the default port: that would make the keep-on-upsert assertions vacuous.
                 mgmt_port: Some(47991),
                 clipboard_sync: true,
+                keep_addr: false,
                 preset_id: Some("aaaaaaaaaaaa".into()),
                 pinned_presets: vec!["bbbbbbbbbbbb".into()],
                 game_presets: [("halo".to_string(), "cccccccccccc".to_string())].into(),
@@ -1313,7 +1417,7 @@ mod tests {
         assert_eq!(h.last_used, Some(1000));
         assert_eq!(h.mac, vec!["aa:bb:cc:dd:ee:ff".to_string()]);
         assert_eq!(h.os, "linux/fedora/bazzite");
-        // Reconnect must not reset mgmt port to None — the library would 404 on 47990.
+        // Reconnect must not reset mgmt port to None — the library would 404 on the default.
         assert_eq!(h.mgmt_port, Some(47991));
         assert_eq!(
             h.profile.as_ref().map(|p| p.id.as_str()),
@@ -1383,7 +1487,7 @@ mod tests {
         );
     }
 
-    /// A store written before `mgmt_port` loads, resolves to 47990, then takes and
+    /// A store written before `mgmt_port` loads, resolves to the default, then takes and
     /// keeps a learned value — the port must outlive the advert.
     #[test]
     fn mgmt_port_survives_a_store_that_predates_it_and_then_persists() {
@@ -1410,7 +1514,7 @@ mod tests {
         assert_eq!(round.hosts[0].mgmt_port, Some(47991));
 
         // A placeholder's learned port rides onto the pin that retires it, else it
-        // drops back to 47990.
+        // drops back to the default.
         let fresh = fp('a');
         let mut k2 = KnownHosts {
             hosts: vec![KnownHost {
@@ -1438,7 +1542,7 @@ mod tests {
 
     /// Two identities at one address are two records. A dual-boot box answers on one
     /// lease with one MAC and a certificate per OS, so pairing the second OS must not
-    /// retire the first: it took the user's name, presets and pins with it.
+    /// retire the first, which would take the user's name, presets and pins with it.
     #[test]
     fn upsert_trusted_keeps_a_second_identity_at_one_address() {
         let (first, second) = (fp('c'), fp('a'));
@@ -1454,6 +1558,7 @@ mod tests {
                 os: "windows".into(),
                 mgmt_port: Some(47991),
                 clipboard_sync: true,
+                keep_addr: false,
                 preset_id: Some("aaaaaaaaaaaa".into()),
                 pinned_presets: vec!["bbbbbbbbbbbb".into()],
                 game_presets: [("halo".to_string(), "cccccccccccc".to_string())].into(),
@@ -1497,6 +1602,42 @@ mod tests {
         assert!(k.find_by_fp(&second).is_some());
         // The address alone can only answer with one of them: the newest decision.
         assert_eq!(k.find_by_addr("127.0.0.1", 9777).unwrap().fp_hex, second);
+    }
+
+    /// A kept address is the player's: pairing at the host's other address leaves it, and a
+    /// placeholder the pairing retires hands the switch to the record that survives.
+    #[test]
+    fn a_kept_address_survives_a_pairing_elsewhere() {
+        let mut k = KnownHosts {
+            hosts: vec![KnownHost {
+                addr: "10.10.0.2".into(),
+                fp_hex: fp('a'),
+                keep_addr: true,
+                ..Default::default()
+            }],
+        };
+        k.upsert_trusted(KnownHost {
+            addr: "192.168.1.50".into(),
+            fp_hex: fp('a'),
+            ..Default::default()
+        });
+        assert_eq!(k.hosts.len(), 1);
+        assert_eq!(k.hosts[0].addr, "10.10.0.2");
+
+        let mut k = KnownHosts {
+            hosts: vec![KnownHost {
+                addr: "10.10.0.2".into(),
+                keep_addr: true,
+                ..Default::default()
+            }],
+        };
+        k.upsert_trusted(KnownHost {
+            addr: "10.10.0.2".into(),
+            fp_hex: fp('a'),
+            ..Default::default()
+        });
+        assert_eq!(k.hosts.len(), 1);
+        assert!(k.hosts[0].keep_addr, "the placeholder's switch rides over");
     }
 
     /// A host that only moved address keeps its one record, `paired`, clipboard, and id.
@@ -1663,13 +1804,11 @@ mod tests {
         assert_eq!(k.find_by_addr("127.0.0.1", 9777).unwrap().fp_hex, live);
     }
 
-    /// An advert lands on the fingerprint match, not a stale namesake earlier in the file.
     /// Forgetting one host that has never been paired takes that host and no other.
     ///
-    /// `remove_by_fp` is `retain(|h| h.fp_hex != key)`, so an empty key kept only the hosts
-    /// WITH a fingerprint — one Forget on an address-added card wiped every address-added
-    /// card in the file. Records saved by address really do carry an empty fingerprint
-    /// (`KnownHost { addr, port, ..Default::default() }`), which is what made it reachable.
+    /// Records saved by address carry an empty fingerprint (`KnownHost { addr, port,
+    /// ..Default::default() }`), and `retain(|h| h.fp_hex != key)` on an empty key would drop
+    /// every one of them.
     #[test]
     fn forgetting_one_unpaired_host_keeps_the_others() {
         let mut k = KnownHosts {
@@ -1717,6 +1856,7 @@ mod tests {
         assert_eq!(k.hosts.len(), 1);
     }
 
+    /// An advert lands on the fingerprint match, not a stale namesake earlier in the file.
     #[test]
     fn learn_target_prefers_the_fingerprint_match() {
         let (dead, live) = (fp('c'), fp('a'));
@@ -2112,6 +2252,21 @@ mod tests {
         // A bare IPv6 keeps its colons.
         let edit = HostEdit::parse("::1", "9777", "").unwrap();
         assert_eq!((edit.addr.as_deref(), edit.port), (Some("::1"), Some(9777)));
+    }
+
+    /// The console's form stores an address as the dialogs do: bare, a pasted port taken off.
+    #[test]
+    fn a_console_entry_is_stored_bare() {
+        let typed = |addr: &str| {
+            let edit = HostEdit::typed("Desk".into(), addr.into(), 9777);
+            (edit.addr.unwrap(), edit.port.unwrap())
+        };
+        assert_eq!(typed("[200:abcd::1]"), ("200:abcd::1".into(), 9777));
+        assert_eq!(typed("[200:abcd::1]:9800"), ("200:abcd::1".into(), 9800));
+        assert_eq!(typed("200:abcd::1"), ("200:abcd::1".into(), 9777));
+        assert_eq!(typed(" desk.lan:9800 "), ("desk.lan".into(), 9800));
+        // What reads as no host stays as typed, for the form to refuse.
+        assert_eq!(typed("[::1"), ("[::1".into(), 9777));
     }
 
     #[test]

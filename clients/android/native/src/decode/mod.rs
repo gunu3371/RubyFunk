@@ -1,5 +1,5 @@
-//! Android video decode (android-only): pull HEVC access units from the connector into NDK
-//! `AMediaCodec` — hardware decode, zero per-frame JNI.
+//! Android video decode (android-only): pull H.264, HEVC or AV1 access units from the connector
+//! into NDK `AMediaCodec` — hardware decode, zero per-frame JNI.
 //!
 //! The decoded frames reach glass through one of two present sinks ([`sink`]), both driven by the
 //! pure policy in [`crate::present`]. The default is the **ASurfaceControl** sink: the codec
@@ -9,34 +9,33 @@
 //! window — is the fallback for API < 29, ChromeOS, an ASC init failure, or the
 //! `present_backend=surfaceview` sysprop.
 //!
-//! One-in/one-out: the host opens every stream with an IDR carrying VPS/SPS/PPS **in-band**, so the
-//! decoder needs no out-of-band codec-specific data — we configure with mime + the negotiated
-//! WxH (from [`NativeClient::mode`]) and feed each access unit as it arrives. The decode thread owns
-//! the codec + surface for its whole life; [`crate::session`] signals it to stop via the shared flag.
+//! One-in/one-out: the host opens every stream with an IDR carrying its parameter sets (HEVC:
+//! VPS/SPS/PPS) **in-band**, so the decoder needs no out-of-band codec-specific data — we
+//! configure with mime + the negotiated WxH (from [`NativeClient::mode`]) and feed each access
+//! unit as it arrives. The decode thread owns the codec + surface for its whole life;
+//! [`crate::session`] signals it to stop via the shared flag.
 
 mod async_loop;
 mod display;
 mod latency;
+mod realtek;
 mod setup;
 mod sink;
 pub(crate) mod surface_control;
 mod vsync;
 
+pub(crate) use crate::codec_format::codec_mime;
 use async_loop::run_async;
-pub(crate) use setup::{codec_label, codec_mime};
-// Shared with the PyroWave lane, which exists only where the codec is built (see `crate::pyro`).
-#[cfg(target_pointer_width = "64")]
+pub(crate) use setup::codec_label;
+// Shared with the PyroWave lane (`crate::pyro`).
 pub(crate) use async_loop::start_hint;
-// The PyroWave lane's `ASurfaceControl` present, 64-bit only like the lane.
-#[cfg(target_pointer_width = "64")]
+// The PyroWave lane's `ASurfaceControl` present.
 pub(crate) use async_loop::DecodeEvent;
-#[cfg(target_pointer_width = "64")]
-pub(crate) use latency::now_realtime_ns;
-#[cfg(target_pointer_width = "64")]
+pub(crate) use latency::{note_received_frame, now_realtime_ns};
 pub(crate) use setup::boost_thread_priority;
-#[cfg(target_pointer_width = "64")]
 pub(crate) use sink::asc_backend_selected;
 
+use crate::bring_up::ranked_for;
 use crate::input_stall::NoOutput;
 use ndk::native_window::NativeWindow;
 use punktfunk_core::client::NativeClient;
@@ -44,13 +43,9 @@ use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::Instant;
 
-/// Cap on AUs parked in the async loop awaiting a free codec input slot. Matches the connector's
-/// own frame-channel depth; on sustained overflow the oldest is dropped and a keyframe requested
-/// (same recovery as a reassembler drop). In steady state this stays near-empty.
-const FRAME_PARK_CAP: usize = 16;
-
-/// Cap on the pts→received-timestamp map below: MediaCodec holds only a handful of frames in
-/// flight, so anything beyond this is stale (codec flushed / HUD toggled) and gets evicted.
+/// Cap on each pts-keyed ledger the loop keeps (receipt stamps, queued stamps, recovery flags):
+/// MediaCodec holds only a handful of frames in flight, so anything beyond this is stale (codec
+/// flushed / HUD toggled) and gets evicted.
 const IN_FLIGHT_CAP: usize = 64;
 
 /// Cap on rendered frames parked in [`DisplayTracker`] awaiting their `OnFrameRendered` render
@@ -68,12 +63,10 @@ pub(crate) const NO_VIDEO_PATIENCE: std::time::Duration = std::time::Duration::f
 /// Re-ask cadence once [`NO_VIDEO_PATIENCE`] has elapsed with still nothing received. Slow, because
 /// this state is either self-healing on the first ask or not ours to heal — and each pass logs.
 ///
-/// ⚠ Taken from core, NOT a local number. `FLUSH_COOLDOWN` (the jump-to-live rate limit) is 2000 ms,
-/// and the host classifies a keyframe-recovery cadence by matching a cooldown's period ±10 % to
-/// decide WHICH client failure it is looking at. The two are opposites — "I have received nothing"
-/// versus "I am drowning in frames I cannot drain" — so while this was also 2000 ms the host
-/// confidently reported the wrong one, and a black-screen field case was diagnosed as a slow decoder
-/// for days (2026-08-20). Keeping the value in core is what stops the two drifting back together.
+/// ⚠ Taken from core, NOT a local number. The host classifies a keyframe-recovery cadence by
+/// matching its period (±10 %) to this value or to `FLUSH_COOLDOWN` (the jump-to-live rate limit)
+/// to decide WHICH client failure it is looking at. The two are opposites — "I have received
+/// nothing" versus "I am drowning in frames I cannot drain" — so the values must stay apart.
 const NO_VIDEO_RETRY: std::time::Duration = punktfunk_core::client::NO_VIDEO_RETRY;
 
 /// The backstops the decode loop runs once a pass: a decoder that owes output ([`NoOutput`])
@@ -95,10 +88,11 @@ impl Backstops {
         }
     }
 
-    /// One pass. `handled` = AUs fed to the codec or withheld from it; `had_output` = the decoder
-    /// produced this pass; `au_parked` = an AU is waiting for an input slot; `losses` = drops this
-    /// pass that are a loss in their own right (a parked-AU overflow). A decoder that owes output
-    /// with no loss this pass reports starved, which the bitrate controller does not judge.
+    /// One pass. `handled` = running total of AUs fed to the codec or withheld from it;
+    /// `had_output` = the decoder produced this pass; `au_parked` = an AU is waiting for an
+    /// input slot; `losses` = drops this pass that are a loss in their own right (a parked-AU
+    /// overflow). A decoder that owes output with no loss this pass reports starved, which the
+    /// bitrate controller does not judge.
     pub(super) fn poll(
         &mut self,
         client: &NativeClient,
@@ -145,7 +139,9 @@ pub(crate) struct DecodeOptions {
     /// Whether Kotlin found the chosen decoder advertises `FEATURE_LowLatency` (queryable only via
     /// the Java `CodecCapabilities` API) — surfaced on the HUD next to the decoder name.
     pub ll_feature: bool,
-    /// The user's "Low-latency mode" master toggle. On (default) ⇒ the aggressive vendor keys,
+    /// The most pixels a second Kotlin read from the chosen decoder's capabilities; 0 = none.
+    pub pixel_rate: u64,
+    /// The user's "Low-latency mode" master toggle. On ⇒ the aggressive vendor keys,
     /// pipeline thread boosts, ADPF max-performance and the forced TV mode switch. Off ⇒ the same
     /// loop and presenter with plain keys and no boosts — the per-device escape hatch.
     pub low_latency_mode: bool,
@@ -159,18 +155,22 @@ pub(crate) struct DecodeOptions {
     /// (newest-wins), 1 = smoothness (a small FIFO). Resolved by
     /// [`crate::present::PresentPriority::resolve`]; anything else = latency.
     pub present_priority: i32,
-    /// The smoothness buffer depth (`smooth_buffer` setting): 0 = automatic (2), else 1..=3.
-    /// Only meaningful with `present_priority` = smooth.
+    /// The smoothness buffer depth (`smooth_buffer` setting): 0 = automatic, else 1..=3, as
+    /// [`crate::present::PresentPriority::resolve`] reads it. Only meaningful with
+    /// `present_priority` = smooth.
     pub smooth_buffer: i32,
     /// SEED for the panel's refresh period — the latch grid the presenter subdivides onto when
     /// the app's choreographer stream is down-rated below the panel (see `vsync.rs`). Kotlin
-    /// resolves it from the display mode TABLE (`MainActivity.streamPanelFps`), not
+    /// resolves it from the display mode TABLE (`Display.streamPanelFps`), not
     /// `display.refreshRate`, which reports a per-uid override rather than the panel. 0 = unknown.
     ///
     /// ⚠ Only a seed: `preferredDisplayModeId` is a REQUEST the system may refuse, so the mode
     /// named here is not necessarily the one the panel ends up in. The measured timeline spacing
     /// corrects it in both directions ([`punktfunk_core::phase::PanelGrid`]).
     pub panel_hz: i32,
+    /// What the display states about its refresh, which aims a release where a vsync callback
+    /// carries no frame timeline ([`crate::vsync_grid::GridFacts`]).
+    pub grid: crate::vsync_grid::GridFacts,
     /// The video `SurfaceView`'s LIVE on-screen pixel size (the aspect-fitted display footprint),
     /// packed by [`crate::session::pack_surface_size`] and re-reported by Kotlin on every
     /// `surfaceChanged`. The ASurfaceControl backend composites its layer in this coordinate space
@@ -212,18 +212,15 @@ impl DecodeOptions {
     }
 }
 
-/// Kotlin's pick `name`, ranked for `ranked`, when `mime` is that MIME; else the platform's
-/// default, which low-latency mode off always takes.
-fn ranked_for<'a>(name: Option<&'a str>, ranked: &str, mime: &str) -> Option<&'a str> {
-    name.filter(|_| mime == ranked)
-}
-
-/// The decode entry point on the `pf-decode` thread: dispatches to the codec's loop. All of
-/// them run until `shutdown` is set or the session closes.
+/// The decode entry point on the `pf-decode` thread: dispatches to the codec's loop, then
+/// drains the frame queue. The thread runs until `shutdown` is set or the session closes.
 ///
-/// PyroWave leaves before any of this: it is GPU compute with its own Vulkan present path
-/// ([`crate::pyro`]), sharing no MediaCodec machinery — not the codec object, not the
-/// surface handling, not the presenters. Everything below is the MediaCodec pipeline.
+/// PyroWave is GPU compute with its own Vulkan present path ([`crate::pyro`]), sharing no
+/// MediaCodec machinery — not the codec object, not the sinks. It reuses the `ASurfaceControl`
+/// layer and the helpers re-exported above. A lane that ends by itself (no decoder starts, or
+/// every rebuild comes up barren) leaves the session without video, and a queue nobody pops
+/// makes core flush it and ask the host for a keyframe every
+/// [`FLUSH_COOLDOWN`](punktfunk_core::client::FLUSH_COOLDOWN).
 pub fn run(
     client: Arc<NativeClient>,
     window: NativeWindow,
@@ -232,22 +229,11 @@ pub fn run(
     opts: DecodeOptions,
 ) {
     if client.codec == punktfunk_core::quic::CODEC_PYROWAVE {
-        crate::pyro::run(client, window, shutdown, stats, opts);
-        return;
+        crate::pyro::run(client.clone(), window, shutdown.clone(), stats, opts);
+    } else {
+        run_async(client.clone(), window, shutdown.clone(), stats, opts);
     }
-    run_async(client, window, shutdown, stats, opts);
-}
-
-#[cfg(test)]
-mod ranked_tests {
-    use super::ranked_for;
-
-    /// A codec the host moved to after the pick never gets a decoder ranked for another MIME.
-    #[test]
-    fn a_pick_names_only_the_mime_it_was_ranked_for() {
-        let pick = Some("c2.qti.hevc.decoder.low_latency");
-        assert_eq!(ranked_for(pick, "video/hevc", "video/hevc"), pick);
-        assert_eq!(ranked_for(pick, "video/hevc", "video/avc"), None);
-        assert_eq!(ranked_for(None, "video/hevc", "video/hevc"), None);
-    }
+    crate::session::drain_frames(&shutdown, || {
+        client.next_frame(std::time::Duration::from_millis(5))
+    });
 }

@@ -44,6 +44,12 @@ fn scale_action(scale: f64) -> Value {
     json!({ "Scale": { "scale": { "Specific": scale } } })
 }
 
+/// `width`×`height` at `mhz` as a custom mode. niri reads the refresh as decimal hertz.
+pub(crate) fn custom_mode_action(width: u32, height: u32, mhz: u32) -> Value {
+    let refresh = f64::from(mhz) / 1000.0;
+    json!({ "CustomMode": { "mode": { "width": width, "height": height, "refresh": refresh } } })
+}
+
 /// `skip_isolated` is biri's, and biri requires it. Stock niri ignores the field.
 fn power_off_action() -> Value {
     json!({ "PowerOffMonitors": { "skip_isolated": false } })
@@ -223,6 +229,7 @@ pub(crate) fn disable_other_heads(ours: &str, pending: &mut Vec<u64>) {
                 .map(|name| Head {
                     name: name.clone(),
                     mode: None,
+                    at: None,
                 })
                 .collect();
             pending.push(journal::push("niri", Undo::EnableHeads { heads }));
@@ -338,7 +345,7 @@ fn fills_output(window: &Window, output: Option<&Output>) -> bool {
     l.width > 0 && l.height > 0 && w >= f64::from(l.width) - 1.0 && h >= f64::from(l.height) - 1.0
 }
 
-/// Windows on head `output`, or on every head with `None`. A window on a workspace no listing
+/// Windows on `head`, or on every head with `None`. A window on a workspace no listing
 /// claims, or on none, is dropped: its head is unproven.
 fn parse_toplevels(
     windows: &[Window],
@@ -407,7 +414,8 @@ static WINDOW_GEN: AtomicU64 = AtomicU64::new(0);
 /// An event-stream reader is feeding [`WINDOW_GEN`]. Without one the counter is frozen.
 static WINDOW_READER: AtomicBool = AtomicBool::new(false);
 
-/// The event-stream thread calls this for every window or workspace event.
+/// The event-stream thread calls this for each event `events::moves_windows` passes, and on
+/// connect.
 #[allow(dead_code, reason = "called by the event-stream reader")]
 pub(crate) fn bump_window_gen() {
     WINDOW_GEN.fetch_add(1, Ordering::Relaxed);
@@ -707,6 +715,11 @@ mod tests {
         assert_eq!(
             ipc::output_request("PF-1-1", scale_action(1.5)),
             json!({"Output":{"output":"PF-1-1","action":{"Scale":{"scale":{"Specific":1.5}}}}})
+        );
+        assert_eq!(
+            ipc::output_request("PF-1-1", custom_mode_action(1920, 1080, 59_940)),
+            json!({"Output":{"output":"PF-1-1","action":{"CustomMode":{"mode":
+                {"width":1920,"height":1080,"refresh":59.94}}}}})
         );
     }
 

@@ -1,5 +1,5 @@
-// What a `punktfunk://` link is allowed to do. The connect and browse routes ran these rules
-// side by side with no test between them, and had drifted.
+// What a `punktfunk://` link is allowed to do. The connect and browse routes share these rules,
+// and a test holds them to the same verdict.
 
 import XCTest
 
@@ -59,7 +59,7 @@ final class DeepLinkRouterTests: XCTestCase {
             hosts: [saved, other], catalog: PresetCatalog(presets: []),
             session: busy, browse: false)
         guard case .notice(let text) = out else { return XCTFail("got \(out)") }
-        XCTAssertTrue(text.contains("Couch"), text)
+        XCTAssertEqual(text, String(localized: L10n.linkSessionRunning))
     }
 
     func testLinkingToTheHostAlreadyStreamingIsANoOp() throws {

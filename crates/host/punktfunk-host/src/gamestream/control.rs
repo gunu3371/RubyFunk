@@ -82,7 +82,14 @@ struct SessionAccess {
     deadline: Option<i64>,
     /// The grants record was deleted while this session was live. Terminal, like expiry.
     revoked: bool,
+    /// When the owner's lock was last asked about this device ([`LOCK_EVERY`]).
+    lock_asked: Option<std::time::Instant>,
+    /// The owner's profile no longer opens for this device. Terminal, like expiry.
+    locked_out: bool,
 }
+
+/// How often a live session asks whether the owner's profile still opens for its device.
+const LOCK_EVERY: Duration = Duration::from_secs(1);
 
 impl SessionAccess {
     /// Subscribe first, then fold the channel's current value, so a console edit racing
@@ -97,6 +104,8 @@ impl SessionAccess {
             mask: GRANT_ALL,
             deadline: None,
             revoked: false,
+            lock_asked: None,
+            locked_out: false,
         };
         if let Some(np) = registry {
             let rx = np.subscribe(&access.fp_hex);
@@ -113,7 +122,7 @@ impl SessionAccess {
 
     /// Fold one watch state. A record applies its mask and deadline. `revoked` here means
     /// the record was deleted under a live session: that ends it, as on the native plane.
-    /// Nothing but a console edit may widen a live session (per-client-access §6.7).
+    /// Nothing but a console edit may widen a live session (per-client-access §5).
     fn fold(&mut self, st: crate::native_pairing::AccessState) {
         self.revoked = st.revoked;
         self.mask = if st.revoked { 0 } else { st.grants };
@@ -139,6 +148,20 @@ impl SessionAccess {
     fn expired(&self, now_unix: i64) -> bool {
         self.revoked || self.deadline.is_some_and(|d| now_unix >= d)
     }
+
+    /// Asks the owner's lock about this device once per [`LOCK_EVERY`]: a lock or a sign-out
+    /// that leaves it off the owner's list ends the session.
+    fn ask_lock(&mut self, state: &AppState) {
+        let now = std::time::Instant::now();
+        if self
+            .lock_asked
+            .is_some_and(|at| now.duration_since(at) < LOCK_EVERY)
+        {
+            return;
+        }
+        self.lock_asked = Some(now);
+        self.locked_out |= !super::nvhttp::owner_opens(state, Some(&self.fp_hex));
+    }
 }
 
 /// The virtual Xbox pad this session presents, and the only place this plane picks a backend.
@@ -150,7 +173,7 @@ impl SessionAccess {
 /// `xinputhid` exists, XUSB where it does not, `PUNKTFUNK_XBOX_BACKEND` overriding both.
 ///
 /// Elsewhere there is no choice: Linux is one uinput X-Box pad; other platforms drop events.
-enum SessionPads {
+enum PadDevices {
     /// Linux uinput / the Windows XUSB companion — `crate::inject::gamepad`.
     Xusb(GamepadManager),
     /// Windows UMDF HID Xbox pad — the native plane's default.
@@ -158,32 +181,157 @@ enum SessionPads {
     Hid(crate::inject::xbox_windows::XboxWindowsManager),
 }
 
+/// This session's pads, made under host-wide OS slots ([`crate::inject::pad_pool`]). Every
+/// client numbers its first pad 0, and the OS names a pad by its index, so the wire index
+/// is never the device's: a native session beside this one holds slots too.
+struct SessionPads {
+    dev: PadDevices,
+    slots: crate::inject::pad_pool::PadSlotMap<'static>,
+    /// When each wire pad's removal frame came. Its slot goes back after
+    /// [`PAD_RELEASE_GRACE`], once the device and its mailbox are gone.
+    removed_at: [Option<std::time::Instant>; MAX_PADS],
+    /// Native sessions sharing one of these slots post into it ([`crate::inject::pad_buddy`]).
+    buddy: crate::inject::pad_buddy::BuddyMember,
+    /// Each present wire pad's last frame, written again when a buddy moves.
+    last: [Option<GamepadFrame>; MAX_PADS],
+    /// The buddy-post stamp last written, by OS slot.
+    posts_seen: [u32; MAX_PADS],
+}
+
+/// The managers' 300 ms unplug grace plus one pump, as the native plane waits.
+const PAD_RELEASE_GRACE: Duration = Duration::from_millis(400);
+
 impl SessionPads {
     fn new() -> SessionPads {
-        #[cfg(target_os = "windows")]
-        if crate::native::gamepad::windows_xbox_hid() {
-            return SessionPads::Hid(crate::inject::xbox_windows::XboxWindowsManager::new());
-        }
-        SessionPads::Xusb(GamepadManager::new())
+        SessionPads::with_slots(crate::inject::pad_pool::PadSlotMap::default())
     }
 
-    /// Apply one decoded controller event (create/destroy by mask, then state).
+    fn with_slots(slots: crate::inject::pad_pool::PadSlotMap<'static>) -> SessionPads {
+        #[cfg(target_os = "windows")]
+        let dev = if crate::native::gamepad::windows_xbox_hid() {
+            PadDevices::Hid(crate::inject::xbox_windows::XboxWindowsManager::new())
+        } else {
+            PadDevices::Xusb(GamepadManager::new())
+        };
+        #[cfg(not(target_os = "windows"))]
+        let dev = PadDevices::Xusb(GamepadManager::new());
+        SessionPads {
+            dev,
+            slots,
+            removed_at: [None; MAX_PADS],
+            buddy: crate::inject::pad_buddy::BuddyMember::new(crate::inject::pad_buddy::global()),
+            last: [None; MAX_PADS],
+            posts_seen: [0; MAX_PADS],
+        }
+    }
+
+    /// Apply one decoded controller event (create/destroy by mask, then state) in OS-slot space.
     fn handle(&mut self, ev: &GamepadEvent) {
-        match self {
-            SessionPads::Xusb(m) => m.handle(ev),
+        let Some(ev) = self.in_slot_space(ev, std::time::Instant::now()) else {
+            return;
+        };
+        match &mut self.dev {
+            PadDevices::Xusb(m) => m.handle(&ev),
             #[cfg(target_os = "windows")]
-            SessionPads::Hid(m) => m.handle(ev),
+            PadDevices::Hid(m) => m.handle(&ev),
+        }
+    }
+
+    /// The event renumbered to the slot its device is made under, `active_mask` included, with
+    /// the slot's buddy posts folded in. A present pad claims its slot; a removal never mints
+    /// one. `None`: out of range, a removal of a pad that holds no slot, or every slot held.
+    fn in_slot_space(
+        &mut self,
+        ev: &GamepadEvent,
+        now: std::time::Instant,
+    ) -> Option<GamepadEvent> {
+        let (wire, present) = match ev {
+            GamepadEvent::State(f) => {
+                let wire = usize::try_from(f.index).ok().filter(|&w| w < MAX_PADS)?;
+                (wire, f.active_mask & (1 << wire) != 0)
+            }
+            GamepadEvent::Arrival { index, .. } => (usize::from(*index), true),
+        };
+        let slot = if present {
+            let slot = self.slots.claim_for(wire)?;
+            self.removed_at[wire] = None;
+            slot
+        } else {
+            let slot = self.slots.slot_of(wire)?;
+            self.removed_at[wire] = Some(now);
+            self.buddy.stop_leading(slot);
+            slot
+        };
+        if let GamepadEvent::State(f) = *ev {
+            self.last[wire] = present.then_some(f);
+        }
+        let hub = self.buddy.hub();
+        Some(match *ev {
+            GamepadEvent::State(f) => {
+                let f = GamepadFrame {
+                    index: i16::from(slot),
+                    active_mask: self.slots.os_mask(f.active_mask),
+                    ..f
+                };
+                GamepadEvent::State(if present { hub.merge_into(slot, f) } else { f })
+            }
+            GamepadEvent::Arrival {
+                kind,
+                capabilities,
+                audio_caps,
+                ..
+            } => GamepadEvent::Arrival {
+                index: slot,
+                kind,
+                capabilities,
+                audio_caps,
+            },
+        })
+    }
+
+    /// A buddy moved a slot one of these pads is on: write its last frame again.
+    fn follow_buddies(&mut self) {
+        for wire in 0..MAX_PADS {
+            let (Some(f), Some(slot)) = (self.last[wire], self.slots.slot_of(wire)) else {
+                continue;
+            };
+            let stamp = self.buddy.hub().posts_gen(slot);
+            if stamp != self.posts_seen[usize::from(slot)] {
+                self.posts_seen[usize::from(slot)] = stamp;
+                self.handle(&GamepadEvent::State(f));
+            }
+        }
+    }
+
+    /// Hand back the slots of pads removed at least [`PAD_RELEASE_GRACE`] ago.
+    fn release_removed(&mut self, now: std::time::Instant) {
+        for wire in 0..MAX_PADS {
+            if self.removed_at[wire].is_some_and(|t| now.duration_since(t) >= PAD_RELEASE_GRACE) {
+                self.removed_at[wire] = None;
+                self.slots.release(wire);
+            }
         }
     }
 
     /// Pump force-feedback every tick: games block inside the kernel handshake until answered.
     /// HID rich-feedback is discarded — GameStream's rumble (`0x010B`) carries the two handle
-    /// motors only, so trigger levels are dropped at the call site.
-    fn pump_rumble(&mut self, rumble: impl FnMut(u16, u16, u16, u16, u16)) {
-        match self {
-            SessionPads::Xusb(m) => m.pump_rumble(rumble),
+    /// motors only, so trigger levels are dropped at the call site. `rumble` gets the client's
+    /// wire index; feedback from a slot this session does not hold is dropped. Buddy posts are
+    /// followed here, and the rumble goes to the slot's buddies too.
+    fn pump_rumble(&mut self, mut rumble: impl FnMut(u16, u16, u16, u16, u16)) {
+        self.release_removed(std::time::Instant::now());
+        self.follow_buddies();
+        let (slots, buddy) = (&self.slots, &mut self.buddy);
+        let to_wire = |slot: u16, low, high, lt, rt| {
+            if let Some(wire) = u8::try_from(slot).ok().and_then(|s| slots.wire_of(s)) {
+                buddy.lead_rumble(slot as u8, (low, high, lt, rt));
+                rumble(wire as u16, low, high, lt, rt);
+            }
+        };
+        match &mut self.dev {
+            PadDevices::Xusb(m) => m.pump_rumble(to_wire),
             #[cfg(target_os = "windows")]
-            SessionPads::Hid(m) => m.pump(rumble, |_| {}),
+            PadDevices::Hid(m) => m.pump(to_wire, |_| {}),
         }
     }
 }
@@ -216,6 +364,10 @@ pub(crate) fn sync(state: &Arc<AppState>) -> Result<()> {
         (true, false) => {
             let r = slot.take().expect("slot checked non-empty");
             r.stop.store(true, Ordering::SeqCst);
+            // A datagram ends the loop's quiet one-second read; the filter drops it unread.
+            if let Ok(poke) = UdpSocket::bind(("127.0.0.1", 0)) {
+                let _ = poke.send_to(&[0], ("127.0.0.1", CONTROL_PORT));
+            }
             // Join so the socket is closed before a re-pair rebinds. Bounded: the loop
             // ticks every 2 ms, plus ~100 ms farewell flush if a client was connected.
             let _ = r.thread.join();
@@ -231,15 +383,52 @@ pub(crate) fn sync(state: &Arc<AppState>) -> Result<()> {
 
 /// [`rusty_enet::Socket`] that drops datagrams whose source IP is not the launch owner's.
 ///
-/// rusty_enet 0.4.0 has no setter for `maximum_waiting_data` (C default 32 MiB of per-peer
-/// reassembly), so an unauthenticated LAN peer can pin 32 MiB × `peer_limit` and occupy
-/// slots. Filter here, before ENet allocates per-peer state.
+/// Filtered here, before ENet allocates per-peer state, so an unauthenticated LAN peer
+/// occupies no slot and holds no reassembly memory.
 ///
 /// The launch is read live: no `/launch` → drop every datagram (nothing on this port is
 /// legitimate yet; `accept_connect` agrees). With a launch, only the owner's IP passes.
+///
+/// ENet dispatches what a receive pass read only once `receive` reports none. So a pass's
+/// first read waits up to `idle`, the loop's tick, and every read after a datagram is
+/// non-blocking: the pass ends at the first empty read, not one `idle` later.
 struct OwnerFilteredSocket {
     inner: UdpSocket,
     state: Arc<AppState>,
+    /// The read timeout of a pass's first read: [`IDLE_TICK`] in service, [`QUIET_TICK`] with
+    /// nothing owed.
+    idle: Duration,
+    /// The socket is non-blocking: this pass read a datagram.
+    draining: bool,
+}
+
+impl OwnerFilteredSocket {
+    fn new(inner: UdpSocket, state: Arc<AppState>, idle: Duration) -> OwnerFilteredSocket {
+        OwnerFilteredSocket {
+            inner,
+            state,
+            idle,
+            draining: false,
+        }
+    }
+
+    /// The next read's timeout.
+    fn pace(&mut self, idle: Duration) -> std::io::Result<()> {
+        if self.idle != idle {
+            self.inner.set_read_timeout(Some(idle))?;
+            self.idle = idle;
+        }
+        Ok(())
+    }
+
+    /// Non-blocking while a pass drains what is queued; blocking under `idle` otherwise.
+    fn drain(&mut self, on: bool) -> std::io::Result<()> {
+        if self.draining != on {
+            self.inner.set_nonblocking(on)?;
+            self.draining = on;
+        }
+        Ok(())
+    }
 }
 
 impl rusty_enet::Socket for OwnerFilteredSocket {
@@ -248,11 +437,11 @@ impl rusty_enet::Socket for OwnerFilteredSocket {
 
     fn init(&mut self, opts: rusty_enet::SocketOptions) -> Result<(), std::io::Error> {
         rusty_enet::Socket::init(&mut self.inner, opts)?;
-        // Blocking socket, 2 ms read timeout, re-asserted after inner init (which may set
-        // nonblocking). Idle tick is the empty receive; an arriving datagram wakes immediately.
-        // `receive` maps the timeout back to the non-blocking contract rusty_enet expects.
+        // Blocking under the `idle` read timeout, re-asserted after the inner init sets
+        // non-blocking. `receive` maps the timeout to the none rusty_enet expects.
         self.inner.set_nonblocking(false)?;
-        self.inner.set_read_timeout(Some(Duration::from_millis(2)))
+        self.draining = false;
+        self.inner.set_read_timeout(Some(self.idle))
     }
 
     fn send(&mut self, address: Self::Address, buffer: &[u8]) -> Result<usize, std::io::Error> {
@@ -263,11 +452,14 @@ impl rusty_enet::Socket for OwnerFilteredSocket {
         &mut self,
         buffer: &mut [u8; rusty_enet::MTU_MAX],
     ) -> Result<Option<(Self::Address, rusty_enet::PacketReceived)>, std::io::Error> {
-        // Loop so a dropped non-owner datagram does not starve a following owner one.
-        // Timeout is `WouldBlock` on Unix and `TimedOut` on Windows; both map to `Ok(None)`.
-        loop {
+        // Any datagram, kept or dropped, turns the reads after it non-blocking; every return
+        // without one turns the socket back to the `idle` wait, so the loop never spins. Past
+        // `MAX_DROPS_PER_RECEIVE` drops it reports none, so ENet's ACK and timeout pass runs.
+        // Timeout is `WouldBlock` on Unix and `TimedOut` on Windows; both mean empty.
+        for _ in 0..MAX_DROPS_PER_RECEIVE {
             match rusty_enet::Socket::receive(&mut self.inner, buffer) {
                 Ok(Some((addr, received))) => {
+                    self.drain(true)?;
                     // Decide before rusty_enet allocates per-peer reassembly. No live
                     // launch → drop; launch with a known owner IP → keep only that IP.
                     let launch = *self.state.launch.lock().unwrap_or_else(|e| e.into_inner());
@@ -277,20 +469,38 @@ impl rusty_enet::Socket for OwnerFilteredSocket {
                         _ => return Ok(Some((addr, received))),
                     }
                 }
-                Ok(None) => return Ok(None),
+                Ok(None) => break,
                 Err(e)
                     if matches!(
                         e.kind(),
                         std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
                     ) =>
                 {
-                    return Ok(None)
+                    break
                 }
-                Err(e) => return Err(e),
+                Err(e) => {
+                    self.drain(false)?;
+                    return Err(e);
+                }
             }
         }
+        self.drain(false)?;
+        Ok(None)
     }
 }
+
+/// Datagrams one [`OwnerFilteredSocket::receive`] reads and drops before it reports none.
+/// ENet sends ACKs, checks timeouts and dispatches only once `receive` returns none, and a
+/// flood from another host never leaves the read empty.
+const MAX_DROPS_PER_RECEIVE: usize = 64;
+
+/// The control loop's tick: the longest a receive pass waits for a datagram, and about the
+/// longest the pumps (force-feedback answers, rumble, key repeat) wait between runs.
+const IDLE_TICK: Duration = Duration::from_millis(2);
+
+/// The tick while nothing is owed: no launch, no tracked peer, every ENet peer disconnected.
+/// A connect datagram still ends the wait at once.
+const QUIET_TICK: Duration = Duration::from_secs(1);
 
 /// Admit a fresh ENet connect only behind a live `/launch` (Moonlight connects after
 /// RTSP, so there is no legitimate connect without one). When both sides captured the
@@ -305,15 +515,20 @@ fn accept_connect(launch: Option<LaunchSession>, from: Option<IpAddr>) -> bool {
     }
 }
 
-fn spawn(state: Arc<AppState>) -> Result<Running> {
-    let socket = UdpSocket::bind(("0.0.0.0", CONTROL_PORT)).context("bind control UDP")?;
-    // Blocking-with-timeout, not nonblocking: `Host::new` calls `init`, which installs
-    // the 2 ms read timeout that wakes the service loop on packet arrival.
+/// Largest control packet either side sends or accepts. Moonlight's control messages run to a
+/// few hundred bytes; ENet's default is 32 MiB.
+const MAX_CONTROL_PACKET: usize = 64 * 1024;
+
+/// Most one peer may hold received but not yet dispatched. ENet's default, 32 MiB, is pinned
+/// per peer slot.
+const MAX_WAITING_DATA: usize = 1024 * 1024;
+
+/// The control stream's ENet host: Moonlight's channel count, four peers, and the two caps
+/// above in place of ENet's defaults. The session and the tests both build it here.
+fn control_host<S: rusty_enet::Socket>(socket: S) -> Result<Host<S>> {
+    // `Host::new` calls `init`, which installs the idle read timeout that paces the loop.
     let mut host = Host::new(
-        OwnerFilteredSocket {
-            inner: socket,
-            state: state.clone(),
-        },
+        socket,
         HostSettings {
             peer_limit: 4,
             // Moonlight uses CTRL_CHANNEL_COUNT (0x30) and sends gamepad on 0x10+n.
@@ -323,6 +538,16 @@ fn spawn(state: Arc<AppState>) -> Result<Running> {
         },
     )
     .map_err(|e| anyhow!("ENet host init: {e:?}"))?;
+    host.set_maximum_packet_size(MAX_CONTROL_PACKET)
+        .map_err(|e| anyhow!("cap the ENet packet size: {e:?}"))?;
+    host.set_maximum_waiting_data(MAX_WAITING_DATA)
+        .map_err(|e| anyhow!("cap the ENet waiting data: {e:?}"))?;
+    Ok(host)
+}
+
+fn spawn(state: Arc<AppState>) -> Result<Running> {
+    let socket = UdpSocket::bind(("0.0.0.0", CONTROL_PORT)).context("bind control UDP")?;
+    let mut host = control_host(OwnerFilteredSocket::new(socket, state.clone(), IDLE_TICK))?;
     tracing::info!(port = CONTROL_PORT, "ENet control listening");
 
     let stop = Arc::new(AtomicBool::new(false));
@@ -342,6 +567,7 @@ fn spawn(state: Arc<AppState>) -> Result<Running> {
                 // reaches the wire, then exit. Dropping `host` closes the socket.
                 if stop_seen.load(Ordering::SeqCst) {
                     if peer.farewell(&mut host) {
+                        let _ = host.socket_mut().pace(IDLE_TICK);
                         // ~100 ms (50 × 2 ms timeout) for ENet to emit termination and the
                         // disconnect handshake. Each empty receive already blocks 2 ms.
                         for _ in 0..50 {
@@ -357,7 +583,22 @@ fn spawn(state: Arc<AppState>) -> Result<Running> {
                 // below then tells the client.
                 state.end_if_preempted();
                 tick_access(&mut access, &state, &mut peer, &inj_tx);
-                loop {
+                let quiet = peer.id.is_none()
+                    && state
+                        .launch
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .is_none()
+                    && host
+                        .peers()
+                        .all(|p| p.state() == rusty_enet::PeerState::Disconnected);
+                let _ = host
+                    .socket_mut()
+                    .pace(if quiet { QUIET_TICK } else { IDLE_TICK });
+                // Events as they come, but a steady stream still yields to the pumps below once
+                // a tick. What ENet holds back goes out first in the next pass.
+                let pump_by = std::time::Instant::now() + IDLE_TICK;
+                while std::time::Instant::now() < pump_by {
                     match host.service() {
                         Ok(Some(event)) => match event {
                             Event::Connect { peer: p, .. } => {
@@ -442,8 +683,8 @@ fn spawn(state: Arc<AppState>) -> Result<Running> {
                 }
                 peer.pump_outbound(&mut host, &state);
                 peer.pump_repeat(&inj_tx, access.as_ref().map(|a| a.mask).unwrap_or(GRANT_ALL));
-                // ENet handshake/keepalive/retransmit pacing is the socket's 2 ms read
-                // timeout in the drain above. Do not sleep on top of it.
+                // ENet handshake/keepalive/retransmit pacing is the receive pass's idle wait
+                // above. Do not sleep on top of it.
             }
         })
         .context("spawn control thread")?;
@@ -451,7 +692,8 @@ fn spawn(state: Arc<AppState>) -> Result<Running> {
 }
 
 /// Each 2 ms tick: resolve on a new owner, fold a console edit (watch poll), and cut the
-/// session the tick the deadline passes. Events read the mask this leaves.
+/// session the tick the deadline passes or, within [`LOCK_EVERY`], once the owner's profile
+/// stops opening for its device. Events read the mask this leaves.
 fn tick_access(
     access: &mut Option<SessionAccess>,
     state: &AppState,
@@ -476,14 +718,19 @@ fn tick_access(
             peer.withdraw(lost, inj_tx);
         }
     }
+    if let Some(a) = access.as_mut() {
+        a.ask_lock(state);
+    }
     if let Some(a) = access
         .as_ref()
-        .filter(|a| a.expired(crate::clock::unix_secs()))
+        .filter(|a| a.locked_out || a.expired(crate::clock::unix_secs()))
     {
         // Expiry ends the session as a decision, not a network drop. `quit_session`
         // clears `launch`; the host-side-ended arm then sends TERMINATION + disconnect
         // (GameStream has no AccessUpdate).
-        let why = if a.revoked {
+        let why = if a.locked_out {
+            "the owner's profile no longer opens for this device"
+        } else if a.revoked {
             "gamestream access record removed"
         } else {
             "gamestream access expired"
@@ -785,7 +1032,8 @@ fn on_receive(
 }
 
 /// Apply a loss-recovery request to what the video thread drains: `rfi_range`,
-/// `force_idr`, the loss counters.
+/// `force_idr`, the loss counters. An RFI or keyframe ask also pokes the video thread's
+/// wait, so the ask goes out this tick instead of at the next frame.
 fn note_loss_recovery(state: &AppState, msg: ControlMsg) {
     match msg {
         ControlMsg::InvalidateFrames(first, last) => {
@@ -797,12 +1045,14 @@ fn note_loss_recovery(state: &AppState, msg: ControlMsg) {
                 None => (first, last),
             });
             drop(slot);
+            poke_video(state);
             tracing::debug!(first, last, "control: RFI request → invalidate ref frames");
         }
         ControlMsg::Keyframe(ty) => {
             state
                 .force_idr
                 .store(true, std::sync::atomic::Ordering::SeqCst);
+            poke_video(state);
             tracing::debug!(ty = %format_args!("{ty:#06x}"), "control: keyframe request");
         }
         ControlMsg::LossStats {
@@ -836,6 +1086,19 @@ fn note_loss_recovery(state: &AppState, msg: ControlMsg) {
             }
         }
         ControlMsg::Ignored | ControlMsg::Input => {}
+    }
+}
+
+/// Fire the running source's poke ([`super::GsState::video_poke`]), after the ask is stored.
+fn poke_video(state: &AppState) {
+    let poke = state
+        .gs
+        .video_poke
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    if let Some(poke) = poke {
+        poke();
     }
 }
 
@@ -910,9 +1173,9 @@ fn hdr_mode_plaintext(enabled: bool, m: &HdrMeta) -> Vec<u8> {
 /// silent looks like the host fell over (frozen last frame, or `-1` after disconnect).
 ///
 /// Type `0x0109` from `packetTypesGen7Enc[IDX_TERMINATION]`. The client picks that table
-/// iff `APP_VERSION_AT_LEAST(7, 1, 431)`; [`super::APP_VERSION`] is exactly `7.1.431`.
-/// Do not derive the type from [`NonceKind`] — that sent `0x0100` (plain table) to a
-/// client on the encrypted table, which ignored it. Pin: moonlight-common-c `ControlStream.c`.
+/// iff `APP_VERSION_AT_LEAST(7, 1, 431)`, which [`super::APP_VERSION`] meets. Do not derive
+/// the type from `NonceKind`: a client on the encrypted table ignores the plain table's
+/// `0x0100`. Pin: moonlight-common-c `ControlStream.c`.
 ///
 /// Payload is a big-endian `u32` (extended ≥6-byte branch; the short branch is LE `u16`).
 /// `0x80030023` is `NVST_DISCONN_SERVER_TERMINATED_CLOSED` → `ML_ERROR_GRACEFUL_TERMINATION`
@@ -962,6 +1225,166 @@ mod tests {
         // Address unknown on one side → launch-present only.
         assert!(super::accept_connect(launched(Some(owner)), None));
         assert!(super::accept_connect(launched(None), Some(other)));
+    }
+
+    /// A flood of non-owner datagrams makes `receive` report none after the drop cap, so ENet's
+    /// ACK and timeout pass runs; the datagrams behind the cap are read by the next call.
+    #[test]
+    fn a_non_owner_flood_does_not_hold_receive() {
+        use rusty_enet::Socket;
+        let state = super::super::test_state();
+        let (mut sock, to) = filtered(&state, std::time::Duration::from_millis(500));
+        let sender = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let other: std::net::IpAddr = "10.9.9.9".parse().unwrap();
+        *state.launch.lock().unwrap() = launched(Some(other));
+        for _ in 0..super::MAX_DROPS_PER_RECEIVE + 5 {
+            sender.send_to(&[1], to).unwrap();
+        }
+        let mut buf = [0u8; rusty_enet::MTU_MAX];
+        assert!(sock.receive(&mut buf).unwrap().is_none());
+        *state.launch.lock().unwrap() = launched(Some(sender.local_addr().unwrap().ip()));
+        assert!(
+            sock.receive(&mut buf).unwrap().is_some(),
+            "the datagrams behind the cap stay queued for the owner"
+        );
+    }
+
+    /// A filtered socket on loopback, initialised as `Host::new` does, whose first read of a
+    /// pass waits `idle`.
+    fn filtered(
+        state: &std::sync::Arc<crate::host::AppState>,
+        idle: std::time::Duration,
+    ) -> (super::OwnerFilteredSocket, std::net::SocketAddr) {
+        use rusty_enet::Socket;
+        let inner = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let to = inner.local_addr().unwrap();
+        let mut sock = super::OwnerFilteredSocket::new(inner, state.clone(), idle);
+        sock.init(rusty_enet::SocketOptions {
+            receive_buffer: 0,
+            send_buffer: 0,
+        })
+        .unwrap();
+        (sock, to)
+    }
+
+    /// The read after a datagram never waits, since ENet dispatches that datagram only once a
+    /// read comes back empty. The next pass's first read waits the idle timeout again.
+    #[test]
+    fn the_read_after_a_datagram_does_not_wait() {
+        use rusty_enet::Socket;
+        let idle = std::time::Duration::from_millis(500);
+        let state = launched_state();
+        let (mut sock, to) = filtered(&state, idle);
+        let sender = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        sender.send_to(&[1], to).unwrap();
+        let mut buf = [0u8; rusty_enet::MTU_MAX];
+        assert!(sock.receive(&mut buf).unwrap().is_some());
+        let drained = std::time::Instant::now();
+        assert!(sock.receive(&mut buf).unwrap().is_none());
+        assert!(
+            drained.elapsed() < idle / 2,
+            "the pass ends at the first empty read"
+        );
+        let waited = std::time::Instant::now();
+        assert!(sock.receive(&mut buf).unwrap().is_none());
+        assert!(waited.elapsed() >= idle / 2, "an idle pass waits");
+    }
+
+    /// Through a real ENet pair: a packet's `Event::Receive` leaves the pass that read it, not
+    /// one idle timeout later.
+    #[test]
+    fn an_enet_packet_is_dispatched_without_the_idle_wait() {
+        use rusty_enet::{Event, Host, HostSettings, Packet};
+        use std::time::{Duration, Instant};
+        let idle = Duration::from_millis(500);
+        let (sock, to) = filtered(&launched_state(), idle);
+        let (tx, rx) = channel();
+        let server = std::thread::spawn(move || {
+            let mut host = Host::new(sock, HostSettings::default()).unwrap();
+            let end = Instant::now() + Duration::from_secs(20);
+            while Instant::now() < end {
+                if let Ok(Some(Event::Receive { .. })) = host.service() {
+                    let _ = tx.send(Instant::now());
+                    return;
+                }
+            }
+        });
+        let client_sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let mut client = Host::new(client_sock, HostSettings::default()).unwrap();
+        let id = client.connect(to, 1, 0).unwrap().id();
+        let end = Instant::now() + Duration::from_secs(20);
+        while !matches!(client.service(), Ok(Some(Event::Connect { .. }))) {
+            assert!(Instant::now() < end, "the client connects");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let sent = Instant::now();
+        client
+            .peer_mut(id)
+            .send(0, &Packet::reliable(&[1, 2, 3][..]))
+            .unwrap();
+        client.flush();
+        let got = rx
+            .recv_timeout(Duration::from_secs(20))
+            .expect("the host receives the packet");
+        assert!(
+            got.duration_since(sent) < idle / 2,
+            "dispatched {:?} after the send",
+            got.duration_since(sent)
+        );
+        server.join().unwrap();
+    }
+
+    /// The session's own host: a control-sized packet arrives, and one past
+    /// `MAX_CONTROL_PACKET` is never reassembled or dispatched.
+    #[test]
+    fn the_control_host_drops_a_packet_over_its_cap() {
+        use rusty_enet::{Event, Host, HostSettings, Packet};
+        use std::time::{Duration, Instant};
+        let (sock, to) = filtered(&launched_state(), Duration::from_millis(2));
+        let (tx, rx) = channel();
+        let server = std::thread::spawn(move || {
+            let mut host = super::control_host(sock).unwrap();
+            assert_eq!(host.maximum_packet_size(), super::MAX_CONTROL_PACKET);
+            assert_eq!(host.maximum_waiting_data(), super::MAX_WAITING_DATA);
+            let end = Instant::now() + Duration::from_secs(8);
+            while Instant::now() < end {
+                if let Ok(Some(Event::Receive { packet, .. })) = host.service() {
+                    let _ = tx.send(packet.data().len());
+                }
+            }
+        });
+        let client_sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let mut client = Host::new(client_sock, HostSettings::default()).unwrap();
+        let id = client.connect(to, 1, 0).unwrap().id();
+        let end = Instant::now() + Duration::from_secs(20);
+        while !matches!(client.service(), Ok(Some(Event::Connect { .. }))) {
+            assert!(Instant::now() < end, "the client connects");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let small = [7u8; 200];
+        let over = vec![0u8; super::MAX_CONTROL_PACKET + 1];
+        client
+            .peer_mut(id)
+            .send(0, &Packet::reliable(&small[..]))
+            .unwrap();
+        client
+            .peer_mut(id)
+            .send(0, &Packet::reliable(&over[..]))
+            .unwrap();
+        // Keep servicing the client: the fragments go out, and go out again unacknowledged.
+        let mut got = Vec::new();
+        let end = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < end {
+            let _ = client.service();
+            got.extend(rx.try_iter());
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(
+            got,
+            vec![200],
+            "only the control-sized packet is dispatched"
+        );
+        server.join().unwrap();
     }
 
     /// Wrong type table or reason endianness is ignored by the client (frozen stream or
@@ -1274,10 +1697,16 @@ mod tests {
     }
 
     /// RFI with a range merges into what the video thread has not drained; without a usable
-    /// range, and on 0x0302 / 0x0305, it is a keyframe. Loss reports add up per report.
+    /// range, and on 0x0302 / 0x0305, it is a keyframe. Each of those pokes the video thread;
+    /// loss reports only add up per report.
     #[test]
     fn loss_recovery_requests_land_in_the_shared_state() {
         let state = launched_state();
+        let pokes = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let counted = pokes.clone();
+        *state.gs.video_poke.lock().unwrap() = Some(std::sync::Arc::new(move || {
+            counted.fetch_add(1, Ordering::SeqCst);
+        }));
         let mut peer = super::ControlPeer::new();
         let (tx, _rx) = channel();
         let mut seq = 0u32;
@@ -1304,6 +1733,7 @@ mod tests {
             send(&msg(ty, &[]));
             assert!(state.force_idr.load(Ordering::SeqCst), "{ty:#06x}");
         }
+        assert_eq!(pokes.load(Ordering::SeqCst), 5, "every ask pokes");
         send(&loss(3));
         send(&loss(0));
         send(&loss(-4)); // a negative count is none
@@ -1318,6 +1748,120 @@ mod tests {
         send(&msg(0x5502, &[0; 10]));
         assert_eq!(state.loss_stats.reports.load(Ordering::Relaxed), 5);
         assert_eq!(state.counters.input_events.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            pokes.load(Ordering::SeqCst),
+            5,
+            "a loss report pokes nothing"
+        );
+    }
+
+    /// A source whose paced wait runs to its deadline unless its poke fires.
+    #[derive(Default)]
+    struct Waiting(std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>);
+
+    impl pf_capture::Feed for Waiting {
+        fn wait_arrival(&mut self, _deadline: std::time::Instant) {}
+
+        fn wait_paced(
+            &mut self,
+            _not_before: std::time::Instant,
+            deadline: std::time::Instant,
+        ) -> pf_capture::Paced {
+            let (poked, wake) = &*self.0;
+            let mut poked = poked.lock().unwrap();
+            while !*poked {
+                let left = deadline.saturating_duration_since(std::time::Instant::now());
+                if left.is_zero() {
+                    return pf_capture::Paced::Due;
+                }
+                poked = wake.wait_timeout(poked, left).unwrap().0;
+            }
+            *poked = false;
+            pf_capture::Paced::Poked
+        }
+
+        fn arrival_poke(&self) -> Option<std::sync::Arc<dyn Fn() + Send + Sync>> {
+            let shared = self.0.clone();
+            Some(std::sync::Arc::new(move || {
+                *shared.0.lock().unwrap() = true;
+                shared.1.notify_all();
+            }))
+        }
+    }
+
+    impl crate::capture::Capturer for Waiting {
+        fn next_frame(
+            &mut self,
+            _budget: pf_capture::FirstFrame,
+        ) -> anyhow::Result<crate::capture::CapturedFrame> {
+            anyhow::bail!("a wait-only source")
+        }
+
+        fn feed(&mut self) -> Option<&mut dyn pf_capture::Feed> {
+            Some(self)
+        }
+    }
+
+    /// Encodes nothing.
+    struct NoEncoder;
+
+    impl crate::encode::Encoder for NoEncoder {
+        fn submit(&mut self, _frame: &crate::capture::CapturedFrame) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn poll(&mut self) -> anyhow::Result<Option<crate::encode::EncodedFrame>> {
+            Ok(None)
+        }
+        fn flush(&mut self) -> anyhow::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// An RFI ends the video thread's tick wait through the poke its source published, rather
+    /// than at the keep-alive three seconds out.
+    #[test]
+    fn an_rfi_ends_the_video_tick_wait() {
+        use std::time::{Duration, Instant};
+        let state = launched_state();
+        let mut source = Waiting::default();
+        super::super::stream::publish_poke(&mut source, &state.gs.video_poke);
+        let interval = Duration::from_secs(2);
+        let waiter = std::thread::spawn(move || {
+            let frame = crate::capture::CapturedFrame {
+                width: 4,
+                height: 4,
+                pts_ns: 0,
+                format: crate::capture::PixelFormat::Bgrx,
+                payload: pf_frame::FramePayload::Cpu(vec![0; 64]),
+                cursor: None,
+                provenance: Default::default(),
+            };
+            let start = Instant::now();
+            let mut credit = crate::send_pacing::CaptureCredit::new(start - interval * 4);
+            let mut next = start + interval;
+            crate::send_pacing::wait_next_tick(
+                &mut source,
+                &mut NoEncoder,
+                &frame,
+                &mut credit,
+                &mut next,
+                None,
+                interval,
+                None,
+            );
+            start.elapsed()
+        });
+        let mut peer = super::ControlPeer::new();
+        let (tx, _rx) = channel();
+        super::on_receive(
+            &state,
+            &client_seal(0, &rfi(40, 47)),
+            &mut peer,
+            &tx,
+            GRANT_ALL,
+        );
+        let waited = waiter.join().unwrap();
+        assert!(waited < interval, "the ask ended the wait after {waited:?}");
     }
 
     /// Every decodable input is one mask test: granted → injected and counted, otherwise
@@ -1451,6 +1995,56 @@ mod tests {
         }
     }
 
+    /// A live session ends within a second once the owner's profile stops opening for its
+    /// device: a lock without it, or a sign-out. A listed device plays on.
+    #[test]
+    fn a_session_ends_when_the_owner_s_lock_shuts_its_device_out() {
+        let owner = [0xcd; 32];
+        let fp_hex = hex::encode(owner);
+        let dir = crate::test_support::scratch();
+        let path = dir.join("profiles.json");
+        let profiles = crate::profiles::Profiles::load_with(Some(path), None);
+        profiles.ensure_owner("box").unwrap();
+        let owner_id = profiles.owner_id().unwrap();
+        let profiles = std::sync::Arc::new(profiles);
+        let state = launched_state();
+        *state.launch.lock().unwrap() = launched(None).map(|l| super::LaunchSession {
+            gcm_key: KEY,
+            owner_fp: Some(owner),
+            ..l
+        });
+        assert!(state.profiles.set(profiles.clone()).is_ok());
+        let device = pf_seats::ipc::Device {
+            fingerprint: fp_hex.clone(),
+            name: "Moonlight".into(),
+        };
+        let locked = profiles.locks().edit(&owner_id, |lock, now| {
+            lock.locked = true;
+            lock.admit(&device, now, true)
+        });
+        assert!(locked.unwrap());
+        let mut access = None;
+        let mut peer = super::ControlPeer::new();
+        let (tx, _rx) = channel();
+        super::tick_access(&mut access, &state, &mut peer, &tx);
+        assert!(
+            state.launch.lock().unwrap().is_some(),
+            "on the list: it plays"
+        );
+
+        let signed_out = profiles.locks().edit(&owner_id, |lock, _| {
+            lock.list.sign_out(Some(&fp_hex));
+        });
+        signed_out.unwrap();
+        let deadline = std::time::Instant::now() + super::LOCK_EVERY * 3;
+        while state.launch.lock().unwrap().is_some() {
+            assert!(std::time::Instant::now() < deadline, "the session ended");
+            super::tick_access(&mut access, &state, &mut peer, &tx);
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(access.is_none());
+    }
+
     /// A grant withdrawn mid-press lets go of what it covered: the key-up the client can no
     /// longer send goes out from here, the pads rest, and what the other grants hold stays.
     #[test]
@@ -1522,5 +2116,68 @@ mod tests {
         super::tick_access(&mut access, &state, &mut peer, &tx);
         assert!(rx.try_iter().next().is_none());
         let _ = std::fs::remove_file(&p);
+    }
+
+    /// A Moonlight pad takes a host-wide slot: alone, wire 0 is slot 0; beside a native
+    /// session that holds slot 0, it is made elsewhere and still answers to wire 0.
+    #[test]
+    fn moonlight_pads_take_host_wide_slots() {
+        use super::{GamepadEvent, GamepadFrame, SessionPads, PAD_RELEASE_GRACE};
+        use crate::inject::pad_pool::{PadSlotMap, PadSlotPool};
+        let pool = || -> &'static PadSlotPool { Box::leak(Box::new(PadSlotPool::new())) };
+        let frame = |index, active_mask| {
+            GamepadEvent::State(GamepadFrame {
+                index,
+                active_mask,
+                ..Default::default()
+            })
+        };
+        let os = |ev: Option<GamepadEvent>| match ev {
+            Some(GamepadEvent::State(f)) => Some((f.index, f.active_mask)),
+            Some(GamepadEvent::Arrival { index, .. }) => Some((i16::from(index), 0)),
+            None => None,
+        };
+        let now = std::time::Instant::now();
+
+        let mut lone = SessionPads::with_slots(PadSlotMap::with_pool(pool()));
+        assert_eq!(os(lone.in_slot_space(&frame(0, 0b1), now)), Some((0, 0b1)));
+
+        let shared = pool();
+        let mut native = PadSlotMap::with_pool(shared);
+        assert_eq!(native.claim_for(0), Some(0));
+        let mut gs = SessionPads::with_slots(PadSlotMap::with_pool(shared));
+        assert_eq!(os(gs.in_slot_space(&frame(0, 0b1), now)), Some((1, 0b10)));
+        let arrival = GamepadEvent::Arrival {
+            index: 1,
+            kind: 1,
+            capabilities: 0,
+            audio_caps: 0,
+        };
+        assert_eq!(os(gs.in_slot_space(&arrival, now)), Some((2, 0)));
+        assert_eq!(
+            gs.slots.wire_of(1),
+            Some(0),
+            "rumble on slot 1 is wire pad 0"
+        );
+        assert_eq!(native.wire_of(1), None);
+
+        // Wire 0 unplugs: the frame reaches its device, and the slot follows it out.
+        assert_eq!(os(gs.in_slot_space(&frame(0, 0b10), now)), Some((1, 0b100)));
+        gs.release_removed(now + PAD_RELEASE_GRACE - std::time::Duration::from_millis(1));
+        assert_eq!(
+            gs.slots.slot_of(0),
+            Some(1),
+            "held through the device's grace"
+        );
+        gs.release_removed(now + PAD_RELEASE_GRACE);
+        assert_eq!(gs.slots.slot_of(0), None);
+
+        assert_eq!(
+            os(gs.in_slot_space(&frame(3, 0), now)),
+            None,
+            "no slot, nothing to remove"
+        );
+        assert_eq!(os(gs.in_slot_space(&frame(-1, 0xffff), now)), None);
+        assert_eq!(os(gs.in_slot_space(&frame(16, 0xffff), now)), None);
     }
 }

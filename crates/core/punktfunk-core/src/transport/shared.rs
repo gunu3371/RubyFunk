@@ -6,7 +6,8 @@
 //! quinn through the [`ClientSocket`] it returns; media from the host's address goes to the
 //! session through [`ClientMedia`], a bounded queue. Video never enters an async runtime.
 //! On Apple the socket connects to the host once it is known ([`ClientMedia::set_host`]), and
-//! again after a second of silence or a path change ([`ClientMedia::reconnector`]).
+//! again after a second of silence, and [`SETTLE`] after a refused send or a path change
+//! ([`ClientMedia::reconnector`]).
 //!
 //! Host: [`MediaSender`] sends media on a clone of the endpoint's socket, toward the
 //! connection's current address and from the address the client dialed. quinn moves that
@@ -45,6 +46,10 @@ const WAIT: Duration = Duration::from_millis(100);
 /// Empty waits in a row that read as a dead path: one second. A live host sends media, audio
 /// or a keep-alive well inside it.
 const SILENT_WAITS: u32 = 10;
+/// How long a reconnect waits after a refused send or a path change. A VPN applying its
+/// settings leaves the tunnel's routes out for milliseconds, and a connect inside that gap
+/// takes its source address from the default route.
+const SETTLE: Duration = Duration::from_millis(100);
 
 /// The client socket's counters, and the flag that stops its reader.
 #[derive(Debug, Default)]
@@ -66,9 +71,47 @@ pub struct SharedStats {
     read_failures: Failures,
     wait_failures: Failures,
     connect_failures: Failures,
+    /// When the requested reconnect falls due.
+    reconnect_at: Mutex<Option<Instant>>,
+    /// What the session sends after a requested reconnect, from the new source.
+    nudge: Mutex<Option<Nudge>>,
+}
+
+/// The session's nudge to the host, run on the reader's thread.
+struct Nudge(Box<dyn Fn() + Send + Sync>);
+
+impl std::fmt::Debug for Nudge {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Nudge")
+    }
 }
 
 impl SharedStats {
+    /// Reconnect once [`SETTLE`] has passed. A pending request keeps its time, so a send the
+    /// socket refuses again and again still reconnects.
+    fn reconnect_soon(&self) {
+        self.reconnect_at
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_or_insert_with(|| Instant::now() + SETTLE);
+    }
+
+    /// Takes the requested reconnect if it is due.
+    fn reconnect_due(&self) -> bool {
+        let mut at = self.reconnect_at.lock().unwrap_or_else(|e| e.into_inner());
+        let due = at.is_some_and(|t| Instant::now() >= t);
+        if due {
+            *at = None;
+        }
+        due
+    }
+
+    fn nudge(&self) {
+        if let Some(Nudge(nudge)) = &*self.nudge.lock().unwrap_or_else(|e| e.into_inner()) {
+            nudge();
+        }
+    }
+
     /// Accept media from `host` only. Until it is set, every media packet is foreign.
     fn set_host(&self, host: SocketAddr) {
         *self.host.lock().unwrap_or_else(|e| e.into_inner()) = Some(canonical(host));
@@ -86,10 +129,11 @@ impl SharedStats {
     }
 
     /// One line per silent second. Failed calls beside it mean a dead socket; none means
-    /// nothing reached it.
-    fn log_silence(&self, silent_s: u32) {
+    /// nothing reached it. `local` is the socket's source address, which a stale pick shows.
+    fn log_silence(&self, silent_s: u32, local: &str) {
         tracing::warn!(
             silent_s,
+            local,
             send_failures = self.send_failures.total(),
             read_failures = self.read_failures.total(),
             wait_failures = self.wait_failures.total(),
@@ -186,22 +230,56 @@ pub struct ClientMedia {
     rx: Mutex<Receiver<RecvBatch>>,
     stats: Arc<SharedStats>,
     socket: Arc<UdpSocket>,
+    /// The host the socket connects to; only Apple connects it.
+    #[cfg(target_vendor = "apple")]
     peer: Peer,
     /// The uplink's QoS mark, held for the host's lifetime (a dropped Windows flow unmarks).
     qos: Mutex<Option<super::QosFlow>>,
+    /// The demux queue's sending end, for [`Self::waker`].
+    wake: SyncSender<RecvBatch>,
 }
 
-/// Connect the socket to its host again, so XNU picks the source address afresh after a roam;
-/// a connected socket otherwise keeps the old one until a send fails. A no-op before the host
-/// is known, and off Apple, where the socket stays unconnected and routes every send. A
-/// refusal is logged.
+/// Connect the socket to its host again on a fresh route, so XNU picks the source address for
+/// the path as it is now. A connected socket otherwise keeps its source until a send fails.
+/// XNU takes the source from the route the socket cached, and a disconnect keeps that route.
+/// A pick made while a tunnel's routes were out would keep the default route's address for
+/// good, since each send from it caches that route again; clearing the interface binding
+/// drops the route. A no-op before the host is known, and off Apple, where the socket stays unconnected
+/// and routes every send. A refusal is logged, and so is a moved source.
 fn reconnect(socket: &UdpSocket, peer: &Peer, stats: &SharedStats) {
     let peer = peer.lock().unwrap_or_else(|e| e.into_inner());
-    if let (true, Some(host)) = (cfg!(target_vendor = "apple"), *peer) {
-        if let Err(e) = socket.connect(host) {
-            stats.connect_failures.note("connect", &e);
+    let (true, Some(host)) = (cfg!(target_vendor = "apple"), *peer) else {
+        return;
+    };
+    if let Err(e) = drop_cached_route(socket) {
+        stats.connect_failures.note("unbind", &e);
+    }
+    let before = socket.local_addr().ok();
+    if let Err(e) = socket.connect(host) {
+        stats.connect_failures.note("connect", &e);
+        return;
+    }
+    let after = socket.local_addr().ok();
+    if let (Some(from), Some(to)) = (before, after) {
+        if from.ip() != to.ip() {
+            tracing::info!(from = %from.ip(), to = %to.ip(), "shared socket source moved");
         }
     }
+}
+
+/// Clears the socket's interface binding (`IP_BOUND_IF`), which drops the route it cached.
+#[cfg(target_vendor = "apple")]
+fn drop_cached_route(socket: &UdpSocket) -> std::io::Result<()> {
+    let sock = socket2::SockRef::from(socket);
+    match socket.local_addr()? {
+        SocketAddr::V4(_) => sock.bind_device_by_index_v4(None),
+        SocketAddr::V6(_) => sock.bind_device_by_index_v6(None),
+    }
+}
+
+#[cfg(not(target_vendor = "apple"))]
+fn drop_cached_route(_: &UdpSocket) -> std::io::Result<()> {
+    Ok(())
 }
 
 impl ClientMedia {
@@ -209,10 +287,19 @@ impl ClientMedia {
         &self.stats
     }
 
+    /// Ends a [`Transport::wait_owned`] in progress, or the next one, without a datagram: it
+    /// queues an empty batch, which the session reads past.
+    pub fn waker(&self) -> impl Fn() + Send + Sync + 'static {
+        let wake = self.wake.clone();
+        move || {
+            let _ = wake.try_send(RecvBatch::single(Vec::new()));
+        }
+    }
+
     /// Accept media from `host` only, and mark what goes up to it (input, acks, the mic) as
     /// audio-class QoS, the same rule as the host's own marks: private peers, unless forced.
-    /// On Apple the socket also connects to it: XNU sheds an unconnected UDP socket's datagrams
-    /// past ~150k a second (1.7 Gbit/s of video), uncounted.
+    /// On Apple the socket also connects to it: an unconnected one measured a ceiling near
+    /// 150k datagrams a second (1.7 Gbit/s of video), with no drop counted.
     pub fn set_host(&self, host: SocketAddr) {
         let host = canonical(host);
         self.stats.set_host(host);
@@ -228,10 +315,16 @@ impl ClientMedia {
         }
     }
 
-    /// Re-picks the socket's source address, for a caller that learns the path changed.
-    pub fn reconnector(&self) -> impl Fn() + Send + Sync + 'static {
-        let (socket, peer, stats) = (self.socket.clone(), self.peer.clone(), self.stats.clone());
-        move || reconnect(&socket, &peer, &stats)
+    /// Re-picks the socket's source address [`SETTLE`] after each call, for a caller that
+    /// learns the path changed. `nudge` runs after every such reconnect, on the reader's
+    /// thread, so the host hears from the new source.
+    pub fn reconnector(
+        &self,
+        nudge: impl Fn() + Send + Sync + 'static,
+    ) -> impl Fn() + Send + Sync + 'static {
+        *self.stats.nudge.lock().unwrap_or_else(|e| e.into_inner()) = Some(Nudge(Box::new(nudge)));
+        let stats = self.stats.clone();
+        move || stats.reconnect_soon()
     }
 
     /// The shared socket, for its buffer and drop figures. Never read from it: the demux
@@ -254,8 +347,8 @@ pub fn client_socket(bind: SocketAddr) -> std::io::Result<(Arc<ClientSocket>, Cl
     }));
     let stats = Arc::new(SharedStats::default());
     let (tx, rx) = sync_channel(MEDIA_QUEUE);
-    // Without GRO a read is one datagram, so the buffer is one datagram's worth. Windows
-    // reports 64 segments whether or not URO is on, and nothing turns URO on.
+    // Without GRO a read is one datagram, so the buffer is one datagram's worth. quinn-udp
+    // reports 64 segments on Windows whether or not URO is on, and nothing turns URO on.
     let coalesced = !cfg!(windows) && state.gro_segments() > 1;
     let size = if coalesced {
         READ_BUF
@@ -268,7 +361,7 @@ pub fn client_socket(bind: SocketAddr) -> std::io::Result<(Arc<ClientSocket>, Cl
         socket: socket.clone(),
         state: state.clone(),
         quic: quic.clone(),
-        media: tx,
+        media: tx.clone(),
         pool,
         stats: stats.clone(),
         peer: peer.clone(),
@@ -292,8 +385,10 @@ pub fn client_socket(bind: SocketAddr) -> std::io::Result<(Arc<ClientSocket>, Cl
             rx: Mutex::new(rx),
             stats,
             socket,
+            #[cfg(target_vendor = "apple")]
             peer,
             qos: Mutex::new(None),
+            wake: tx,
         },
     ))
 }
@@ -310,8 +405,9 @@ struct Reader {
 
 impl Reader {
     /// Reads until stopped. A second of silence from a known host reconnects the socket,
-    /// since on Apple an interface that stays up but carries nothing never fails a send.
-    /// Each silent second and each refused call is logged.
+    /// since on Apple an interface that stays up but carries nothing never fails a send. A
+    /// requested reconnect runs once due, then the session's nudge. Each silent second and
+    /// each refused call is logged.
     fn run(self) {
         let mut bufs: Vec<Vec<u8>> = (0..BATCH)
             .map(|_| {
@@ -324,6 +420,10 @@ impl Reader {
         let mut silent = 0u32;
         let mut silent_s = 0u32;
         while !self.stats.stop.load(Ordering::Relaxed) {
+            if self.stats.reconnect_due() {
+                reconnect(&self.socket, &self.peer, &self.stats);
+                self.stats.nudge();
+            }
             match super::udp::wait_readable(&self.socket, WAIT) {
                 Ok(true) => {
                     if silent_s > 0 {
@@ -339,7 +439,9 @@ impl Reader {
                         silent = 0;
                         if self.stats.host_known() {
                             silent_s += 1;
-                            self.stats.log_silence(silent_s);
+                            let local = self.socket.local_addr();
+                            let local = local.map_or_else(|_| "-".into(), |a| a.to_string());
+                            self.stats.log_silence(silent_s, &local);
                         }
                     }
                     continue;
@@ -476,15 +578,11 @@ impl quinn::UdpPoller for RetrySoon {
 
 use std::future::Future;
 
-/// `transmit` on a socket connected to `peer`: unaddressed, one datagram per segment, no ECN
-/// mark (quinn's validation then stops asking for one). Any error but `WouldBlock` is a lost
-/// packet, logged, and connects again, which picks the source address afresh after a roam.
-fn send_connected(
-    socket: &UdpSocket,
-    peer: SocketAddr,
-    t: &Transmit,
-    stats: &SharedStats,
-) -> std::io::Result<()> {
+/// `transmit` on the connected socket: unaddressed, one datagram per segment, no ECN mark
+/// (quinn's validation then stops asking for one). Any error but `WouldBlock` is a lost
+/// packet, logged, and asks for a reconnect [`SETTLE`] later. A refusal can mean the device
+/// roamed, or a VPN is applying its settings; a connect right now would land in that gap.
+fn send_connected(socket: &UdpSocket, t: &Transmit, stats: &SharedStats) -> std::io::Result<()> {
     let segment = t.segment_size.unwrap_or(t.contents.len()).max(1);
     for datagram in t.contents.chunks(segment) {
         match socket.send(datagram) {
@@ -492,9 +590,7 @@ fn send_connected(
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return Err(e),
             Err(e) => {
                 stats.send_failures.note("send", &e);
-                if let Err(e) = socket.connect(peer) {
-                    stats.connect_failures.note("connect", &e);
-                }
+                stats.reconnect_soon();
                 return Ok(());
             }
         }
@@ -502,19 +598,103 @@ fn send_connected(
     Ok(())
 }
 
+/// Sends `t` with `class`'s DSCP in its own TOS byte toward a peer the mark applies to
+/// ([`super::set_media_qos_to`]). quinn-udp gives every packet a TOS of its ECN bits, which
+/// Linux reads over the socket's mark. Unmarked or refused, `t` goes through `quinn_send`,
+/// which owns `WouldBlock`, GSO and error handling.
+fn send_marked(
+    socket: &UdpSocket,
+    t: &Transmit,
+    class: super::MediaClass,
+    quinn_send: impl FnOnce() -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    if super::qos::dscp_enabled_for(Some(t.destination)) {
+        let tos = (class.dscp() << 2) as u8 | t.ecn.map_or(0, |e| e as u8);
+        if super::udp::send_with_tos(socket, t, tos).is_ok() {
+            return Ok(());
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    let _ = (socket, t, class);
+    quinn_send()
+}
+
+/// The host endpoint's socket: quinn's own, its packets marked as video ([`send_marked`]).
+#[derive(Debug)]
+struct HostSocket {
+    inner: Arc<dyn quinn::AsyncUdpSocket>,
+    /// The same socket, for the marked send.
+    socket: UdpSocket,
+}
+
+/// quinn's socket for the host endpoint, wrapped by `runtime`, with marked sends.
+pub(crate) fn host_socket(
+    socket: UdpSocket,
+    runtime: &dyn quinn::Runtime,
+) -> std::io::Result<Arc<dyn quinn::AsyncUdpSocket>> {
+    let marked = socket.try_clone()?;
+    Ok(Arc::new(HostSocket {
+        inner: runtime.wrap_udp_socket(socket)?,
+        socket: marked,
+    }))
+}
+
+impl quinn::AsyncUdpSocket for HostSocket {
+    fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn quinn::UdpPoller>> {
+        self.inner.clone().create_io_poller()
+    }
+
+    /// A refused marked send goes through quinn's own, which clears the readiness a
+    /// `WouldBlock` leaves set.
+    fn try_send(&self, transmit: &Transmit) -> std::io::Result<()> {
+        send_marked(&self.socket, transmit, super::MediaClass::Video, || {
+            self.inner.try_send(transmit)
+        })
+    }
+
+    fn poll_recv(
+        &self,
+        cx: &mut Context,
+        bufs: &mut [IoSliceMut<'_>],
+        meta: &mut [RecvMeta],
+    ) -> Poll<std::io::Result<usize>> {
+        self.inner.poll_recv(cx, bufs, meta)
+    }
+
+    fn local_addr(&self) -> std::io::Result<SocketAddr> {
+        self.inner.local_addr()
+    }
+
+    fn max_transmit_segments(&self) -> usize {
+        self.inner.max_transmit_segments()
+    }
+
+    fn max_receive_segments(&self) -> usize {
+        self.inner.max_receive_segments()
+    }
+
+    fn may_fragment(&self) -> bool {
+        self.inner.may_fragment()
+    }
+}
+
 impl quinn::AsyncUdpSocket for ClientSocket {
     fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn quinn::UdpPoller>> {
         Box::pin(RetrySoon(None))
     }
 
-    /// Held across the send: [`ClientMedia::set_host`] connects under the same lock.
+    /// Held across the send: [`ClientMedia::set_host`] connects under the same lock. An
+    /// unconnected send carries the audio mark (`send_marked`).
     fn try_send(&self, transmit: &Transmit) -> std::io::Result<()> {
         let peer = self.peer.lock().unwrap_or_else(|e| e.into_inner());
         match *peer {
             Some(p) if canonical(transmit.destination) == p => {
-                send_connected(&self.socket, p, transmit, &self.stats)
+                send_connected(&self.socket, transmit, &self.stats)
             }
-            _ => self.state.send((&*self.socket).into(), transmit),
+            _ => send_marked(&self.socket, transmit, super::MediaClass::Audio, || {
+                self.state.send((&*self.socket).into(), transmit)
+            }),
         }
     }
 
@@ -600,6 +780,12 @@ pub fn offload_pinned() -> bool {
     std::env::var_os("PUNKTFUNK_GSO").is_some_and(|v| v != "0")
 }
 
+/// Windows refuses a send its queue has no room for with `WSAENOBUFS`, which has no
+/// `ErrorKind`. The packets of that one send are lost; the next send may be taken.
+fn queue_full(e: &std::io::Error) -> bool {
+    cfg!(windows) && e.raw_os_error() == Some(10055)
+}
+
 /// `PUNKTFUNK_GSO=0`: the operator's off switch; GSO is on wherever the path has it.
 fn gso_allowed() -> bool {
     static ALLOWED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -624,26 +810,57 @@ pub struct MediaSender {
     /// Send offload for this session; the host's loss guard clears it for good
     /// ([`Self::set_offload_switch`]).
     offload: Arc<AtomicBool>,
+    /// Sends the OS refused for a reason other than a full buffer or queue.
+    failures: Failures,
 }
 
 /// Where media goes, and the move it is waiting out.
 struct Route {
     to: SocketAddr,
-    /// The address quinn moved to and when, while media waits for it to validate.
-    moving: Option<(SocketAddr, std::time::Instant)>,
+    /// The address quinn moved to, when media first saw it, and how long media waits there.
+    /// The wait is fixed at that first sight: `conn.rtt()` moves with the new path's samples.
+    moving: Option<(SocketAddr, std::time::Instant, Duration)>,
+    /// `conn.rtt()` of the path to `to`, which quinn leaves on a move. Read every
+    /// [`RTT_EVERY`]th send: the read takes the connection's lock.
+    rtt: Duration,
+    sends: u8,
     /// The video mark toward `to`. A Windows flow is bound to one destination.
     qos: Option<super::QosFlow>,
 }
 
-/// Whether media to a client that moved `from` → `to`, `waited` ago, still waits for the new
-/// address to validate. Only a new IP waits: a port-only NAT rebind has no third party to hit.
+/// Whether media to a client that moved `from` → `to`, `waited` ago, is still inside `hold`.
+/// Only a new IP waits: a port-only NAT rebind has no third party to hit.
 fn still_validating(from: SocketAddr, to: SocketAddr, waited: Duration, hold: Duration) -> bool {
     from.ip() != to.ip() && waited < hold
 }
 
-/// quinn's path validation timer, 3 × PTO, with PTO taken as RTT plus the 25 ms ack delay.
-fn validation_hold(rtt: Duration) -> Duration {
-    3 * (rtt + Duration::from_millis(25))
+/// The RTT the host's quinn gives a path it has no sample for, set on its server config. It
+/// sizes [`validation_hold`]: 100 ms holds media about a second after a real IP change, and
+/// costs one early handshake retransmit on a link slower than 300 ms.
+pub(crate) const HOST_INITIAL_RTT: Duration = Duration::from_millis(100);
+
+/// Sends between two reads of the stable path's RTT. A smoothed RTT moves an eighth per sample.
+const RTT_EVERY: u8 = 16;
+
+/// The `max_ack_delay` every quinn endpoint advertises. A modified client may advertise up to
+/// 16 s, which stretches quinn's timer past the hold; quinn does not expose the peer's value.
+const PEER_MAX_ACK_DELAY: Duration = Duration::from_millis(25);
+
+/// An upper bound of quinn's path validation timer for a move to a new IP. quinn arms
+/// `3 × max(PTO of the new path, PTO of the old one)`, `PTO = rtt + max(4 × rttvar, 1 ms) +
+/// max_ack_delay`. The new path starts at [`HOST_INITIAL_RTT`] with `rttvar` half of it. quinn's
+/// `rttvar` is not exposed, but it stays within `2 × rtt` (each sample moves both toward it),
+/// so `old_rtt`, the old path's RTT, bounds the old PTO at `9 × rtt + max_ack_delay`. The
+/// margin covers timer granularity. Counted from the first sight of the move, which is no
+/// earlier than quinn's own start, the hold outlasts the timer for the RTT media last read. A
+/// client that inflates its RTT between two reads stretches quinn's timer past it.
+fn validation_hold(old_rtt: Duration) -> Duration {
+    let pto = |rtt: Duration, var: Duration| {
+        rtt + (4 * var).max(Duration::from_millis(1)) + PEER_MAX_ACK_DELAY
+    };
+    let new_path = pto(HOST_INITIAL_RTT, HOST_INITIAL_RTT / 2);
+    let old_path = pto(old_rtt, 2 * old_rtt);
+    3 * new_path.max(old_path) + Duration::from_millis(100)
 }
 
 impl MediaSender {
@@ -659,6 +876,8 @@ impl MediaSender {
             route: Mutex::new(Route {
                 to,
                 moving: None,
+                rtt: conn.rtt(),
+                sends: 0,
                 qos,
             }),
             socket,
@@ -667,6 +886,7 @@ impl MediaSender {
             v6_socket,
             staging: Mutex::new(Vec::new()),
             offload: Arc::new(AtomicBool::new(true)),
+            failures: Failures::default(),
         })
     }
 
@@ -679,22 +899,27 @@ impl MediaSender {
     /// Where the next packet goes and from which local address, or `None` while it is held.
     /// quinn moves `remote_address()` on the first authenticated packet from a new address and
     /// validates it afterwards; its own sends are capped against amplification and media is
-    /// not. So media follows a new IP only after [`validation_hold`], and the mark moves with it.
+    /// not. Media follows a new IP once [`validation_hold`] has passed since it was first seen,
+    /// by when quinn has validated it or moved back. The mark moves with the route.
     fn path(&self) -> Option<(SocketAddr, Option<IpAddr>)> {
         let seen = mapped(canonical(self.conn.remote_address()), self.v6_socket);
         let mut r = self.route.lock().unwrap_or_else(|e| e.into_inner());
         if seen == r.to {
             r.moving = None;
+            r.sends = r.sends.wrapping_add(1);
+            if r.sends % RTT_EVERY == 0 {
+                r.rtt = self.conn.rtt();
+            }
         } else {
             let now = std::time::Instant::now();
-            let since = match r.moving {
-                Some((addr, since)) if addr == seen => since,
+            let (since, hold) = match r.moving {
+                Some((addr, since, hold)) if addr == seen => (since, hold),
                 _ => {
-                    r.moving = Some((seen, now));
-                    now
+                    let hold = validation_hold(r.rtt);
+                    r.moving = Some((seen, now, hold));
+                    (now, hold)
                 }
             };
-            let hold = validation_hold(self.conn.rtt());
             if still_validating(r.to, seen, now.duration_since(since), hold) {
                 return None;
             }
@@ -706,25 +931,89 @@ impl MediaSender {
         Some((r.to, self.conn.local_ip()))
     }
 
+    /// One send of the packets in `run`, cut at `segment`, marked as video as [`send_marked`]
+    /// marks. On Linux the kernel gathers a marked packet or an unmarked run from the packets
+    /// themselves; an unmarked one carries TOS 0, as quinn-udp's send does. quinn-udp's send
+    /// takes one buffer, so elsewhere, or after a gathered send refused for any reason but a
+    /// full buffer, a run of more than one is copied into `staging`. `Err` is `WouldBlock` or a
+    /// full queue ([`queue_full`]); any other refusal is logged and the run counts as sent, lost
+    /// on the way.
     fn transmit(
         &self,
         to: SocketAddr,
         from: Option<IpAddr>,
-        contents: &[u8],
+        run: &[&[u8]],
         segment: Option<usize>,
     ) -> std::io::Result<()> {
-        self.state.send(
-            (&self.socket).into(),
-            &Transmit {
-                destination: to,
-                ecn: None,
-                contents,
-                segment_size: segment,
-                src_ip: from,
-            },
-        )
+        // The gathered send's result, where one was tried. Unmarked, its TOS is 0, as quinn-udp
+        // writes: the socket's own TOS is the newest session's mark, maybe another peer's.
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let gathered = {
+            let marked = super::qos::dscp_enabled_for(Some(to));
+            let tos = if marked {
+                (super::MediaClass::Video.dscp() << 2) as u8
+            } else {
+                0
+            };
+            (run.len() <= GATHER_MAX && (marked || run.len() > 1)).then(|| {
+                let mut iov = [std::io::IoSlice::new(&[]); GATHER_MAX];
+                for (slot, p) in iov.iter_mut().zip(run) {
+                    *slot = std::io::IoSlice::new(p);
+                }
+                let iov = &iov[..run.len()];
+                super::udp::send_gathered_with_tos(&self.socket, to, from, iov, segment, tos)
+            })
+        };
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        let gathered: Option<std::io::Result<()>> = None;
+        match &gathered {
+            Some(Ok(())) => return Ok(()),
+            // quinn-udp's send would find the same full buffer: no copy, no second call.
+            Some(Err(e)) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                return Err(std::io::ErrorKind::WouldBlock.into());
+            }
+            _ => {}
+        }
+        let mut staging = None;
+        let contents = match run {
+            [p] => *p,
+            _ => {
+                let s = staging.insert(self.staging.lock().unwrap_or_else(|e| e.into_inner()));
+                s.clear();
+                for p in run {
+                    s.extend_from_slice(p);
+                }
+                &s[..]
+            }
+        };
+        let t = Transmit {
+            destination: to,
+            ecn: None,
+            contents,
+            segment_size: segment,
+            src_ip: from,
+        };
+        // quinn-udp's own `send` reports every refusal but `WouldBlock` as sent, so a full
+        // queue would never be counted.
+        let quinn = || match self.state.try_send((&self.socket).into(), &t) {
+            Err(e) if e.kind() != std::io::ErrorKind::WouldBlock && !queue_full(&e) => {
+                self.failures.note("send", &e);
+                Ok(())
+            }
+            r => r,
+        };
+        match gathered {
+            // Refused gathered, the run leaves through quinn-udp as `send_marked` falls back.
+            Some(_) => quinn(),
+            None => send_marked(&self.socket, &t, super::MediaClass::Video, quinn),
+        }
     }
 }
+
+/// Packets one gathered send takes at most: quinn-udp's GSO segment limit, far under the
+/// kernel's 1024 buffers a call (`UIO_MAXIOV`).
+#[cfg(any(target_os = "linux", target_os = "android"))]
+const GATHER_MAX: usize = 64;
 
 /// A held packet counts as sent: it is lost on the way, as on a link that dropped it.
 impl Transport for MediaSender {
@@ -732,32 +1021,36 @@ impl Transport for MediaSender {
         let Some((to, from)) = self.path() else {
             return Ok(true);
         };
-        match self.transmit(to, from, packet, None) {
+        match self.transmit(to, from, &[packet], None) {
             Ok(()) => Ok(true),
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => Ok(false),
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock || queue_full(&e) => Ok(false),
             Err(e) => Err(e),
         }
     }
 
+    /// A full buffer stops the batch; a full queue costs the one packet it refused.
     fn send_batch(&self, packets: &[&[u8]]) -> std::io::Result<usize> {
         let Some((to, from)) = self.path() else {
             return Ok(packets.len());
         };
+        let mut refused = 0;
         for (i, p) in packets.iter().enumerate() {
-            match self.transmit(to, from, p, None) {
+            match self.transmit(to, from, std::slice::from_ref(p), None) {
                 Ok(()) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return Ok(i),
+                Err(e) if queue_full(&e) => refused += 1,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return Ok(i - refused),
                 Err(e) => return Err(e),
             }
         }
-        Ok(packets.len())
+        Ok(packets.len() - refused)
     }
 
-    /// Runs of equal-size packets leave as one offloaded send, each run within the platform's
-    /// segment limit and under the UDP payload bound of either IP family; the last packet of a
-    /// run may be shorter. An oversize run is `EMSGSIZE`, which quinn-udp reports as sent.
-    /// With `PUNKTFUNK_GSO=0`, or once the session's loss guard cleared the switch, packets
-    /// leave one by one.
+    /// Runs of equal-size packets leave as one offloaded send ([`Self::transmit`]), each run
+    /// within the platform's segment limit and under the UDP payload bound of either IP family;
+    /// the last packet of a run may be shorter. An oversize run is `EMSGSIZE`: logged, and it
+    /// counts as sent. A full queue costs the run it refused, a full buffer the rest. With
+    /// `PUNKTFUNK_GSO=0`, or once the session's loss guard cleared the switch, packets leave
+    /// one by one.
     fn send_gso(&self, packets: &[&[u8]]) -> std::io::Result<usize> {
         const GSO_MAX_PAYLOAD: usize = 65535 - 40 - 8;
         let max = self.state.max_gso_segments();
@@ -767,8 +1060,7 @@ impl Transport for MediaSender {
         let Some((to, from)) = self.path() else {
             return Ok(packets.len());
         };
-        let mut staging = self.staging.lock().unwrap_or_else(|e| e.into_inner());
-        let mut sent = 0;
+        let (mut sent, mut refused) = (0, 0);
         while sent < packets.len() {
             let size = packets[sent].len();
             let cap = (GSO_MAX_PAYLOAD / size.max(1)).clamp(1, max);
@@ -780,18 +1072,16 @@ impl Transport for MediaSender {
             {
                 end += 1;
             }
-            staging.clear();
-            for p in &packets[sent..end] {
-                staging.extend_from_slice(p);
-            }
             let segment = (end - sent > 1).then_some(size);
-            match self.transmit(to, from, &staging, segment) {
-                Ok(()) => sent = end,
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return Ok(sent),
+            match self.transmit(to, from, &packets[sent..end], segment) {
+                Ok(()) => {}
+                Err(e) if queue_full(&e) => refused += end - sent,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
                 Err(e) => return Err(e),
             }
+            sent = end;
         }
-        Ok(sent)
+        Ok(sent - refused)
     }
 
     fn recv(&self) -> std::io::Result<Option<Vec<u8>>> {
@@ -803,6 +1093,25 @@ impl Transport for MediaSender {
 mod tests {
     use super::*;
 
+    /// The waker ends a wait in progress with an empty batch, which holds no datagram.
+    #[test]
+    fn the_waker_ends_a_wait_without_a_datagram() {
+        let (_socket, media) = client_socket("127.0.0.1:0".parse().unwrap()).unwrap();
+        let wake = media.waker();
+        let waking = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            wake();
+        });
+        let started = Instant::now();
+        let batch = media.wait_owned(Duration::from_secs(10)).unwrap();
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "the wake ended the wait"
+        );
+        assert_eq!(batch.map(|b| b.remaining(0)), Some(0));
+        waking.join().unwrap();
+    }
+
     #[test]
     fn a_refused_call_logs_once_then_waits_a_second() {
         let f = Failures::default();
@@ -813,6 +1122,62 @@ mod tests {
         assert_eq!(f.total(), 3);
         let logged = f.logged.lock().unwrap().map(|(_, n)| n);
         assert_eq!(logged, Some(1), "only the first refusal went out");
+    }
+
+    /// A requested reconnect falls due `SETTLE` later. Asking again keeps the first time, so a
+    /// send refused over and over still reconnects; once taken, it is gone.
+    #[test]
+    fn a_reconnect_waits_for_the_path_to_settle() {
+        let stats = SharedStats::default();
+        let asked = Instant::now();
+        stats.reconnect_soon();
+        let at = stats.reconnect_at.lock().unwrap().expect("requested");
+        assert!(at >= asked + SETTLE);
+        stats.reconnect_soon();
+        assert_eq!(*stats.reconnect_at.lock().unwrap(), Some(at));
+        assert!(!stats.reconnect_due(), "nothing reconnects inside the gap");
+        *stats.reconnect_at.lock().unwrap() = Some(Instant::now());
+        assert!(stats.reconnect_due());
+        assert!(!stats.reconnect_due(), "one request, one reconnect");
+    }
+
+    /// A path change reaches the reader, which reconnects once settled and then nudges.
+    #[test]
+    fn a_path_change_nudges_after_the_reconnect() {
+        let (_quinn, media) = client_socket("127.0.0.1:0".parse().unwrap()).unwrap();
+        let nudged = Arc::new(AtomicBool::new(false));
+        let flag = nudged.clone();
+        let path_changed = media.reconnector(move || flag.store(true, Ordering::Relaxed));
+        path_changed();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !nudged.load(Ordering::Relaxed) {
+            assert!(Instant::now() < deadline, "the reader never nudged");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// The reconnect clears the interface binding and connects again; neither call needs
+    /// privileges, on either family.
+    #[cfg(target_vendor = "apple")]
+    #[test]
+    fn a_reconnect_drops_the_cached_route() {
+        for (bind, host) in [("0.0.0.0:0", "127.0.0.1:9"), ("[::]:0", "[::1]:9")] {
+            let host: SocketAddr = host.parse().unwrap();
+            let socket = UdpSocket::bind(bind).unwrap();
+            socket.connect(host).unwrap();
+            let stats = SharedStats::default();
+            reconnect(&socket, &Arc::new(Mutex::new(Some(host))), &stats);
+            assert_eq!(stats.connect_failures.total(), 0, "{host}");
+            assert_eq!(socket.local_addr().unwrap().ip(), host.ip());
+        }
+    }
+
+    /// Only Windows' `WSAENOBUFS` is a full queue; elsewhere that number is another error.
+    #[test]
+    fn a_full_queue_is_windows_own_code() {
+        let e = std::io::Error::from_raw_os_error(10055);
+        assert_eq!(queue_full(&e), cfg!(windows));
+        assert!(!queue_full(&std::io::ErrorKind::WouldBlock.into()));
     }
 
     #[test]
@@ -842,12 +1207,17 @@ mod tests {
         pair_with(|host| host).await
     }
 
-    /// A host and a client that dials `dial(host)`: the host itself, or a proxy in front of it.
     async fn pair_with(dial: impl FnOnce(SocketAddr) -> SocketAddr) -> Pair {
+        pair_on(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), dial).await
+    }
+
+    /// A host on `ip` and a client that dials `dial(host)`: the host itself, or a proxy in
+    /// front of it. The client's socket takes the family of the address it dials.
+    async fn pair_on(ip: IpAddr, dial: impl FnOnce(SocketAddr) -> SocketAddr) -> Pair {
         use crate::quic::endpoint;
         let (cert, key) = endpoint::generate_identity().unwrap();
         let (server, socket) = endpoint::server_shared(
-            "127.0.0.1:0".parse().unwrap(),
+            (ip, 0).into(),
             &cert,
             &key,
             Duration::from_secs(8),
@@ -859,7 +1229,8 @@ mod tests {
             None,
             None,
             &[crate::quic::v2::registry::ALPN, b"pkf1"],
-            None,
+            addr.ip(),
+            false,
         );
         let (client, media) = client.unwrap();
         let accept = tokio::spawn({
@@ -875,7 +1246,27 @@ mod tests {
     /// Media and QUIC cross one socket at once, and neither lands in the other's queue.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn media_and_quic_share_one_socket() {
-        let (_server, socket, _client, media, host_conn, client_conn) = pair().await;
+        share_one_socket(pair().await).await;
+    }
+
+    /// [`media_and_quic_share_one_socket`] between an IPv6 host and client.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn media_and_quic_share_one_socket_over_ipv6() {
+        let test = "media_and_quic_share_one_socket_over_ipv6";
+        let Some(v6) = crate::quic::test_util::loopback_v6(test) else {
+            return;
+        };
+        let pair = pair_on(v6, |host| host).await;
+        assert!(
+            pair.1.local_addr().unwrap().is_ipv6(),
+            "media sends from IPv6"
+        );
+        assert!(pair.4.remote_address().is_ipv6(), "the client dialed IPv6");
+        share_one_socket(pair).await;
+    }
+
+    async fn share_one_socket(pair: Pair) {
+        let (_server, socket, _client, media, host_conn, client_conn) = pair;
         assert_eq!(
             crate::quic::endpoint::negotiated_alpn(&host_conn).as_deref(),
             Some(crate::quic::v2::registry::ALPN)
@@ -1130,8 +1521,12 @@ mod tests {
         // A new IP holds media for the validation window; a port-only rebind does not.
         let held = sender.path().is_none();
         assert_eq!(held, proxy.backs[0].ip() != proxy.backs[1].ip());
+        let follow_by = std::time::Instant::now() + validation_hold(Duration::ZERO) * 2;
         while sender.path().is_none() {
-            assert!(std::time::Instant::now() < deadline, "media never followed");
+            assert!(
+                std::time::Instant::now() < follow_by,
+                "media never followed"
+            );
             tokio::time::sleep(Duration::from_millis(2)).await;
         }
         assert_eq!(canonical(sender.path().unwrap().0), proxy.backs[1]);
@@ -1157,10 +1552,56 @@ mod tests {
         let rebound: SocketAddr = "10.0.0.2:6000".parse().unwrap();
         let moved: SocketAddr = "10.0.1.7:5000".parse().unwrap();
         let hold = validation_hold(Duration::from_millis(10));
-        assert_eq!(hold, Duration::from_millis(105));
+        // 3 × (100 + 4 × 50 + 25) ms from the fresh path, plus the margin.
+        assert_eq!(hold, Duration::from_millis(1075));
         assert!(!still_validating(a, rebound, Duration::ZERO, hold));
         assert!(still_validating(a, moved, Duration::from_millis(100), hold));
         assert!(!still_validating(a, moved, hold, hold));
+    }
+
+    /// quinn-proto 0.11.19 `RttEstimator::update` and `pto_base`, which the hold must outlast.
+    fn quinn_rtt(samples: &[u64]) -> (Duration, Duration) {
+        let (mut smoothed, mut var) = (None::<Duration>, HOST_INITIAL_RTT / 2);
+        for &ms in samples {
+            let x = Duration::from_millis(ms);
+            (smoothed, var) = match smoothed {
+                None => (Some(x), x / 2),
+                Some(s) => (Some((7 * s + x) / 8), (3 * var + s.abs_diff(x)) / 4),
+            };
+        }
+        (smoothed.unwrap_or(HOST_INITIAL_RTT), var)
+    }
+
+    fn quinn_pto(rtt: Duration, var: Duration) -> Duration {
+        rtt + (4 * var).max(Duration::from_millis(1)) + Duration::from_millis(25)
+    }
+
+    /// The hold is never shorter than the timer quinn arms on a move to a new IP:
+    /// `3 × max(PTO of a fresh path, PTO of the old path)`.
+    #[test]
+    fn the_hold_outlasts_quinns_validation_timer() {
+        // The old path is fresh: no sample yet, the RTT is the initial one.
+        let fresh = 3 * quinn_pto(HOST_INITIAL_RTT, HOST_INITIAL_RTT / 2);
+        assert_eq!(fresh, Duration::from_millis(975));
+        assert!(validation_hold(HOST_INITIAL_RTT) >= fresh);
+        // Old paths at their worst: steady, slow, a spike after calm, a flapping link.
+        let mut runs: Vec<Vec<u64>> = vec![
+            vec![800; 20],
+            [vec![50; 20], vec![5000]].concat(),
+            [vec![10; 20], vec![9000, 10, 9000]].concat(),
+            (0..40).map(|i| if i % 2 == 0 { 5000 } else { 5 }).collect(),
+            (1..30).map(|i| i * i).collect(),
+        ];
+        runs.push((0..40).map(|i| 1 + (i * 7919) % 6000).collect());
+        for run in &runs {
+            for n in 1..=run.len() {
+                let (rtt, var) = quinn_rtt(&run[..n]);
+                assert!(var <= 2 * rtt, "rttvar stays within twice the RTT");
+                let quinn =
+                    3 * quinn_pto(HOST_INITIAL_RTT, HOST_INITIAL_RTT / 2).max(quinn_pto(rtt, var));
+                assert!(validation_hold(rtt) >= quinn, "{:?}", &run[..n]);
+            }
+        }
     }
 
     /// A lent buffer comes back on drop, and the pool never allocates past its bound.
@@ -1187,5 +1628,423 @@ mod tests {
             pool.take().is_none(),
             "a buffer dropped outside a batch is gone for good"
         );
+    }
+
+    /// The DSCP mark as it arrives, read where Linux reports it.
+    #[cfg(target_os = "linux")]
+    mod marks {
+        use super::*;
+        use crate::transport::{qos::dscp_enabled_for, udp::send_with_tos, MediaClass};
+        use quinn::udp::EcnCodepoint;
+
+        /// One datagram from `socket`, which has `IP_RECVTOS` or `IPV6_RECVTCLASS` on: its
+        /// length and the TOS byte or traffic class the kernel reports beside it.
+        #[allow(unsafe_code)]
+        fn recv_tos(socket: &UdpSocket, buf: &mut [u8]) -> std::io::Result<(usize, u8)> {
+            use std::os::fd::AsRawFd;
+            let mut ctrl = [0u8; 64];
+            let mut iov = libc::iovec {
+                iov_base: buf.as_mut_ptr().cast(),
+                iov_len: buf.len(),
+            };
+            let mut msg = libc::msghdr {
+                msg_name: std::ptr::null_mut(),
+                msg_namelen: 0,
+                msg_iov: &mut iov,
+                msg_iovlen: 1,
+                msg_control: ctrl.as_mut_ptr().cast(),
+                msg_controllen: ctrl.len() as _,
+                msg_flags: 0,
+            };
+            // SAFETY: `msg` names `iov`, `buf` and `ctrl` with their real lengths, all three
+            // outlive the call, and `socket` keeps the fd open across it.
+            let n = unsafe { libc::recvmsg(socket.as_raw_fd(), &mut msg, 0) };
+            if n < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            // One control message: a word of length, level and type, then the value.
+            let word = std::mem::size_of::<usize>();
+            let head = std::mem::size_of::<libc::cmsghdr>();
+            let len = usize::from_ne_bytes(ctrl[..word].try_into().unwrap());
+            let value = match &ctrl[head..len] {
+                [tos] => *tos,
+                class => i32::from_ne_bytes(class.try_into().unwrap()) as u8,
+            };
+            Ok((n as usize, value))
+        }
+
+        /// Each datagram one way through a [`TosProxy`]: first byte, length, TOS.
+        type Seen = Arc<Mutex<Vec<(u8, usize, u8)>>>;
+
+        /// A relay between client and host that notes every datagram both ways.
+        struct TosProxy {
+            front: SocketAddr,
+            up: Seen,
+            down: Seen,
+            stop: Arc<AtomicBool>,
+        }
+
+        impl TosProxy {
+            /// On `host`'s address family.
+            fn start(host: SocketAddr) -> TosProxy {
+                let bind = || {
+                    let s = UdpSocket::bind((host.ip(), 0)).unwrap();
+                    s.set_read_timeout(Some(Duration::from_millis(20))).unwrap();
+                    let opt = socket2::SockRef::from(&s);
+                    match host {
+                        SocketAddr::V4(_) => opt.set_recv_tos_v4(true).unwrap(),
+                        SocketAddr::V6(_) => opt.set_recv_tclass_v6(true).unwrap(),
+                    }
+                    Arc::new(s)
+                };
+                let (front, back) = (bind(), bind());
+                let client: Arc<Mutex<Option<SocketAddr>>> = Arc::default();
+                let (up, down) = (Seen::default(), Seen::default());
+                let stop = Arc::new(AtomicBool::new(false));
+                let (f, b, seen, s, c) = (
+                    front.clone(),
+                    back.clone(),
+                    up.clone(),
+                    stop.clone(),
+                    client.clone(),
+                );
+                std::thread::spawn(move || {
+                    let mut buf = vec![0u8; 65536];
+                    while !s.load(Ordering::Relaxed) {
+                        let Ok((_, from)) = f.peek_from(&mut buf) else {
+                            continue;
+                        };
+                        let Ok((n, tos)) = recv_tos(&f, &mut buf) else {
+                            continue;
+                        };
+                        *c.lock().unwrap() = Some(from);
+                        seen.lock().unwrap().push((buf[0], n, tos));
+                        let _ = b.send_to(&buf[..n], host);
+                    }
+                });
+                let (f, b, seen, s) = (front.clone(), back, down.clone(), stop.clone());
+                std::thread::spawn(move || {
+                    let mut buf = vec![0u8; 65536];
+                    while !s.load(Ordering::Relaxed) {
+                        let Ok((n, tos)) = recv_tos(&b, &mut buf) else {
+                            continue;
+                        };
+                        seen.lock().unwrap().push((buf[0], n, tos));
+                        if let Some(to) = *client.lock().unwrap() {
+                            let _ = f.send_to(&buf[..n], to);
+                        }
+                    }
+                });
+                TosProxy {
+                    front: front.local_addr().unwrap(),
+                    up,
+                    down,
+                    stop,
+                }
+            }
+        }
+
+        impl Drop for TosProxy {
+            fn drop(&mut self) {
+                self.stop.store(true, Ordering::Relaxed);
+            }
+        }
+
+        /// Toward a private peer, media and the host's QUIC leave marked CS5 and the client's
+        /// QUIC CS6, with their ECN bits kept. A GSO group arrives as the datagrams it was
+        /// built from, in order. With DSCP off for the peer every packet leaves bare
+        /// ([`the_kill_switch_unmarks_the_wire`]).
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn marks_reach_the_wire() {
+            marks_on(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)).await;
+        }
+
+        /// [`marks_reach_the_wire`] in traffic classes, between an IPv6 host and client.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn marks_reach_the_wire_over_ipv6() {
+            let test = "marks_reach_the_wire_over_ipv6";
+            if let Some(v6) = crate::quic::test_util::loopback_v6(test) {
+                marks_on(v6).await;
+            }
+        }
+
+        async fn marks_on(ip: IpAddr) {
+            let mut proxy = None;
+            let (_server, socket, _client, media, host_conn, client_conn) = pair_on(ip, |host| {
+                let p = TosProxy::start(host);
+                let front = p.front;
+                proxy = Some(p);
+                front
+            })
+            .await;
+            let proxy = proxy.unwrap();
+            let on = dscp_enabled_for(Some(proxy.front));
+            let (video, uplink) = if on { (0xA0, 0xC0) } else { (0, 0) };
+            let sender = MediaSender::new(&socket, host_conn.clone()).unwrap();
+            let singles: Vec<Vec<u8>> = (1..=3).map(|i| vec![i; 1100]).collect();
+            let group: Vec<Vec<u8>> = (4..=13)
+                .map(|i| vec![i; if i == 13 { 700 } else { 1100 }])
+                .collect();
+            for p in &singles {
+                assert!(sender.send(p).unwrap());
+            }
+            let refs: Vec<&[u8]> = group.iter().map(Vec::as_slice).collect();
+            assert_eq!(sender.send_gso(&refs).unwrap(), group.len());
+            client_conn.send_datagram(vec![7u8; 8].into()).unwrap();
+            host_conn.send_datagram(vec![9u8; 8].into()).unwrap();
+
+            let sent: Vec<Vec<u8>> = singles.into_iter().chain(group).collect();
+            let mut got = Vec::new();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while got.len() < sent.len() && Instant::now() < deadline {
+                let Some(batch) = media.recv_owned().unwrap() else {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                    continue;
+                };
+                let mut off = 0;
+                while let Some(r) = batch.at(off) {
+                    off = r.end;
+                    got.push(batch.bytes(r).to_vec());
+                }
+            }
+            assert_eq!(got, sent, "the client reads what the host sent");
+            let wait = Duration::from_secs(2);
+            assert!(tokio::time::timeout(wait, host_conn.read_datagram())
+                .await
+                .is_ok());
+            assert!(tokio::time::timeout(wait, client_conn.read_datagram())
+                .await
+                .is_ok());
+
+            let down = proxy.down.lock().unwrap().clone();
+            let up = proxy.up.lock().unwrap().clone();
+            let media_down: Vec<_> = down.iter().filter(|d| is_media(d.0)).copied().collect();
+            let expect: Vec<_> = sent.iter().map(|p| (p[0], p.len(), video)).collect();
+            assert_eq!(media_down, expect, "one datagram each, TOS {video:#x}");
+            for (who, seen, mark) in [("host", &down, video), ("client", &up, uplink)] {
+                let quic: Vec<u8> = seen
+                    .iter()
+                    .filter(|d| !is_media(d.0))
+                    .map(|d| d.2)
+                    .collect();
+                assert!(
+                    quic.iter().all(|tos| tos & 0xFC == mark),
+                    "{who} QUIC carries {mark:#x}: {quic:x?}"
+                );
+                assert!(
+                    quic.iter().any(|tos| tos & 3 == EcnCodepoint::Ect0 as u8),
+                    "{who} QUIC keeps ECT(0): {quic:x?}"
+                );
+            }
+        }
+
+        /// `PUNKTFUNK_DSCP=0` leaves every packet bare: [`marks_reach_the_wire`] in a process
+        /// started with it.
+        #[test]
+        fn the_kill_switch_unmarks_the_wire() {
+            if std::env::var_os("PUNKTFUNK_DSCP").is_some() {
+                return;
+            }
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "transport::shared::tests::marks::marks_reach_the_wire",
+                ])
+                .env("PUNKTFUNK_DSCP", "0")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                out.status.success() && stdout.contains("1 passed"),
+                "{stdout}{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+
+        /// The marked send's TOS (IPv4) and traffic class (IPv6) arrive as sent, from the
+        /// source it names, singly and as a GSO group cut at its segment size.
+        #[test]
+        fn a_marked_send_keeps_its_tos_on_both_families() {
+            let mut buf = vec![0u8; 65536];
+            let mut families = 0;
+            for ip in ["127.0.0.1", "::1"] {
+                // A box without IPv6 loopback checks IPv4 only.
+                let Ok(rx) = UdpSocket::bind((ip, 0)) else {
+                    continue;
+                };
+                let to = rx.local_addr().unwrap();
+                let opt = socket2::SockRef::from(&rx);
+                if to.is_ipv4() {
+                    opt.set_recv_tos_v4(true).unwrap();
+                } else {
+                    opt.set_recv_tclass_v6(true).unwrap();
+                }
+                rx.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+                let tx = UdpSocket::bind((ip, 0)).unwrap();
+                let payload = [0x01u8; 2500];
+                for (segment, lens) in [(None, &[2500][..]), (Some(1000), &[1000, 1000, 500])] {
+                    let t = Transmit {
+                        destination: to,
+                        ecn: Some(EcnCodepoint::Ect0),
+                        contents: &payload,
+                        segment_size: segment,
+                        src_ip: Some(to.ip()),
+                    };
+                    send_with_tos(&tx, &t, 0xA2).unwrap();
+                    for &len in lens {
+                        let got = recv_tos(&rx, &mut buf).unwrap();
+                        assert_eq!(got, (len, 0xA2), "{ip}, segment {segment:?}");
+                    }
+                }
+                families += 1;
+            }
+            assert!(families > 0);
+        }
+
+        /// A gathered send leaves the datagrams the send of the same packets in one buffer
+        /// does, byte for byte: a run with a short last packet, a run of equal packets, and a
+        /// single packet, on both families.
+        #[test]
+        fn a_gathered_send_matches_the_contiguous_one() {
+            use crate::transport::udp::send_gathered_with_tos;
+            let mut buf = vec![0u8; 65536];
+            let mut families = 0;
+            for ip in ["127.0.0.1", "::1"] {
+                let Ok(rx) = UdpSocket::bind((ip, 0)) else {
+                    continue;
+                };
+                let to = rx.local_addr().unwrap();
+                let opt = socket2::SockRef::from(&rx);
+                if to.is_ipv4() {
+                    opt.set_recv_tos_v4(true).unwrap();
+                } else {
+                    opt.set_recv_tclass_v6(true).unwrap();
+                }
+                rx.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+                let tx = UdpSocket::bind((ip, 0)).unwrap();
+                let mut recv = |n: usize| -> Vec<(Vec<u8>, u8)> {
+                    (0..n)
+                        .map(|_| {
+                            let (len, tos) = recv_tos(&rx, &mut buf).unwrap();
+                            (buf[..len].to_vec(), tos)
+                        })
+                        .collect()
+                };
+                for lens in [&[1472, 1472, 1472, 300][..], &[1472; 4], &[1472]] {
+                    let packets: Vec<Vec<u8>> = lens
+                        .iter()
+                        .enumerate()
+                        .map(|(i, &n)| (0..n).map(|b| (i * 31 + b) as u8).collect())
+                        .collect();
+                    let segment = (packets.len() > 1).then_some(1472);
+                    let whole = packets.concat();
+                    let t = Transmit {
+                        destination: to,
+                        ecn: None,
+                        contents: &whole,
+                        segment_size: segment,
+                        src_ip: Some(to.ip()),
+                    };
+                    send_with_tos(&tx, &t, 0xA0).unwrap();
+                    let contiguous = recv(packets.len());
+                    let iov: Vec<std::io::IoSlice> =
+                        packets.iter().map(|p| std::io::IoSlice::new(p)).collect();
+                    let gather = |tos| {
+                        send_gathered_with_tos(&tx, to, Some(to.ip()), &iov, segment, tos).unwrap()
+                    };
+                    gather(0xA0);
+                    let gathered = recv(packets.len());
+                    // The socket's own TOS, as another session's mark leaves it, is not used.
+                    let opt = socket2::SockRef::from(&tx);
+                    if to.is_ipv4() {
+                        opt.set_tos_v4(0xA0).unwrap();
+                    } else {
+                        opt.set_tclass_v6(0xA0).unwrap();
+                    }
+                    gather(0);
+                    let bare = recv(packets.len());
+                    let sent: Vec<_> = packets.iter().map(|p| (p.clone(), 0xA0)).collect();
+                    let unmarked: Vec<_> = packets.into_iter().map(|p| (p, 0)).collect();
+                    assert_eq!(contiguous, sent, "{ip}, {lens:?}: one datagram a packet");
+                    assert_eq!(gathered, contiguous, "{ip}, {lens:?}");
+                    assert_eq!(
+                        bare, unmarked,
+                        "{ip}, {lens:?}: TOS 0 over the socket's mark"
+                    );
+                }
+                rx.set_nonblocking(true).unwrap();
+                assert!(
+                    rx.recv(&mut buf).is_err(),
+                    "{ip}: no datagram beyond the packets"
+                );
+                families += 1;
+            }
+            assert!(families > 0);
+        }
+
+        /// ns per GSO group of 11 and 44 × 1472 B packets on loopback: the run copied into one
+        /// buffer and sent by quinn-udp or marked, against the marked send the kernel gathers
+        /// from the packets: `cargo test -p punktfunk-core --features quic --release
+        /// gso_send_cost -- --ignored --nocapture`.
+        #[test]
+        #[ignore = "a timing that only prints"]
+        fn gso_send_cost() {
+            use crate::transport::udp::send_gathered_with_tos;
+            use std::io::IoSlice;
+            let sink = UdpSocket::bind("127.0.0.1:0").unwrap();
+            let tx = UdpSocket::bind("127.0.0.1:0").unwrap();
+            let state = UdpSocketState::new((&tx).into()).unwrap();
+            let to = sink.local_addr().unwrap();
+            const N: u32 = 20_000;
+            let time = |send: &mut dyn FnMut()| {
+                let start = Instant::now();
+                for _ in 0..N {
+                    send();
+                }
+                start.elapsed().as_nanos() / u128::from(N)
+            };
+            for n in [11, 44] {
+                let packets = vec![vec![0x01u8; 1472]; n];
+                let mut staging = Vec::new();
+                let mut copied = |marked: bool| {
+                    staging.clear();
+                    for p in &packets {
+                        staging.extend_from_slice(p);
+                    }
+                    let t = Transmit {
+                        destination: to,
+                        ecn: None,
+                        contents: &staging,
+                        segment_size: Some(1472),
+                        src_ip: Some(to.ip()),
+                    };
+                    if marked {
+                        send_marked(&tx, &t, MediaClass::Video, || {
+                            unreachable!("a loopback peer is marked")
+                        })
+                        .unwrap()
+                    } else {
+                        state.send((&tx).into(), &t).unwrap()
+                    }
+                };
+                let mut gathered = || {
+                    let mut iov = [IoSlice::new(&[]); 64];
+                    for (slot, p) in iov.iter_mut().zip(&packets) {
+                        *slot = IoSlice::new(p);
+                    }
+                    send_gathered_with_tos(&tx, to, Some(to.ip()), &iov[..n], Some(1472), 0xA0)
+                        .unwrap()
+                };
+                for _ in 0..3 {
+                    let quinn = time(&mut || copied(false));
+                    let marked = time(&mut || copied(true));
+                    let gathered = time(&mut gathered);
+                    println!(
+                        "{n} x 1472 B, ns per GSO group: copied quinn-udp {quinn}, \
+                         copied marked {marked}, gathered marked {gathered}"
+                    );
+                }
+            }
+        }
     }
 }

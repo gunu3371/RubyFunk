@@ -3,21 +3,39 @@
 // row carries its state and **Release**, which has no other home. Streaming a monitor replaces
 // every device's own screen, so the card says that before the button is pressed.
 import { Monitor, MonitorPlay, Settings2 } from "lucide-react";
-import { motion } from "motion/react";
+import { AnimatePresence, motion } from "motion/react";
 import type { FC, ReactNode } from "react";
 import type {
 	ApiDisplayInfo,
 	ApiMonitorInfo,
+	ClientOverlay,
 	DisplayPolicy,
+	DisplayTarget,
 	EffectivePolicy,
 } from "@/api/gen/model";
-import { ROW, ROW_GAP, staggerProps } from "@/components/stagger";
+import { ROW, ROW_EXIT, ROW_GAP, staggerProps } from "@/components/stagger";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardTitle } from "@/components/ui/card";
 import { Segmented } from "@/components/ui/segmented";
 import { m } from "@/paraglide/messages";
 import { stateLabel } from "./DesktopMap";
+
+/** What the host policy or a device row streams: `screen`, else the alias an older writer left. */
+export const screenOf = (
+	p: Pick<ClientOverlay, "screen" | "capture_monitor"> | null | undefined,
+): DisplayTarget | undefined =>
+	p?.screen ??
+	(p?.capture_monitor ? { monitor: p.capture_monitor } : undefined);
+
+/** The monitor a screen names; null for a screen of the device's own. */
+export const monitorOf = (
+	t: DisplayTarget | null | undefined,
+): string | null => (t && t !== "own" ? t.monitor : null);
+
+/** `PUNKTFUNK_CAPTURE_MONITOR` outranks the stored policy and every device row. */
+export const pinLocked = (pinned: string | null, policy?: DisplayPolicy) =>
+	!!pinned && !!policy && monitorOf(screenOf(policy)) !== pinned;
 
 export const ScreenRows: FC<{
 	monitors: readonly ApiMonitorInfo[];
@@ -34,7 +52,7 @@ export const ScreenRows: FC<{
 	busy?: boolean;
 	releasing?: boolean;
 	onPick: (connector: string | null) => void;
-	/** Keep this monitor lit through an exclusive stream (KWin, Hyprland, sway only). */
+	/** Keep this monitor lit through an exclusive stream; given only where the host honours it. */
 	onKeepLit?: (connector: string, keep: boolean) => void;
 	onRelease: (slot: number) => void;
 }> = ({
@@ -53,8 +71,8 @@ export const ScreenRows: FC<{
 }) => {
 	// Our own virtual displays show up as heads on KWin; they are the streamed rows already.
 	const heads = monitors.filter((mon) => !mon.managed);
-	// A pin naming a monitor the host does not have fails every session until it changes, so it
-	// gets a row of its own and a warning.
+	// A pin naming a monitor the host does not have makes every device stream its own screen
+	// instead (`ScreenReason::Missing`), so it gets a row of its own and a warning.
 	const danglingPin =
 		pinned &&
 		!monitors.some(
@@ -64,7 +82,7 @@ export const ScreenRows: FC<{
 			: null;
 	// `PUNKTFUNK_CAPTURE_MONITOR` outranks the stored policy: a pin from the unit's environment is
 	// read-only here, not a control that silently loses.
-	const envLocked = !!pinned && !!policy && policy.capture_monitor !== pinned;
+	const envLocked = pinLocked(pinned, policy);
 	const locked = busy || envLocked;
 	const exclusive = effective?.topology === "exclusive";
 	const keptLit = new Set(
@@ -184,37 +202,40 @@ export const ScreenRows: FC<{
 								}
 							/>
 						))}
-						{displays.map((d) => (
-							<Row
-								key={d.slot}
-								icon={<MonitorPlay className="size-4" />}
-								title={d.client ?? m.display_map_unnamed()}
-								detail={`${d.mode} · ${stateLabel(d.state, d.expires_in_ms)}`}
-								badges={
-									d.client != null &&
-									overlaid.includes(d.client) && (
-										<Settings2
-											className="size-3.5 text-muted-foreground"
-											aria-label={m.display_device_settings()}
-										/>
-									)
-								}
-								actions={
-									// An active screen belongs to a live session: ending it is session
-									// control, so only a kept one offers Release.
-									d.state !== "active" && (
-										<Button
-											size="sm"
-											variant="outline"
-											disabled={releasing}
-											onClick={() => onRelease(d.slot)}
-										>
-											{m.display_release()}
-										</Button>
-									)
-								}
-							/>
-						))}
+						{/* A released or expired display leaves while its countdown is watched. */}
+						<AnimatePresence>
+							{displays.map((d) => (
+								<Row
+									key={d.slot}
+									icon={<MonitorPlay className="size-4" />}
+									title={d.client ?? m.display_map_unnamed()}
+									detail={`${d.mode} · ${stateLabel(d.state, d.expires_in_ms)}`}
+									badges={
+										d.client != null &&
+										overlaid.includes(d.client) && (
+											<Settings2
+												className="size-3.5 text-muted-foreground"
+												aria-label={m.display_device_settings()}
+											/>
+										)
+									}
+									actions={
+										// An active screen belongs to a live session: ending it is session
+										// control, so only a kept one offers Release.
+										d.state !== "active" && (
+											<Button
+												size="sm"
+												variant="outline"
+												disabled={releasing}
+												onClick={() => onRelease(d.slot)}
+											>
+												{m.display_release()}
+											</Button>
+										)
+									}
+								/>
+							))}
+						</AnimatePresence>
 					</motion.ul>
 				)}
 			</CardContent>
@@ -231,6 +252,7 @@ const Row: FC<{
 }> = ({ icon, title, detail, badges, actions }) => (
 	<motion.li
 		variants={ROW}
+		exit={ROW_EXIT}
 		className="flex flex-wrap items-center gap-x-3 gap-y-2 py-3"
 	>
 		<span className="text-muted-foreground">{icon}</span>

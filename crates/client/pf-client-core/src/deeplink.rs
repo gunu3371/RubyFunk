@@ -109,21 +109,18 @@ impl ParseError {
 
     /// Names the failing reference so a shortcut never streams with the wrong settings.
     pub fn message(&self) -> String {
+        use pf_l10n::client as m;
         match self {
-            ParseError::NotOurScheme => "That isn't a Punktfunk link.".into(),
-            ParseError::TooLong => "That link is too long to be genuine.".into(),
-            ParseError::UnknownRoute(r) => format!("Punktfunk links can't do \"{r}\"."),
-            ParseError::PairRefused => {
-                "Pairing can't be done from a link — pair the host in Punktfunk first.".into()
-            }
-            ParseError::MissingHostRef => "That link doesn't say which host to use.".into(),
-            ParseError::BadEscape | ParseError::ControlChar => {
-                "That link is malformed and was ignored.".into()
-            }
-            ParseError::ParamTooLong(p) => format!("That link's \"{p}\" value is too long."),
-            ParseError::BadFingerprint => "That link's host fingerprint isn't a valid one.".into(),
-            ParseError::BadHostParam => "That link's host address isn't valid.".into(),
-            ParseError::BadLaunchId => "That link's game id isn't a valid one.".into(),
+            ParseError::NotOurScheme => m::link_error_not_our_scheme().into(),
+            ParseError::TooLong => m::link_error_too_long().into(),
+            ParseError::UnknownRoute(r) => m::link_error_unknown_route(r),
+            ParseError::PairRefused => m::link_error_pair_refused().into(),
+            ParseError::MissingHostRef => m::link_error_missing_host_ref().into(),
+            ParseError::BadEscape | ParseError::ControlChar => m::link_error_malformed().into(),
+            ParseError::ParamTooLong(p) => m::link_error_param_too_long(p),
+            ParseError::BadFingerprint => m::link_error_bad_fingerprint().into(),
+            ParseError::BadHostParam => m::link_error_bad_host_param().into(),
+            ParseError::BadLaunchId => m::link_error_bad_launch_id().into(),
         }
     }
 }
@@ -875,10 +872,6 @@ mod tests {
         assert_eq!(parse(&link.to_url()).unwrap().host, link.host);
     }
     /// A port is reported only when it was WRITTEN, and an IPv6 literal keeps its colons.
-    ///
-    /// Seven hand-rolled `rsplit_once(':')` splitters read `::1` as host `:` port `1`; the
-    /// three callers that must tell "no port" from "port 9777" apart used to hand-roll that
-    /// distinction too.
     #[test]
     fn split_host_port_reports_whether_a_port_was_written() {
         use super::split_host_port as split;
@@ -891,7 +884,7 @@ mod tests {
             split("192.168.1.50:47990"),
             Some(("192.168.1.50".into(), Some(47990)))
         );
-        // A bare IPv6 is all address, colons and all — the case every rsplit got wrong.
+        // A bare IPv6 is all address, colons and all — `rsplit_once(':')` reads `::1` as port 1.
         assert_eq!(split("::1"), Some(("::1".into(), None)));
         assert_eq!(split("[::1]"), Some(("::1".into(), None)));
         assert_eq!(split("[::1]:9777"), Some(("::1".into(), Some(9777))));

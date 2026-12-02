@@ -31,7 +31,7 @@ pub enum OverlayAction {
     /// For a host that draws this console OVER its stream (the Vulkan session) the reveal is
     /// internal and this says nothing new. It exists for a host that must SWAP to a stream
     /// view of its own: Android leaves the console for its stream screen, and doing that at
-    /// the handshake is what put a second launch screen in front of the first. The session is
+    /// the handshake would put a second launch screen in front of the first. The session is
     /// held from the dial landing until this arrives.
     ShowStream,
     Quit,
@@ -47,6 +47,11 @@ pub enum OverlayAction {
     SaveLauncherFile {
         url: String,
         title: String,
+    },
+    /// Save a launcher file for each title of the host `url` links to, into a folder the
+    /// user picks. Android only.
+    SaveLauncherFiles {
+        url: String,
     },
 }
 

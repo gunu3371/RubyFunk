@@ -2,8 +2,9 @@
 //!
 //! Fetches the per-channel signed manifest and verifies it against the Ed25519
 //! keys pinned in `pf-update-check`. `GET /update/status` returns a process-wide
-//! cache and, when older than [`AUTO_REFRESH_AFTER`], kicks a background refresh —
-//! the console already polls, so this module has no timer of its own.
+//! cache and, when older than [`AUTO_REFRESH_AFTER`], kicks a background refresh. The
+//! tray's summary poll does the same ([`offered_version`]). The console and the tray
+//! already poll, so this module has no timer of its own.
 //! `POST /update/check` forces a refresh, rate-limited to one per [`FORCE_MIN_INTERVAL`].
 //!
 //! Apply takes no version, URL, or channel from the request; those come from the
@@ -63,7 +64,8 @@ struct Caps {
     /// Pacman's root-owned full-sysupgrade opt-in; the helper refuses pacman without it.
     pacman_optin: bool,
     /// This host is the door, a system service as the `punktfunk` user: no group of the
-    /// operator's lets it start the helper, and the Deck's checkout is not its own.
+    /// operator's lets it start the helper, and the Deck's checkout is not its own. Its console
+    /// asks the owner's host for a helper kind's update ([`crate::mgmt::update`]).
     door: bool,
 }
 
@@ -103,9 +105,12 @@ enum Leg {
 }
 
 /// Kinds the root helper applies.
-fn helper_kind(kind: detect::InstallKind) -> bool {
+pub(crate) fn helper_kind(kind: detect::InstallKind) -> bool {
     use detect::InstallKind as K;
-    matches!(kind, K::Apt | K::Dnf | K::Sysext | K::RpmOstree | K::Pacman)
+    matches!(
+        kind,
+        K::Apt | K::Dnf | K::Zypper | K::Sysext | K::RpmOstree | K::Pacman
+    )
 }
 
 /// The leg [`start_apply`] may run, or `None` where the console shows the command instead.
@@ -229,6 +234,14 @@ pub(crate) fn offers_update(
     }
 }
 
+/// Where an install that updates by hand downloads the build `manifest` names: the Mac app's
+/// disk image. Only an Apple silicon host reads the arm64 image.
+pub(crate) fn download_url(kind: detect::InstallKind, manifest: &Manifest) -> Option<String> {
+    let mac = kind == detect::InstallKind::MacApp && cfg!(target_arch = "aarch64");
+    mac.then(|| manifest.macos_host_arm64.as_ref().map(|a| a.url.clone()))
+        .flatten()
+}
+
 /// Blocking feed fetch; call from a blocking thread.
 fn fetch_manifest_blocking(channel: &str) -> Result<Manifest, FeedError> {
     pf_update_check::feed::fetch_manifest_blocking(
@@ -310,36 +323,79 @@ fn classify_failure(e: &FeedError, had_manifest: bool) -> (Option<String>, bool)
     }
 }
 
+/// Claims the background refresh when the cache is older than [`AUTO_REFRESH_AFTER`]. On
+/// `true` the caller runs [`spawn_refresh`] once the lock is released. Never in a test: a
+/// refresh fetches the feed and writes the serial floor into the config directory.
+fn claim_auto_refresh(rt: &mut Runtime) -> bool {
+    if cfg!(test) {
+        return false;
+    }
+    let cold = rt
+        .last_attempt
+        .map(|t| t.elapsed() >= AUTO_REFRESH_AFTER)
+        .unwrap_or(true);
+    let claimed = cold && !rt.refreshing && !check_disabled();
+    if claimed {
+        rt.refreshing = true;
+        rt.last_attempt = Some(Instant::now());
+    }
+    claimed
+}
+
+/// The outcome lands in the cache; the caller's next poll reads it.
+fn spawn_refresh() {
+    tokio::task::spawn_blocking(|| {
+        let _ = refresh_blocking();
+    });
+}
+
 /// Cache + errors; kick a background refresh when older than [`AUTO_REFRESH_AFTER`].
 pub(crate) fn snapshot_and_maybe_refresh() -> Snapshot {
-    let mut kick = false;
-    let snap = {
+    let (kick, snap) = {
         let mut rt = runtime().lock().unwrap();
-        let cold = rt
-            .last_attempt
-            .map(|t| t.elapsed() >= AUTO_REFRESH_AFTER)
-            .unwrap_or(true);
-        if cold && !rt.refreshing && !check_disabled() {
-            rt.refreshing = true;
-            rt.last_attempt = Some(Instant::now());
-            kick = true;
-        }
-        Snapshot {
+        let kick = claim_auto_refresh(&mut rt);
+        let snap = Snapshot {
             checked: rt.checked.clone(),
             last_error: rt.last_error.clone(),
             not_published: rt.not_published,
             job: rt.job.clone(),
             last_result: jobs::read_result(&jobs::result_path()),
             source_behind: rt.source_behind,
-        }
+        };
+        (kick, snap)
     };
     if kick {
-        // Outcome lands in the cache; the console's next poll reads it.
-        tokio::task::spawn_blocking(|| {
-            let _ = refresh_blocking();
-        });
+        spawn_refresh();
     }
     snap
+}
+
+/// The version the cached check offers this install, for the tray's summary. `None` when
+/// current, unchecked, or checks are off. Kicks the same refresh as status, so a host whose
+/// tray runs checks with the console closed.
+pub(crate) fn offered_version() -> Option<String> {
+    // Before the lock: the first call probes the install.
+    let (kind, channel) = detect::detect();
+    let (kick, offer) = {
+        let mut rt = runtime().lock().unwrap();
+        let kick = claim_auto_refresh(&mut rt);
+        (kick, offered(&rt, kind, channel, crate::version::get()))
+    };
+    if kick {
+        spawn_refresh();
+    }
+    offer
+}
+
+fn offered(
+    rt: &Runtime,
+    kind: detect::InstallKind,
+    channel: detect::Channel,
+    current: &str,
+) -> Option<String> {
+    let manifest = &rt.checked.as_ref()?.manifest;
+    offers_update(kind, channel, current, manifest, rt.source_behind)
+        .then(|| manifest.version.clone())
 }
 
 /// Rate-limited `POST /update/check`. Blocks until the refresh finishes.
@@ -378,6 +434,8 @@ pub(crate) enum ForceError {
 pub(crate) enum ApplyError {
     /// No one-click leg; the console shows the command instead.
     Unsupported,
+    /// The Mac app, which a person updates from its disk image.
+    DiskImage,
     Disabled,
     /// In-process job, or a spawned installer that has not resolved yet.
     JobRunning,
@@ -395,7 +453,10 @@ pub(crate) fn start_apply(force: bool, session_active: bool) -> Result<(), Apply
     }
     let (kind, channel) = detect::detect();
     // The table [`apply_support`] reads, so a direct POST meets the same refusals.
-    let leg = apply_leg(kind, Caps::probe()).ok_or(ApplyError::Unsupported)?;
+    let leg = apply_leg(kind, Caps::probe()).ok_or(match kind {
+        detect::InstallKind::MacApp => ApplyError::DiskImage,
+        _ => ApplyError::Unsupported,
+    })?;
     let windows_leg = leg == Leg::Installer;
     if session_active && !force {
         return Err(ApplyError::SessionActive);
@@ -431,8 +492,8 @@ pub(crate) fn start_apply(force: bool, session_active: bool) -> Result<(), Apply
         if !newer {
             return Err(ApplyError::NothingToApply);
         }
-        // Linux legs resolve artifacts through the package manager. An ARM64 host reads only
-        // its own key: the x64 asset is the wrong exe, not a fallback.
+        // Only the installer leg downloads an asset. An ARM64 host reads only its own key: the
+        // x64 asset is the wrong exe, not a fallback.
         let asset = if cfg!(target_arch = "aarch64") {
             checked.manifest.windows_host_arm64.clone()
         } else {
@@ -464,7 +525,7 @@ pub(crate) fn start_apply(force: bool, session_active: bool) -> Result<(), Apply
                 job.stage = s;
             }
         };
-        let outcome: Result<PostApply, (&'static str, String)> = {
+        let outcome: Result<PostApply, jobs::ApplyFailed> = {
             #[cfg(target_os = "windows")]
             {
                 let progress = |received: u64, total: Option<u64>| {
@@ -477,26 +538,27 @@ pub(crate) fn start_apply(force: bool, session_active: bool) -> Result<(), Apply
                 let asset = asset.expect("windows leg reserved with an asset");
                 windows::run_apply(&asset, &target_version, serial, &progress, &stage)
                     .map(|()| PostApply::AwaitRestart)
+                    .map_err(jobs::ApplyFailed::from)
             }
             #[cfg(target_os = "linux")]
             {
-                let _ = &asset; // unused: Linux legs use the package manager
-                let run = if leg == Leg::SteamosSource {
+                let _ = &asset; // unused: no Linux leg downloads an asset
+                if leg == Leg::SteamosSource {
+                    // The script queued our restart; boot reconcile writes the outcome.
                     linux::run_apply_steamos(&target_version, serial, &stage)
+                        .map(|()| PostApply::AwaitRestart)
+                        .map_err(jobs::ApplyFailed::from)
                 } else {
-                    linux::run_apply(&target_version, serial, &stage)
-                };
-                run.map(|()| {
                     // Staged / nothing-to-do wrote a durable result; in-place
                     // wrote the intent and queued restart. Either way the
                     // in-process job is finished.
-                    PostApply::Done
-                })
+                    linux::run_apply(&target_version, serial, &stage).map(|()| PostApply::Done)
+                }
             }
             #[cfg(not(any(target_os = "windows", target_os = "linux")))]
             {
                 let _ = (&asset, &target_version, serial, &stage);
-                Err(("applying", "no apply leg for this platform".to_string()))
+                Err(("applying", "no apply leg for this platform".to_string()).into())
             }
         };
         match outcome {
@@ -507,16 +569,18 @@ pub(crate) fn start_apply(force: bool, session_active: bool) -> Result<(), Apply
             Ok(PostApply::Done) => {
                 runtime().lock().unwrap().job = None;
             }
-            Err((stage_name, error)) => {
+            Err(failed) => {
                 let record = jobs::ResultRecord {
                     ok: false,
                     from: crate::version::get().into(),
                     to: target_version.clone(),
                     finished_unix: crate::clock::unix_secs_u64(),
-                    stage: Some(stage_name.into()),
-                    error: Some(error),
+                    stage: Some(failed.stage.into()),
+                    error: Some(failed.error),
                     log_path: None,
                     staged: false,
+                    error_code: failed.code,
+                    error_params: failed.params,
                 };
                 let _ = jobs::write_json_atomic(&jobs::result_path(), &record);
                 runtime().lock().unwrap().job = None;
@@ -557,7 +621,7 @@ pub(crate) fn reconcile_at_boot() {
                 from = %record.from,
                 to = %record.to,
                 error = record.error.as_deref().unwrap_or(""),
-                "host update did NOT stick"
+                "host update did not stick"
             );
             let _ = jobs::write_json_atomic(&jobs::result_path(), &record);
             let _ = std::fs::remove_file(&path);
@@ -640,15 +704,17 @@ mod tests {
         }
     }
 
-    const KINDS: [detect::InstallKind; 10] = {
+    const KINDS: [detect::InstallKind; 12] = {
         use detect::InstallKind as K;
         [
             K::WindowsInstaller,
+            K::MacApp,
             K::Flatpak,
             K::Sysext,
             K::RpmOstree,
             K::Apt,
             K::Dnf,
+            K::Zypper,
             K::Pacman,
             K::SteamosSource,
             K::Nix,
@@ -687,6 +753,16 @@ mod tests {
         }
     }
 
+    /// A door's console asks the owner's host for exactly the helper legs. A Deck build stays.
+    #[test]
+    fn a_door_hands_the_helper_legs_to_the_owner_s_host() {
+        for kind in KINDS {
+            let helper = apply_leg(kind, ready()) == Some(Leg::Helper);
+            assert_eq!(helper_kind(kind), helper, "{}", kind.as_str());
+        }
+        assert!(!helper_kind(detect::InstallKind::SteamosSource));
+    }
+
     #[test]
     fn each_kind_routes_to_its_leg() {
         use detect::InstallKind as K;
@@ -694,11 +770,13 @@ mod tests {
             (K::WindowsInstaller, Some(Leg::Installer), "full"),
             (K::Apt, Some(Leg::Helper), "full"),
             (K::Dnf, Some(Leg::Helper), "full"),
+            (K::Zypper, Some(Leg::Helper), "full"),
             (K::Sysext, Some(Leg::Helper), "full"),
             (K::Pacman, Some(Leg::Helper), "full"),
             (K::RpmOstree, Some(Leg::Helper), "staged"),
             (K::SteamosSource, Some(Leg::SteamosSource), "full"),
             (K::Flatpak, None, "notify"),
+            (K::MacApp, None, "notify"),
             (K::Nix, None, "notify"),
             (K::Source, None, "notify"),
         ] {
@@ -717,7 +795,14 @@ mod tests {
             pacman_optin: false,
             ..ready()
         };
-        for kind in [K::Apt, K::Dnf, K::Sysext, K::RpmOstree, K::Pacman] {
+        for kind in [
+            K::Apt,
+            K::Dnf,
+            K::Zypper,
+            K::Sysext,
+            K::RpmOstree,
+            K::Pacman,
+        ] {
             assert_eq!(apply_leg(kind, bare), None, "{}", kind.as_str());
         }
         assert_eq!(apply_leg(K::SteamosSource, bare), Some(Leg::SteamosSource));
@@ -770,6 +855,27 @@ mod tests {
             let want = (kind == detect::InstallKind::WindowsInstaller).then_some(Leg::Installer);
             assert_eq!(apply_leg(kind, elsewhere), want, "{}", kind.as_str());
         }
+    }
+
+    /// The Mac app is offered the manifest's disk image; every other kind keeps its command,
+    /// and a manifest without the Mac leg leaves the Mac its fallback.
+    #[test]
+    fn the_mac_app_downloads_the_manifests_disk_image() {
+        use detect::InstallKind as K;
+        let url = "https://git.unom.io/unom/punktfunk/releases/download/v0.48.0/Punktfunk-Host-0.48.0-arm64.dmg";
+        let with: Manifest = serde_json::from_value(serde_json::json!({
+            "schema": 1, "channel": "stable", "serial": 1, "version": "0.48.0",
+            "macos_host_arm64": { "url": url, "sha256": "cc".repeat(32) },
+        }))
+        .unwrap();
+        let want = cfg!(target_arch = "aarch64").then(|| url.to_string());
+        assert_eq!(download_url(K::MacApp, &with), want);
+        assert_eq!(download_url(K::Source, &with), None);
+        let without: Manifest = serde_json::from_value(serde_json::json!({
+            "schema": 1, "channel": "stable", "serial": 1, "version": "0.48.0",
+        }))
+        .unwrap();
+        assert_eq!(download_url(K::MacApp, &without), None);
     }
 
     /// `last_error` and `not_published` never arrive together. The benign
@@ -848,5 +954,23 @@ mod tests {
         assert!(offer(InstallKind::SteamosSource, Some(2)));
         assert!(!offer(InstallKind::SteamosSource, Some(0)));
         assert!(!offer(InstallKind::Pacman, Some(2)));
+    }
+
+    /// The tray is told a version only when the cached check offers this install one.
+    #[test]
+    fn the_tray_hears_a_version_only_when_one_is_offered() {
+        use detect::{Channel, InstallKind};
+        let mut rt = Runtime::default();
+        let offer = |rt: &Runtime, current| offered(rt, InstallKind::Dnf, Channel::Stable, current);
+        assert_eq!(offer(&rt, "0.48.0"), None, "nothing checked yet");
+        rt.checked = Some(Checked {
+            manifest: serde_json::from_value(serde_json::json!({
+                "schema": 1, "channel": "stable", "serial": 1, "version": "0.49.0",
+            }))
+            .unwrap(),
+            fetched_unix: 0,
+        });
+        assert_eq!(offer(&rt, "0.48.0").as_deref(), Some("0.49.0"));
+        assert_eq!(offer(&rt, "0.49.0"), None);
     }
 }

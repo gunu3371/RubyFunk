@@ -115,8 +115,8 @@ pub enum Nvidia {
     Ok,
 }
 
-/// A distro this installer will not act on.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// A distro this installer will not act on. Stored as the cause and worded where it is shown.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Punt {
     NotLinux,
     NoOsRelease,
@@ -126,18 +126,13 @@ pub enum Punt {
 
 impl Punt {
     pub fn message(&self) -> String {
+        use pf_l10n::tools as t;
         match self {
-            Punt::NotLinux => {
-                format!("this installer is for Linux hosts — Windows: {DOCS}/windows-host")
-            }
-            Punt::NoOsRelease => {
-                format!("no /etc/os-release — can't tell which distro this is: {DOCS}/install")
-            }
-            Punt::NixOs => {
-                format!("NixOS: add the flake input and enable the module instead — {DOCS}/nixos")
-            }
+            Punt::NotLinux => t::setup_punt_not_linux(format!("{DOCS}/windows-host")),
+            Punt::NoOsRelease => t::setup_punt_no_os_release(format!("{DOCS}/install")),
+            Punt::NixOs => t::setup_punt_nixos(format!("{DOCS}/nixos")),
             Punt::Unsupported(pretty) => {
-                format!("no package repo for '{pretty}' yet — {DOCS}/developers/build-from-source")
+                t::setup_punt_unsupported(pretty, format!("{DOCS}/developers/build-from-source"))
             }
         }
     }
@@ -148,9 +143,45 @@ impl Punt {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Floor {
     /// Fatal: below the glibc floor, or a Fedora with no RPM group.
-    Die(String),
+    Die(FloorCause),
     /// Warn, then ask "Continue anyway?" with default no — so `--yes` aborts.
-    Confirm(String),
+    Confirm(FloorCause),
+}
+
+/// The release a floor names, by its `VERSION_ID`. Stored as the cause and worded where it is
+/// shown.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FloorCause {
+    DebianOld(String),
+    UbuntuOld(String),
+    MintOld(String),
+    FedoraNoGroup(String),
+}
+
+impl Floor {
+    pub fn message(&self) -> String {
+        use pf_l10n::tools as t;
+        let (Floor::Die(cause) | Floor::Confirm(cause)) = self;
+        match cause {
+            FloorCause::DebianOld(version) => t::setup_floor_debian(
+                version,
+                crate::platform::floor("debian"),
+                format!("{DOCS}/developers/build-from-source"),
+            ),
+            FloorCause::UbuntuOld(version) => t::setup_floor_ubuntu(
+                version,
+                format!("{DOCS}/requirements#the-floor-for-a-working-host"),
+                crate::platform::floor("debian"),
+            ),
+            FloorCause::MintOld(version) => t::setup_floor_mint(
+                version,
+                format!("{DOCS}/requirements#cinnamon-linux-mint-and-lmde"),
+            ),
+            FloorCause::FedoraNoGroup(version) => {
+                t::setup_floor_fedora(version, format!("{DOCS}/developers/build-from-source"))
+            }
+        }
+    }
 }
 
 /// The `os-release` fields the plan reads. `--facts` and the plan goldens serialize this shape.
@@ -207,7 +238,7 @@ pub struct Facts {
     pub omarchy: bool,
     pub docs_page: String,
     /// Why a host install cannot happen here. A client install ignores it.
-    pub host_punt: Option<String>,
+    pub host_punt: Option<Punt>,
     pub rpm_group: Option<String>,
     pub floor: Option<Floor>,
     /// Flatpak client already on the box; uninstall has a leg to sweep.
@@ -249,6 +280,9 @@ pub struct Facts {
     #[serde(default)]
     pub mgmt_bind: Option<String>,
     pub ip: Option<String>,
+    /// This device's host name: what the console URL names when `ip` is unknown.
+    #[serde(default)]
+    pub host_name: Option<String>,
     pub user: String,
 }
 
@@ -282,7 +316,7 @@ impl Facts {
             family,
             omarchy,
             docs_page: format!("{DOCS}/{page}"),
-            host_punt: host_punt.map(|p| p.message()),
+            host_punt,
             rpm_group,
             floor,
             has_flatpak_client: run
@@ -322,6 +356,7 @@ impl Facts {
             web_bind: env_line(&paths.host_env(), "PUNKTFUNK_UI_BIND"),
             mgmt_bind: env_line(&paths.host_env(), "PUNKTFUNK_MGMT_BIND"),
             ip: local_ip(run),
+            host_name: run.first_line("uname", &["-n"]),
             user,
             os,
         })
@@ -330,28 +365,33 @@ impl Facts {
     pub fn fully_installed(&self) -> bool {
         self.missing.is_empty()
     }
+
+    /// The host in the console URL when `ip` is unknown: the host name, else a stand-in to read.
+    pub fn console_host(&self) -> &str {
+        self.host_name.as_deref().unwrap_or("<host-ip>")
+    }
 }
 
-/// The sh script's detection ladder, in the same order — `rpm-ostree`/`bootc` before the
-/// debian and fedora tests, because Bazzite answers `like fedora` too.
-/// The family, its docs page, and the punt a **host** install would hit here.
-///
-/// NixOS and SteamOS refuse outright — they own installers for both halves. An unknown distro
-/// is a dead end only for the host: the client still has a user-scope flatpak (§5).
 impl Family {
-    /// What to install for `certutil`, named in the warning when it is missing.
-    pub fn certutil_package(self) -> &'static str {
+    /// The command that installs `certutil`, named in the warning when it is missing. `None`
+    /// where no host install reaches it (the flatpak client has no console).
+    pub fn certutil_package(self) -> Option<&'static str> {
         match self {
-            Family::Apt => "sudo apt install libnss3-tools",
-            Family::Dnf | Family::Sysext => "sudo dnf install nss-tools",
-            Family::Pacman | Family::Steamos => "sudo pacman -S nss",
-            Family::Flatpak => "install nss tools",
+            Family::Apt => Some("sudo apt install libnss3-tools"),
+            Family::Dnf | Family::Sysext => Some("sudo dnf install nss-tools"),
+            Family::Pacman | Family::Steamos => Some("sudo pacman -S nss"),
+            Family::Flatpak => None,
         }
     }
 }
 
 type Detected = (Family, &'static str, Option<Punt>);
 
+/// The family, its docs page, and the punt a **host** install would hit here.
+///
+/// `rpm-ostree`/`bootc` are tested before the debian and fedora tests, because Bazzite answers
+/// `like fedora` too. NixOS refuses outright (`Err`). An unknown distro is a dead end only for
+/// the host: the client still has a user-scope flatpak (`design/installer-v2.md` §5).
 fn detect_family(os: &OsRelease, run: &dyn CommandRunner) -> Result<Detected, Punt> {
     if os.id == "nixos" {
         return Err(Punt::NixOs);
@@ -394,20 +434,15 @@ fn detect_family(os: &OsRelease, run: &dyn CommandRunner) -> Result<Detected, Pu
 /// Fedora RPM group lives here because it shares the version-floor check.
 pub fn floors(os: &OsRelease, family: Family) -> (Option<String>, Option<Floor>) {
     let floor = match os.id.as_str() {
-        "debian" if os.major() < 13 => Some(Floor::Die(format!(
-            "Debian {} is below the glibc floor — {}, or build from source: {DOCS}/developers/build-from-source",
-            os.version_id,
-            crate::platform::floor("debian")
-        ))),
-        "ubuntu" if (20..=25).contains(&os.major()) => Some(Floor::Confirm(format!(
-            "Ubuntu {} installs the package but can't host — its desktop is too old to create a virtual display ({DOCS}/requirements#the-floor-for-a-working-host). Runs on {}.",
-            os.version_id,
-            crate::platform::floor("debian")
-        ))),
-        "linuxmint" if (20..=22).contains(&os.major()) => Some(Floor::Confirm(format!(
-            "Linux Mint {} (Ubuntu 24.04 base) installs the package but can't host — {DOCS}/requirements#cinnamon-linux-mint-and-lmde. LMDE 7 and Mint 23 can.",
-            os.version_id
-        ))),
+        "debian" if os.major() < 13 => {
+            Some(Floor::Die(FloorCause::DebianOld(os.version_id.clone())))
+        }
+        "ubuntu" if (20..=25).contains(&os.major()) => {
+            Some(Floor::Confirm(FloorCause::UbuntuOld(os.version_id.clone())))
+        }
+        "linuxmint" if (20..=22).contains(&os.major()) => {
+            Some(Floor::Confirm(FloorCause::MintOld(os.version_id.clone())))
+        }
         _ => None,
     };
     if family != Family::Dnf {
@@ -420,10 +455,7 @@ pub fn floors(os: &OsRelease, family: Family) -> (Option<String>, Option<Floor>)
         43 => (Some("bazzite".into()), floor),
         _ => (
             None,
-            Some(Floor::Die(format!(
-                "no RPM group for Fedora {} yet — {DOCS}/developers/build-from-source",
-                os.version_id
-            ))),
+            Some(Floor::Die(FloorCause::FedoraNoGroup(os.version_id.clone()))),
         ),
     }
 }
@@ -440,9 +472,10 @@ fn graphical_seat(env: &Env) -> bool {
         || matches!(env.get("XDG_SESSION_TYPE"), Some("x11" | "wayland"))
 }
 
-/// Same split as `punktfunk-host detect-conflicts`: exit 1 is the only "yes". Any other
-/// code is a host too old to know the subcommand, a half-install, or a crash — fall
-/// through to the unit probe rather than opening the GameStream surface on a guess.
+/// Same split as `punktfunk-host detect-conflicts`: exit 1 is the only "yes", 0 the only "no".
+/// Any other code is a half-install or a crash — fall through to the unit probe rather than
+/// opening the GameStream surface on a guess. A host older than v0.13.0 lacks the command; it
+/// exits 1 too and reads as "yes".
 fn sunshine_active(run: &dyn CommandRunner) -> bool {
     if run.which("punktfunk-host")
         && let Some(out) = run.probe("punktfunk-host", &["detect-conflicts"])
@@ -508,8 +541,8 @@ fn firewall(paths: &BasePaths, run: &dyn CommandRunner) -> Firewall {
     Firewall::None
 }
 
-/// One `KEY=VALUE` out of an env file. Last line wins, comments and blanks do not count — the
-/// same reading systemd gives the file, so what we report is what the unit will get.
+/// One `KEY=VALUE` out of an env file. The last non-empty assignment wins; comments and blank
+/// values do not count.
 fn env_line(path: &std::path::Path, key: &str) -> Option<String> {
     let text = std::fs::read_to_string(path).ok()?;
     text.lines()
@@ -531,7 +564,8 @@ fn local_ip(run: &dyn CommandRunner) -> Option<String> {
     {
         return Some(first.to_string());
     }
-    let out = run.first_line("ip", &["-4", "route", "get", "1.1.1.1"])?;
+    // 192.0.2.1 (RFC 5737) is on no LAN, so the lookup names the default route's source.
+    let out = run.first_line("ip", &["-4", "route", "get", "192.0.2.1"])?;
     let mut it = out.split_whitespace();
     while let Some(word) = it.next() {
         if word == "src" {
@@ -543,9 +577,9 @@ fn local_ip(run: &dyn CommandRunner) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    // host.env is hand-edited, so the reading has to be systemd's: last assignment wins, a
-    // comment is not one, and a blank value means unset (the same rule `PUNKTFUNK_MGMT_BIND`
-    // takes in pf-host-config). Getting it wrong here moves a console on the next re-run.
+    // host.env is hand-edited: the last non-empty assignment wins, a comment is not one, and a
+    // blank value means unset (the rule `PUNKTFUNK_MGMT_BIND` takes in pf-host-config). Getting
+    // it wrong here moves a console on the next re-run.
     #[test]
     fn env_line_reads_the_file_the_way_the_unit_will() {
         let dir = std::env::temp_dir().join(format!("pf-env-line-{}", std::process::id()));
@@ -647,8 +681,8 @@ mod tests {
         assert_eq!(family, Family::Steamos);
     }
 
-    // Game Mode / HTPC images only. rpm-ostree, bootc, and ujust are not tells: Silverblue
-    // and Bluefin ship all three and are workstations.
+    // Game Mode / HTPC images only. rpm-ostree, bootc and ujust are not tells: Silverblue
+    // ships the first two, Bluefin all three, and both are workstations.
     #[test]
     fn couch_box_is_bazzite_and_nobara_only() {
         assert!(os("bazzite", "fedora", "43").like("bazzite"));
@@ -695,7 +729,7 @@ mod tests {
         assert!(!sunshine_active(&no));
     }
 
-    // A host too old to know the subcommand exits 127/2 — that is not an answer. The unit probe decides.
+    // An exit code other than 0 or 1 is not an answer. The unit probe decides.
     #[test]
     fn an_unknown_detect_conflicts_code_falls_through_to_the_unit_probe() {
         let old = FakeRunner::new()

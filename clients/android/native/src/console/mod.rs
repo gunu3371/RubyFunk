@@ -1,7 +1,7 @@
 //! Skia console UI drawn onto Android's `SurfaceView` through an owned EGL context.
 //!
 //! Kotlin retains trust, discovery, library, wake, and pairing services and exchanges their serde
-//! models through JNI. Console actions return through a blocking event poll and command drain.
+//! models through JNI. Console actions and commands return through a blocking event poll.
 //!
 //! `nativeConsoleCreate` returns an opaque integer key into an `Arc<ConsoleHost>` table. The console
 //! lives for the process, so nothing removes its key. Surface, model, menu, pointer, key, and text
@@ -23,14 +23,10 @@ use pf_console_ui::bridge::{
     self, CreateOptions, EntryJson, GamesPush, MenuCode, PadsJson, PhasePush, PresetJson,
 };
 use pf_console_ui::{
-    HostRow, Insets, PairStatus, Platform, ProfilesAnswer, SpeedPhase, Stale, WakeStatus,
+    HiddenAnswer, HideAnswer, HostRow, Insets, PairStatus, Platform, ProfilesAnswer, SpeedPhase,
+    Stale, WakeStatus,
 };
 use punktfunk_core::quic::v2::msg::UNLOCK_PASSWORD;
-use std::time::Duration;
-
-/// How long `nativeConsoleNextEvent` blocks at most — short enough that Kotlin's poll thread
-/// notices `running = false` promptly on teardown (the rumble poll's cadence).
-const EVENT_TIMEOUT: Duration = Duration::from_millis(100);
 
 static CONSOLES: HandleTable<ConsoleHost> = HandleTable::new(0x2000_0000_0000_0001);
 
@@ -169,7 +165,7 @@ pub extern "system" fn Java_io_unom_punktfunk_kit_NativeBridge_nativeConsoleSurf
 ) {
     jni_guard((), || {
         if let Some(h) = CONSOLES.get(handle) {
-            h.shared.destroy_surface_blocking();
+            h.shared.destroy_surface_blocking(Cmd::SurfaceDestroyed);
         }
     })
 }
@@ -324,7 +320,7 @@ pub extern "system" fn Java_io_unom_punktfunk_kit_NativeBridge_nativeConsoleText
 
 /// `NativeBridge.nativeConsoleSessionPhase(handle, phase, message)` — where the session the
 /// console asked for stands: 0 connecting, 1 streaming, 2 failed(message), 3 ended(message or
-/// empty = clean), 4 reconnecting(message).
+/// empty = clean), 4 reconnecting(message). The remaining codes are in `bridge::phase_code`.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_io_unom_punktfunk_kit_NativeBridge_nativeConsoleSessionPhase(
     mut env: EnvUnowned,
@@ -345,6 +341,22 @@ pub extern "system" fn Java_io_unom_punktfunk_kit_NativeBridge_nativeConsoleSess
         Ok(())
     })
     .resolve::<LogErrorAndDefault>()
+}
+
+/// `NativeBridge.nativeConsoleHoldsLaunch(handle): Boolean` — the shell's launch hold is up, so
+/// the session it launched waits for `ShowStream`. False when the shell raised no hold, as for a
+/// desktop.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_unom_punktfunk_kit_NativeBridge_nativeConsoleHoldsLaunch(
+    _env: EnvUnowned,
+    _this: JObject,
+    handle: jlong,
+) -> jboolean {
+    jni_guard(false, || {
+        CONSOLES
+            .get(handle)
+            .is_some_and(|h| h.shared.holds_launch())
+    })
 }
 
 /// `NativeBridge.nativeConsoleTakeUnlock(handle, stays): ByteArray?` — the password the
@@ -374,7 +386,8 @@ pub extern "system" fn Java_io_unom_punktfunk_kit_NativeBridge_nativeConsoleTake
 
 json_pusher!(
 /// `NativeBridge.nativeConsoleNavigate(handle, entryJson)` — re-root the console (`{"library":
-/// <HostRow>}` opens that host's shelf over Home; `{}` is Home).
+/// <HostRow>}` opens that host's shelf over Home; `{}` is Home; `bridge::EntryJson` has the
+/// `stream`, `launch` and `pair` entries).
     Java_io_unom_punktfunk_kit_NativeBridge_nativeConsoleNavigate,
     EntryJson,
     |h, e| h.shared.send(Cmd::Navigate(e.into_entry()))
@@ -382,9 +395,7 @@ json_pusher!(
 
 json_pusher!(
 /// `NativeBridge.nativeConsoleSetPads(handle, padsJson)` — the connected controllers for the
-/// chip, the settings rows and the controllers screen: `{"label": "DualSense", "pref": 1,
-/// "pads": [{name, key, pref, steam_virtual, battery: {percent, charging} | null, detail,
-/// forwarded, rumble}], "others": [{name, kind, detail}]}`.
+/// chip, the settings rows and the controllers screen, as `bridge::PadsJson` reads them.
     Java_io_unom_punktfunk_kit_NativeBridge_nativeConsoleSetPads,
     PadsJson,
     |h, p| {
@@ -395,10 +406,12 @@ json_pusher!(
     }
 );
 
-/// `NativeBridge.nativeConsoleNextEvent(handle): String` — block up to ~100 ms for the next
-/// event: `{"action": <OverlayAction>}`, `{"pulse": "move"|"confirm"|"boundary"}`,
-/// `{"editing": bool}`, `{"settings": <Settings>}` (persist it), `{"gles": 2|3}`,
-/// `{"dead": "<why>"}`. Empty string on timeout / no handle. Run from a Kotlin poll thread.
+/// `NativeBridge.nativeConsoleNextEvent(handle): String` — block until the next event:
+/// `{"action": <OverlayAction>}`, `{"pulse": "move"|"confirm"|"boundary"}`,
+/// `{"editing": bool}`, `{"edit_text": <EditField>}`, `{"announce": "…"}`,
+/// `{"settings": <Settings>}` (persist it), `{"cmds": [<ConsoleCmd>]}` (run them),
+/// `{"gles": 2|3}`, `{"dead": "<why>"}`. Empty string for an unknown handle. Run from a
+/// Kotlin thread of its own.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_io_unom_punktfunk_kit_NativeBridge_nativeConsoleNextEvent<'local>(
     mut env: EnvUnowned<'local>,
@@ -406,33 +419,9 @@ pub extern "system" fn Java_io_unom_punktfunk_kit_NativeBridge_nativeConsoleNext
     handle: jlong,
 ) -> JString<'local> {
     env.with_env(|env| -> jni::errors::Result<JString<'local>> {
-        let out = match CONSOLES
-            .get(handle)
-            .and_then(|h| h.shared.next_event(EVENT_TIMEOUT))
-        {
+        let out = match CONSOLES.get(handle).and_then(|h| h.shared.next_event()) {
             Some(ev) => ev.to_json(),
             None => String::new(),
-        };
-        env.new_string(out)
-    })
-    .resolve::<LogErrorAndDefault>()
-}
-
-/// `NativeBridge.nativeConsoleDrainCmds(handle): String` — every `ConsoleCmd` queued since the
-/// last call, as a JSON array (`[]` when none). Poll on a short cadence from the service side.
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_io_unom_punktfunk_kit_NativeBridge_nativeConsoleDrainCmds<'local>(
-    mut env: EnvUnowned<'local>,
-    _this: JObject<'local>,
-    handle: jlong,
-) -> JString<'local> {
-    env.with_env(|env| -> jni::errors::Result<JString<'local>> {
-        let out = match CONSOLES.get(handle) {
-            Some(h) => {
-                let cmds = h.handles.bus.drain();
-                serde_json::to_string(&cmds).unwrap_or_else(|_| "[]".into())
-            }
-            None => "[]".into(),
         };
         env.new_string(out)
     })
@@ -512,6 +501,40 @@ pub extern "system" fn Java_io_unom_punktfunk_kit_NativeBridge_nativeConsoleSetP
     .resolve::<LogErrorAndDefault>()
 }
 
+/// `NativeBridge.nativeConsoleSetHiddenList(handle, fpHex, profile, json)` — the answer to
+/// `ConsoleCmd::FetchHidden` for `profile` on the host pinned to `fpHex`: `{"Listed": [games]}`
+/// or `{"Failed": "why"}`. The posters follow through `nativeConsoleLibraryArt`.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_unom_punktfunk_kit_NativeBridge_nativeConsoleSetHiddenList(
+    mut env: EnvUnowned,
+    _this: JObject,
+    handle: jlong,
+    fp_hex: JString,
+    profile: JString,
+    json: JString,
+) {
+    env.with_env(|env| -> jni::errors::Result<()> {
+        if let (Some(h), Ok(fp), Ok(p), Some(a)) = (
+            CONSOLES.get(handle),
+            fp_hex.try_to_string(env),
+            profile.try_to_string(env),
+            json_arg::<HiddenAnswer>(env, &json),
+        ) {
+            h.handles.console.set_hidden_list(&fp, &p, a);
+        }
+        Ok(())
+    })
+    .resolve::<LogErrorAndDefault>()
+}
+
+json_pusher!(
+/// `NativeBridge.nativeConsoleSetHideAnswer(handle, json)` — what a `ConsoleCmd::SetHidden` came
+/// to, echoing its host, profile, title and `hidden`. The console shows the notice.
+    Java_io_unom_punktfunk_kit_NativeBridge_nativeConsoleSetHideAnswer,
+    HideAnswer,
+    |h, a| h.handles.console.set_hide_answer(a)
+);
+
 /// `NativeBridge.nativeConsoleNotice(handle, text)` — a one-shot toast from a service worker.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_io_unom_punktfunk_kit_NativeBridge_nativeConsoleNotice(
@@ -523,6 +546,42 @@ pub extern "system" fn Java_io_unom_punktfunk_kit_NativeBridge_nativeConsoleNoti
     env.with_env(|env| -> jni::errors::Result<()> {
         if let (Some(h), Ok(t)) = (CONSOLES.get(handle), text.try_to_string(env)) {
             h.handles.console.set_notice(t);
+        }
+        Ok(())
+    })
+    .resolve::<LogErrorAndDefault>()
+}
+
+/// `NativeBridge.nativeConsoleLaunchRefused(handle, text)` — the host's sentence for the held
+/// launch it did not start; the hold says it in place of waiting.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_unom_punktfunk_kit_NativeBridge_nativeConsoleLaunchRefused(
+    mut env: EnvUnowned,
+    _this: JObject,
+    handle: jlong,
+    text: JString,
+) {
+    env.with_env(|env| -> jni::errors::Result<()> {
+        if let (Some(h), Ok(t)) = (CONSOLES.get(handle), text.try_to_string(env)) {
+            h.handles.console.set_launch_refused(t);
+        }
+        Ok(())
+    })
+    .resolve::<LogErrorAndDefault>()
+}
+
+/// `NativeBridge.nativeConsoleSetDeviceCode(handle, code)` — this device's code, once its
+/// identity has loaded. The console shows it while a request waits for approval.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_unom_punktfunk_kit_NativeBridge_nativeConsoleSetDeviceCode(
+    mut env: EnvUnowned,
+    _this: JObject,
+    handle: jlong,
+    code: JString,
+) {
+    env.with_env(|env| -> jni::errors::Result<()> {
+        if let (Some(h), Ok(c)) = (CONSOLES.get(handle), code.try_to_string(env)) {
+            h.handles.console.set_device_code(c);
         }
         Ok(())
     })

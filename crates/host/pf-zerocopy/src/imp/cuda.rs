@@ -6,8 +6,8 @@
 //! makes it current), pitched device memory (`BufferPool` / `DeviceBuffer` / IPC / plane copies),
 //! and GL / external-memory interop (`RegisteredTexture`, `ExternalDmabuf`).
 //!
-//! GL interop, not EGL: `cuGraphicsEGLRegisterImage` is Tegra-only on the desktop driver
-//! ([`super::egl`]). Cursor blend is the SPIR-V pass in [`super::vkslot`].
+//! Tiled imports register GL textures; only [`super::direct`] registers an `EGLImage`
+//! (`cuGraphicsEGLRegisterImage`). Cursor blend is the SPIR-V pass in [`super::vkslot`].
 
 #![allow(non_camel_case_types, non_snake_case)]
 
@@ -48,7 +48,7 @@ pub fn read_plane_to_host(
 }
 
 /// Packed host→pitched-device upload. Synchronous: the direct encoder's CPU-frame path, and
-/// the benchmarks, where uninitialised device memory comes back zeroed and CBR has nothing
+/// the GPU tests, where uninitialised device memory comes back zeroed and CBR has nothing
 /// to code.
 ///
 /// # Safety
@@ -247,6 +247,24 @@ thread_local! {
     /// Per-thread copy stream. `None` until first use; `Some(null)` = creation failed, use the
     /// NULL stream. Per-thread so `cuStreamSynchronize` waits only this worker's copies.
     static COPY_STREAM: std::cell::Cell<Option<CUstream>> = const { std::cell::Cell::new(None) };
+    /// The event [`copy_stream_sync_deadline`] re-records on this thread's copy stream.
+    static COPY_EVENT: CopyEvent = const { CopyEvent(std::cell::Cell::new(std::ptr::null_mut())) };
+}
+
+/// One thread's sync event on the shared context. Null until first use; destroyed when the
+/// thread exits.
+struct CopyEvent(std::cell::Cell<CUevent>);
+
+impl Drop for CopyEvent {
+    fn drop(&mut self) {
+        let event = self.0.get();
+        if !event.is_null() {
+            bind_shared_ctx();
+            // SAFETY: `event` came from `cuEventCreate` on the shared context, which is never
+            // destroyed. The exiting thread no longer records or queries it; destroyed once.
+            let _ = unsafe { cuEventDestroy_v2(event) };
+        }
+    }
 }
 
 /// This thread's highest-priority copy stream (lazy; context must be current). `greatest` from
@@ -319,39 +337,40 @@ pub fn copy_stream_sync() -> Result<()> {
 
 /// [`copy_stream_sync`] with a ceiling. `cuStreamSynchronize` has no timeout, and a wait on an
 /// external semaphore whose signaller died can never be satisfied — polling an event instead
-/// costs the encode thread a bounded stall rather than the whole session.
+/// costs the encode thread a bounded stall rather than the whole session. The thread's one
+/// event is re-recorded each call; a record replaces the last one, even one never reached.
 pub fn copy_stream_sync_deadline(budget: std::time::Duration) -> Result<()> {
-    let mut event: CUevent = std::ptr::null_mut();
-    // SAFETY: context current (doc contract). `&mut event` is a live out-param; the event is
-    // destroyed on every path below, and `cuEventRecord`/`cuEventQuery` take it by value.
-    unsafe {
-        ck(cuEventCreate(&mut event, 0), "cuEventCreate")?;
-        if let Err(e) = ck(cuEventRecord(event, copy_stream()), "cuEventRecord") {
-            cuEventDestroy_v2(event);
-            return Err(e);
+    COPY_EVENT.with(|slot| {
+        let mut event = slot.0.get();
+        // SAFETY: context current (doc contract). `&mut event` is a live out-param, and a new
+        // event goes into `slot`, which destroys it with the thread. `cuEventRecord` and
+        // `cuEventQuery` take it by value.
+        unsafe {
+            if event.is_null() {
+                ck(cuEventCreate(&mut event, 0), "cuEventCreate")?;
+                slot.0.set(event);
+            }
+            ck(cuEventRecord(event, copy_stream()), "cuEventRecord")?;
+            let deadline = std::time::Instant::now() + budget;
+            loop {
+                let r = cuEventQuery(event);
+                if r == 0 {
+                    return Ok(());
+                }
+                if r != CUDA_ERROR_NOT_READY {
+                    return ck(r, "cuEventQuery");
+                }
+                if std::time::Instant::now() >= deadline {
+                    bail!(
+                        "the copy stream did not drain within {:?} — the fused pass never \
+                         signalled (a dead convert worker leaves its timeline value unreachable)",
+                        budget
+                    );
+                }
+                std::thread::sleep(std::time::Duration::from_micros(50));
+            }
         }
-        let deadline = std::time::Instant::now() + budget;
-        loop {
-            let r = cuEventQuery(event);
-            if r == 0 {
-                cuEventDestroy_v2(event);
-                return Ok(());
-            }
-            if r != CUDA_ERROR_NOT_READY {
-                cuEventDestroy_v2(event);
-                return ck(r, "cuEventQuery");
-            }
-            if std::time::Instant::now() >= deadline {
-                cuEventDestroy_v2(event);
-                bail!(
-                    "the copy stream did not drain within {:?} — the fused pass never signalled \
-                     (a dead convert worker leaves its timeline value unreachable)",
-                    budget
-                );
-            }
-            std::thread::sleep(std::time::Duration::from_micros(50));
-        }
-    }
+    })
 }
 
 /// `sync: false` carries `copy_async`'s source-lifetime contract.
@@ -372,7 +391,7 @@ pub fn copy_stream_handle() -> *mut c_void {
     copy_stream() // CUstream is *mut c_void (opaque CUstream_st*)
 }
 
-/// Max cursor-overlay bitmap edge (px) uploaded to the device blend buffer — matches the Vulkan path.
+/// Max cursor-overlay bitmap edge (px); [`super::vkslot`] clamps the cursor bitmap to it.
 pub const CURSOR_MAX: u32 = 256;
 
 /// How a pitched surface holds its planes. Every allocator and copy sizes planes from
@@ -452,7 +471,7 @@ fn alloc_planes(
 }
 
 /// Encoder-owned contiguous pitched CUDA surface. Registered once as
-/// `NV_ENC_INPUT_RESOURCE_TYPE_CUDADEVICEPTR` (`encode/linux/nvenc_cuda.rs`). Layout matches
+/// `NV_ENC_INPUT_RESOURCE_TYPE_CUDADEVICEPTR` (pf-encode `enc/linux/nvenc_cuda.rs`). Layout matches
 /// NVENC's single-pointer register: NV12 = Y then UV, YUV444 = Y|U|V stacked, RGB = packed 4-byte.
 /// Never pooled or sent on the wire. Frees on drop (context made current; drop may be off-thread).
 pub struct InputSurface {
@@ -768,9 +787,9 @@ impl DeviceBuffer {
     }
 }
 
-/// Persistent GL-texture→CUDA registration. Desktop NVIDIA CUDA interop is GL textures, not
-/// dmabuf EGLImages: the importer renders the dmabuf into a reusable `GL_RGBA8` texture, registers
-/// once, then each frame maps → copies → unmaps (the map/unmap pair is the GL↔CUDA sync).
+/// Persistent GL-texture→CUDA registration. The tiled importer renders the dmabuf into a
+/// reusable texture (`GL_RGBA8`, or `GL_R8` / `GL_RG8` planes), registers it once, then each
+/// frame maps → copies → unmaps (the map/unmap pair is the GL↔CUDA sync).
 pub struct RegisteredTexture {
     resource: CUgraphicsResource,
 }
@@ -1010,8 +1029,9 @@ impl Drop for RegisteredTexture {
     }
 }
 
-/// Dmabuf fd imported as CUDA external memory and mapped to a device pointer. LINEAR path
-/// (gamescope): bytes are directly addressable, no GL de-tiling. Cached per PipeWire buffer.
+/// An `OPAQUE_FD` memory object imported as CUDA external memory and mapped to a device pointer:
+/// an exported Vulkan allocation, or a dmabuf's own memory object ([`super::rm`]).
+/// Bytes are directly addressable, no GL de-tiling.
 pub struct ExternalDmabuf {
     ext: CUexternalMemory,
     pub ptr: CUdeviceptr,
@@ -1024,16 +1044,23 @@ unsafe impl Send for ExternalDmabuf {}
 
 impl ExternalDmabuf {
     /// Import an `OPAQUE_FD` (an exported memory object) as `size` bytes of mapped device
-    /// memory. The driver owns `fd` from the call on, and closes it on failure too. Context
-    /// must be current.
+    /// memory. Context must be current.
+    ///
+    /// The driver owns `fd` once it looks at it, and closes it when the import fails too. A
+    /// call it rejects before that (a zero `size`, no current context) leaves the fd open, so
+    /// a zero size is refused here while the fd is still ours. The semaphore import is the
+    /// other way round ([`ExternalSemaphore::import_timeline_fd`]).
     pub fn import_owned_fd(fd: OwnedFd, size: u64) -> Result<ExternalDmabuf> {
+        if size == 0 {
+            bail!("import a zero-size memory object");
+        }
         let mut desc = CUDA_EXTERNAL_MEMORY_HANDLE_DESC {
             type_: CU_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD,
             size,
             ..Default::default()
         };
         desc.handle[0] = fd.as_raw_fd() as u32 as u64; // union member `int fd` (LE low bytes)
-        let _ = fd.into_raw_fd(); // libcuda closes it, on success and on failure alike
+        let _ = fd.into_raw_fd(); // the driver closes it, on success and on failure alike
         let mut ext: CUexternalMemory = std::ptr::null_mut();
         // SAFETY: `&desc` outlives the call (`OPAQUE_FD`, fd in union `int fd` low bytes, `size`
         // set). `&mut ext` is a live out-param. Context current.
@@ -1082,7 +1109,9 @@ impl Drop for ExternalDmabuf {
 /// Vulkan timeline semaphore imported as a CUDA external semaphore. CUDA [`signal`]s a value on
 /// this thread's copy stream after the input copy; Vulkan blend waits then advances it; CUDA
 /// [`wait`]s that value before encode. One handle per [`VkSlotBlend`](super::vkslot::VkSlotBlend);
-/// values monotonic for its life.
+/// values monotonic for its life. The encoder imports the fused convert's timeline the same
+/// way; CUDA waits on that one and signals it only to release a wait whose worker is gone
+/// ([`signal_detached`](Self::signal_detached)).
 pub struct ExternalSemaphore {
     sem: CUexternalSemaphore,
 }
@@ -1092,8 +1121,9 @@ pub struct ExternalSemaphore {
 unsafe impl Send for ExternalSemaphore {}
 
 impl ExternalSemaphore {
-    /// Import a Vulkan timeline semaphore (`vkGetSemaphoreFdKHR` OPAQUE_FD). The driver owns
-    /// `fd` on success; a failed import drops (closes) it. Context must be current.
+    /// Import a Vulkan timeline semaphore (`vkGetSemaphoreFdKHR` OPAQUE_FD). Context must be
+    /// current. The driver owns `fd` on success only: a failed import leaves it open, unlike
+    /// the memory import, and it is closed here.
     pub fn import_timeline_fd(fd: OwnedFd) -> Result<ExternalSemaphore> {
         let mut desc = CUDA_EXTERNAL_SEMAPHORE_HANDLE_DESC {
             type_: CU_EXTERNAL_SEMAPHORE_HANDLE_TYPE_TIMELINE_SEMAPHORE_FD,
@@ -1232,9 +1262,105 @@ pub unsafe fn copy_pitched_nv12_to_buffer(
 
 #[cfg(test)]
 mod tests {
-    use super::{DeviceBuffer, PlaneLayout, PoolInner};
+    use super::*;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
+
+    /// Whether fd number `raw` is closed. A high number, so nothing else in the process takes
+    /// it between the driver's close and this look.
+    fn closed(raw: std::os::fd::RawFd) -> bool {
+        // SAFETY: only `fcntl(F_GETFD)` is run on the number, which is sound for a closed one.
+        let fd = unsafe { std::os::fd::BorrowedFd::borrow_raw(raw) };
+        rustix::io::fcntl_getfd(fd).is_err()
+    }
+
+    /// A memfd the driver cannot import, at the first free fd number from `base` up. Each test
+    /// takes its own `base`: tests run side by side and must not see each other's numbers.
+    fn high_memfd(base: std::os::fd::RawFd) -> OwnedFd {
+        let fd = rustix::fs::memfd_create("pf-import-probe", rustix::fs::MemfdFlags::CLOEXEC)
+            .expect("memfd");
+        rustix::fs::ftruncate(&fd, 1 << 20).expect("size the memfd");
+        rustix::io::fcntl_dupfd_cloexec(&fd, base).expect("dup high")
+    }
+
+    /// What the driver does with the fd of an import it refuses. The two import functions are
+    /// written to this, so a driver that changes it shows here before it leaks or double-closes.
+    #[test]
+    #[ignore = "requires an NVIDIA GPU + driver — run on the RTX box (.21)"]
+    fn the_driver_keeps_a_failed_memory_fd_and_returns_a_semaphore_one() {
+        super::make_current().expect("CUDA context");
+
+        // Memory, refused by the driver: the fd is the driver's, and it has closed it.
+        let fd = high_memfd(400);
+        let raw = fd.as_raw_fd();
+        let mut desc = CUDA_EXTERNAL_MEMORY_HANDLE_DESC {
+            type_: CU_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD,
+            size: 1 << 20,
+            ..Default::default()
+        };
+        desc.handle[0] = raw as u32 as u64;
+        let _ = fd.into_raw_fd();
+        let mut ext: CUexternalMemory = std::ptr::null_mut();
+        // SAFETY: `desc` and `ext` are live locals for the synchronous call; context current.
+        let r = unsafe { cuImportExternalMemory(&mut ext, &desc) };
+        assert_ne!(r, 0, "a memfd is no memory object");
+        assert!(
+            closed(raw),
+            "the driver closes the fd of a failed memory import"
+        );
+
+        // Memory, zero size: refused before the driver takes the fd, which stays open.
+        let fd = high_memfd(400);
+        let raw = fd.as_raw_fd();
+        desc.size = 0;
+        desc.handle[0] = raw as u32 as u64;
+        // SAFETY: as above.
+        let r = unsafe { cuImportExternalMemory(&mut ext, &desc) };
+        assert_ne!(r, 0);
+        assert!(!closed(raw), "a zero size is refused with the fd left open");
+        drop(fd);
+
+        // Semaphore, refused: the fd stays the caller's.
+        let fd = high_memfd(400);
+        let raw = fd.as_raw_fd();
+        let mut desc = CUDA_EXTERNAL_SEMAPHORE_HANDLE_DESC {
+            type_: CU_EXTERNAL_SEMAPHORE_HANDLE_TYPE_TIMELINE_SEMAPHORE_FD,
+            ..Default::default()
+        };
+        desc.handle[0] = raw as u32 as u64;
+        let mut sem: CUexternalSemaphore = std::ptr::null_mut();
+        // SAFETY: `desc` and `sem` are live locals for the synchronous call; context current.
+        let r = unsafe { cuImportExternalSemaphore(&mut sem, &desc) };
+        assert_ne!(r, 0, "a memfd is no semaphore");
+        assert!(!closed(raw), "a failed semaphore import leaves the fd open");
+        drop(fd);
+
+        // The functions built on those rules leave nothing open, and close nothing twice.
+        let fd = high_memfd(400);
+        let raw = fd.as_raw_fd();
+        assert!(ExternalDmabuf::import_owned_fd(fd, 1 << 20).is_err());
+        assert!(closed(raw));
+        let fd = high_memfd(400);
+        let raw = fd.as_raw_fd();
+        assert!(ExternalDmabuf::import_owned_fd(fd, 0).is_err());
+        assert!(closed(raw));
+        let fd = high_memfd(400);
+        let raw = fd.as_raw_fd();
+        assert!(ExternalSemaphore::import_timeline_fd(fd).is_err());
+        assert!(closed(raw));
+    }
+
+    /// A zero size is refused while the fd is still the caller's: it needs no driver.
+    #[test]
+    fn a_zero_size_import_closes_its_fd_without_the_driver() {
+        let fd = high_memfd(500);
+        let raw = fd.as_raw_fd();
+        let err = ExternalDmabuf::import_owned_fd(fd, 0)
+            .err()
+            .expect("a zero size is refused");
+        assert!(err.to_string().contains("zero-size"));
+        assert!(closed(raw));
+    }
 
     /// A pooled buffer recycles, and an imported one releases, only once its last hold drops.
     /// Fake pointers: the pool is drained before it drops, so nothing reaches `cuMemFree`.

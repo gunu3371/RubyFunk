@@ -1,6 +1,6 @@
 //! The fake kit: a far side the tests play behind a [`Transport`] — the encoder of the driver
 //! or of a capture worker, publishing access units through the driver's own `HeapRing`
-//! (01's `Producer`) into a leaked `Vec` section — on a virtual clock.
+//! (`au_reader::producer::Producer`) into a leaked `Vec` section — on a virtual clock.
 //!
 //! [`FarSide`] records what the source asked (`SET_ENCODE`, every `ENCODE_CTL`, every reaped
 //! value) and scripts what it answers (a refusal, the news `poll` hands out, the secure
@@ -100,6 +100,8 @@ pub(crate) struct FarSide {
     pub news: VecDeque<Result<Vec<TransportEvent>>>,
     pub secure: bool,
     pub exited: bool,
+    /// The far side stamps `frames_input` at each open, as a v10 driver does.
+    pub frames_input: bool,
     /// Every planted section by its value, as the far side maps it.
     planted: Vec<(u64, AuView<'static>)>,
     /// The open encoder over the last adopted section.
@@ -154,6 +156,13 @@ impl FarSide {
         self.encode(keyframe);
     }
 
+    /// The open encoder starts reading the header's floor and confirmations cells.
+    pub(crate) fn read_ack_cells(&self) {
+        if let Some(drv) = self.encoder.as_ref() {
+            drv.stamp32(offset_of!(au::AuHeader, reads_ack_cells), 1);
+        }
+    }
+
     /// Whether an encoder is open, and of which generation.
     pub(crate) fn open_generation(&self) -> Option<u32> {
         self.encoder.as_ref().map(|_| self.generation)
@@ -186,7 +195,11 @@ impl FarSide {
             bail!("SET_ENCODE names no planted section");
         };
         self.generation += 1;
-        self.encoder = Some(Producer::attach(view, self.generation));
+        let drv = Producer::attach(view, self.generation);
+        if self.frames_input {
+            drv.stamp32(offset_of!(au::AuHeader, frames_input), 1);
+        }
+        self.encoder = Some(drv);
         (self.wire_seq, self.source_seq, self.published) = (req.wire_seq_base, 0, 0);
         reply.backend_opened = backend::AMF;
         reply.applied_bitrate_kbps = req.bitrate_kbps;
@@ -302,6 +315,10 @@ impl AuMemory for FakeMemory {
     }
 
     fn wait(&self, _timeout_ms: u32) {}
+
+    fn signal(&self) -> Box<dyn Fn() + Send + Sync> {
+        Box::new(|| {})
+    }
 }
 
 /// What the loop asks a fake encoder to open: HEVC at `width`×`height`, 60 fps.
@@ -314,6 +331,7 @@ pub(crate) fn params(width: u32, height: u32, hdr: bool, wire_seq_base: u32) -> 
         height,
         fps: 60,
         bitrate_kbps: 20_000,
+        peak_kbps: 20_000,
         hdr,
         hdr_meta: None,
         sdr_fp16: false,
@@ -322,6 +340,9 @@ pub(crate) fn params(width: u32, height: u32, hdr: bool, wire_seq_base: u32) -> 
         wire_chunk_bytes: 0,
         backends: [backend::AMF, 0, 0, 0],
         wire_seq_base,
+        encode_width: 0,
+        encode_height: 0,
+        src_rect: [0; 4],
     }
 }
 
@@ -432,6 +453,29 @@ pub(crate) mod sessions {
 
     fn au(name: &str, keyframe: bool) -> (String, bool) {
         (name.to_owned(), keyframe)
+    }
+
+    /// A far side that has not stamped `reads_ack_cells` takes the floor as a ctl. Once it
+    /// stamps the flag, the floor goes into the header cell and no ctl is sent.
+    #[test]
+    fn the_floor_rides_a_ctl_until_the_far_side_reads_the_cells() {
+        let hd = geometry(1920, 1080, PixelFormat::Nv12);
+        let mut s = Loop::new(EncoderSite::Driver, Supervision::Ladder, hd);
+        s.idd(hd);
+        s.open(hd);
+        let floor = |last| Some(pf_encode_core::Acked { last, mask: 1 });
+        let floor_ctls = |s: &Loop| {
+            let far = s.far();
+            far.ctls
+                .iter()
+                .filter(|c| c.op == encode::ENCODE_CTL_SET_REFERENCE_FLOOR)
+                .count()
+        };
+        s.enc.as_mut().unwrap().set_reference_floor(floor(5));
+        assert_eq!(floor_ctls(&s), 1, "an old far side takes the ctl");
+        s.far().read_ack_cells();
+        s.enc.as_mut().unwrap().set_reference_floor(floor(6));
+        assert_eq!(floor_ctls(&s), 1, "the cell carries the floor");
     }
 
     /// The driver's session under the recovery ladder, through the IDD wrapper's phases.

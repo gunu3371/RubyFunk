@@ -63,11 +63,11 @@ pub trait FrameSource: Sync {
     fn drop_one(&self) -> u64;
 }
 
-/// Submits allowed ahead of the oldest AU — the host's pipeline depth. Also what the pool
-/// guarantees a backend that encodes an input texture where it lies: a slot handed to the
+/// Frames submitted and not yet published: the encode session's pipeline depth. Also what the
+/// pool guarantees a backend that encodes an input texture where it lies: a slot handed to the
 /// encoder sits in `encoding` and no drain pass can take it back until the AU is published.
 pub const MAX_INFLIGHT: usize = 2;
-/// Polls that return nothing while an AU is owed, before the state word says WEDGED.
+/// How long an owed AU may produce nothing before the state word says WEDGED.
 const WEDGE_AFTER: Duration = Duration::from_secs(2);
 /// How often the loop re-enters `poll` for a backend with no completion event
 /// ([`Encoder::ready_event`]). Their poll is bounded-blocking or complete-at-submit, so this is
@@ -96,10 +96,26 @@ fn stop_signalled(stop: HANDLE) -> bool {
     unsafe { WaitForSingleObject(stop, 0) == WAIT_OBJECT_0 }
 }
 
-/// The stream's frame rate and the refresh the source composes at, both in Hz.
+/// The stream's frame rate and the refresh the source composes at, both in millihertz.
 pub struct Rates {
-    pub fps: u32,
-    pub panel_hz: u32,
+    pub fps_mhz: u32,
+    pub panel_mhz: u32,
+}
+
+impl Rates {
+    /// A stream at whole `fps` off a panel that runs `panel_mhz`. A panel at a multiple of
+    /// `fps` hands the stream its fraction: 59.94 frames a second off 119.88 Hz.
+    #[must_use]
+    pub fn off_panel(fps: u32, panel_mhz: u32) -> Self {
+        let fps = fps.max(1);
+        let panel_hz = panel_mhz.saturating_add(500) / 1000;
+        let fps_mhz = if panel_hz >= fps && panel_hz % fps == 0 {
+            panel_mhz / (panel_hz / fps)
+        } else {
+            fps.saturating_mul(1000)
+        };
+        Self { fps_mhz, panel_mhz }
+    }
 }
 
 impl<'a> Drive<'a> {
@@ -118,8 +134,11 @@ impl<'a> Drive<'a> {
         block_after: Option<u64>,
     ) -> Self {
         let (heap_offset, heap_bytes) = session.section.heap();
-        let fps = rates.fps.max(1);
+        // Periods off millihertz: a whole rate gives the numbers whole hertz gave.
+        let fps_mhz = u64::from(rates.fps_mhz.max(1000));
         let qpc_hz = qpc_frequency();
+        let ticks = |mhz: u64| qpc_hz * 1000 / mhz;
+        let frame_us = 1_000_000_000 / fps_mhz;
         Self {
             enc,
             pool,
@@ -139,27 +158,29 @@ impl<'a> Drive<'a> {
             want_republish: false,
             cursor_only: false,
             qpc_hz,
-            frame_interval: Duration::from_micros(1_000_000 / u64::from(fps)),
-            credit: FrameCredit::new(qpc_hz / u64::from(fps)),
+            frame_interval: Duration::from_micros(frame_us),
+            credit: FrameCredit::new(ticks(fps_mhz)),
             // Only a panel faster than the stream stamps on a grid finer than the frames.
-            restamp: (rates.panel_hz > fps)
-                .then(|| Restamp::new(qpc_hz / u64::from(rates.panel_hz))),
+            restamp: (u64::from(rates.panel_mhz) > fps_mhz)
+                .then(|| Restamp::new(ticks(rates.panel_mhz.into()))),
             last_frame: None,
             owed_since: None,
             ready_latch: false,
             timer: None,
-            report: Report::new(qpc_hz, 1_000_000 / u64::from(fps)),
+            report: Report::new(qpc_hz, frame_us),
             applied_kbps: opened_kbps,
             state: au::ENCODER_OPEN,
             stop: HANDLE(stop),
             live,
             block_after,
             encoded: 0,
+            floor_cell: 0,
+            confirmed_cell: 0,
         }
     }
 
     /// A cursor-only frame when the pointer moved and a whole period passed with no frame of
-    /// any kind, so the stream never exceeds the refresh — a 1 kHz mouse over a desktop that
+    /// any kind, so the stream never exceeds its frame rate — a 1 kHz mouse over a desktop that
     /// composes at refresh adds nothing, and between caps the mark coalesces to the latest
     /// position. `None` when no move is pending, the period has not elapsed, or the re-encode
     /// was pre-empted by a queued composed frame.
@@ -239,9 +260,9 @@ pub struct Drive<'a> {
     /// The one timed wake ([`Drive::park`]); built on first use, `None` if the OS refused one.
     timer: Option<OwnedHandle>,
     report: Report,
-    /// Rate the backend is encoding at, kbps. Seeded from the open and rewritten by every
-    /// drained bitrate ctl, including a declined one — the host reads it back rather than
-    /// assuming the ask landed.
+    /// Rate the backend is encoding at, kbps. Seeded from the open and stamped into the header
+    /// by every drained bitrate ctl, including a declined one — the host reads it back rather
+    /// than assuming the ask landed.
     applied_kbps: u32,
     state: u32,
     stop: HANDLE,
@@ -249,6 +270,10 @@ pub struct Drive<'a> {
     block_after: Option<u64>,
     /// Frames submitted, for [`block_if_armed`].
     encoded: u64,
+    /// The header's floor and confirmations cells as last applied. Zero is `None`, which is
+    /// also what a host that sends the ctl ops instead leaves there, so its ops stay in charge.
+    floor_cell: u64,
+    confirmed_cell: u64,
 }
 
 impl Drive<'_> {
@@ -300,10 +325,14 @@ impl Drive<'_> {
         }
     }
 
-    /// The `ENCODE_CTL` ops queued since the last frame, in order. An RFI the backend cannot
-    /// honour becomes a keyframe request, the host's own fallback. Either way the recovery
-    /// frame rides the next encode, and a still desktop composes none: the stash carries it.
+    /// The header's floor and confirmations cells ([`Self::apply_ack_cells`]), then the
+    /// `ENCODE_CTL` ops queued since the last turn, in order. The host stores the cells a tick
+    /// before the RFI they inform, so the RFI picks its anchor against them. An RFI the backend
+    /// cannot honour becomes a keyframe request, the host's own fallback. Either way the
+    /// recovery frame rides the next encode, and a still desktop composes none: the stash
+    /// carries it.
     fn drain_ctl(&mut self) {
+        self.apply_ack_cells();
         for op in self.session.take_ctl() {
             match op {
                 Ctl::RequestKeyframe => {
@@ -323,6 +352,14 @@ impl Drive<'_> {
                 Ctl::SetReferenceFloor(floor) => {
                     self.enc
                         .set_reference_floor(floor.map(|(last, mask)| pf_encode_win::Acked {
+                            last: i64::from(last),
+                            mask,
+                        }));
+                }
+                Ctl::SetWaveHeals(heals) => self.enc.set_wave_heals(heals),
+                Ctl::NoteConfirmed(acked) => {
+                    self.enc
+                        .note_confirmed(acked.map(|(last, mask)| pf_encode_win::Acked {
                             last: i64::from(last),
                             mask,
                         }));
@@ -347,11 +384,33 @@ impl Drive<'_> {
                 Ctl::SetHdrMeta(bytes) => self.enc.set_hdr_meta(hdr_meta(&bytes)),
                 Ctl::Flush => {
                     if let Err(e) = self.enc.flush() {
-                        tracing::info!("encode: flush failed: {e:#}");
+                        tracing::warn!("encode: flush failed: {e:#}");
                     }
                     self.drain_all();
                 }
             }
+        }
+    }
+
+    /// The floor and confirmations the host stored in the header since the last turn, each
+    /// applied only when it moved.
+    fn apply_ack_cells(&mut self) {
+        let acked = |cell| {
+            au::ack_from_cell(cell).map(|(last, mask)| pf_encode_win::Acked {
+                last: i64::from(last),
+                mask,
+            })
+        };
+        let section = &self.session.section;
+        let floor = section.load_u64(offset_of!(AuHeader, reference_floor));
+        if floor != self.floor_cell {
+            self.floor_cell = floor;
+            self.enc.set_reference_floor(acked(floor));
+        }
+        let confirmed = section.load_u64(offset_of!(AuHeader, confirmed));
+        if confirmed != self.confirmed_cell {
+            self.confirmed_cell = confirmed;
+            self.enc.note_confirmed(acked(confirmed));
         }
     }
 
@@ -424,18 +483,18 @@ impl Drive<'_> {
         let index = self.wire_seq.wrapping_add(self.inflight.len() as u32);
         let submitted = qpc_now();
         if let Err(e) = self.enc.submit_indexed(&frame, index) {
-            tracing::info!("encode: submit failed: {e:#}");
+            tracing::warn!("encode: submit failed: {e:#}");
             self.release_if_live(slot);
             self.set_state(au::ENCODER_WEDGED);
             if e.downcast_ref::<TerminalEncoderError>().is_some() {
-                tracing::info!("encode: submit error is terminal — leaving");
+                tracing::warn!("encode: submit error is terminal — leaving");
                 return false;
             }
             // A lazy backend re-runs its whole bring-up per submit; stop retrying at the compose
             // rate and leave the session threadless for the host's reset rung.
             self.submit_failures += 1;
             if self.submit_failures >= MAX_SUBMIT_FAILURES {
-                tracing::info!("encode: {MAX_SUBMIT_FAILURES} submits failed in a row — leaving");
+                tracing::warn!("encode: {MAX_SUBMIT_FAILURES} submits failed in a row — leaving");
                 return false;
             }
             return true;
@@ -492,7 +551,7 @@ impl Drive<'_> {
             }
             Ok(None) => false,
             Err(e) => {
-                tracing::info!("encode: poll failed: {e:#}");
+                tracing::warn!("encode: poll failed: {e:#}");
                 self.set_state(au::ENCODER_WEDGED);
                 // A detached thread's slots were reclaimed by its successor; releasing one
                 // here would free a slot that successor is encoding.
@@ -568,10 +627,10 @@ impl Drive<'_> {
         }
     }
 
-    /// The loop's only wait: stop, a filled pool slot, the backend's completion event, and the
+    /// The loop's idle wait: stop, a filled pool slot, the backend's completion event, and the
     /// high-resolution timer for the two things that need a deadline instead of a signal. A
-    /// `WaitForMultipleObjects` timeout would quantise to WUDFHost's 15.6 ms tick, which caps
-    /// pointer re-encodes near 64 Hz.
+    /// `WaitForMultipleObjects` timeout would quantise to the timer tick, 15.6 ms by default,
+    /// which caps pointer re-encodes near 64 Hz.
     ///
     /// The timeout is [`WEDGE_AFTER`] while an AU is owed — expiry there is the wedge the host's
     /// classifier reads — and infinite otherwise: every wake source signals a handle in this set.
@@ -635,8 +694,9 @@ impl Drive<'_> {
             .store_u64(offset_of!(AuHeader, dropped_total), n);
     }
 
-    /// One chunk of the oldest in-flight AU: published, or dropped with the rest of its AU. A
-    /// detached thread returning from its wedge touches neither the pool nor the section.
+    /// One chunk of the oldest in-flight AU: published, or dropped with the rest of its AU. Its
+    /// buffer then goes back to `au_pool` for the encoder's next AU. A detached thread returning
+    /// from its wedge touches neither the slot pool nor the section.
     fn on_chunk(&mut self, chunk: AuChunk) {
         let Some(&owed) = self.inflight.front() else {
             return;
@@ -678,12 +738,13 @@ impl Drive<'_> {
             self.pool.release(owed.slot);
             self.dropping_au = false;
         }
+        pf_encode_win::au_pool::give(chunk.data);
     }
 
     /// Heap bytes, slot record, `latest`, event — in that order. `false` when no placement
-    /// came free within [`SLOT_WAIT`]. The record carries the frame's corrected present, submit
-    /// and publish QPC, which is how the host splits its age; the age line here stays on the
-    /// compositor's own stamp.
+    /// came free within [`SLOT_WAIT`], or at once for a chunk larger than the whole heap. The
+    /// record carries the frame's corrected present, submit and publish QPC, which is how the
+    /// host splits its age; the age line here stays on the compositor's own stamp.
     fn publish(&mut self, chunk: &AuChunk, owed: &Owed) -> bool {
         let section = &self.session.section;
         let len = chunk.data.len() as u32;
@@ -693,7 +754,7 @@ impl Drive<'_> {
             if let Some(placed) = self.ring.take(len, &states) {
                 break placed;
             }
-            if Instant::now() > deadline || self.stopped() {
+            if len > section.heap().1 || Instant::now() > deadline || self.stopped() {
                 return false;
             }
             std::thread::sleep(Duration::from_millis(1));
@@ -739,15 +800,15 @@ impl Drive<'_> {
     }
 }
 
-/// The loop's own ten-second line: how many access units went out, how old each was when it did,
-/// and how many submits and parks it took. AU age is `published_at − PresentDisplayQPCTime`, so
-/// it carries the compose-to-publish span the design pays for a frame — encode time once the
-/// loop stops fetching one AU on the next frame's submit.
+/// The loop's own ten-second line: how many access units went out (a chunked backend counts each
+/// chunk), how old each was when it did, and how many submits and parks it took. AU age is
+/// `published_at` minus the frame's present stamp, so it carries the compose-to-publish span the
+/// design pays for a frame.
 ///
 /// `aged` is how many of `published` that span could be taken from, and reading it is not
-/// optional: a cursor-only re-encode carries no present stamp, and a head whose stamp names the
-/// vblank the frame is *for* rather than the one it came from puts it in the future, which is not
-/// an age at all. `aged=0` means no measurement, not a zero one.
+/// optional: a recovery re-encode of the stash carries no present stamp, and a head whose stamp
+/// names the vblank the frame is *for* rather than the one it came from puts it in the future,
+/// which is not an age at all. `aged=0` means no measurement, not a zero one.
 ///
 /// `enc_us` needs no present stamp: it is submit to the access unit's last chunk, the span a
 /// bypass pool holds its next acquire for. `over` counts the ones longer than a frame period.

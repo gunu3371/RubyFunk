@@ -1,4 +1,4 @@
-//! Plane start/stop: video (HEVC decode → Surface), host→client audio, mic uplink — plus the
+//! Plane start/stop: video (decode → Surface), host→client audio, mic uplink — plus the
 //! ~1 Hz decode-stats drain for the HUD.
 
 use jni::errors::LogErrorAndDefault;
@@ -6,13 +6,14 @@ use jni::objects::{JFloatArray, JIntArray, JObject, JString};
 use jni::sys::{jboolean, jfloat, jint, jlong};
 use jni::EnvUnowned;
 
-use super::{jni_guard, lock_recover, SESSIONS};
+use super::{jni_guard, SESSIONS};
 
 /// Start the retained session's decoder on a `SurfaceView` window.
 ///
 /// Kotlin supplies its ranked codec (`""` selects the platform default), latency/presenter policy,
-/// panel rate, and live surface size. A missing key, existing worker, invalid window, or failed
-/// thread spawn leaves the session stopped and safely retryable.
+/// panel rate, the display's vsync offset and presentation deadline, and live surface size. A
+/// missing key or an existing worker changes nothing. An invalid window or a failed thread spawn
+/// starts the keep-alive drain, so the frame queue never stands; the session stays retryable.
 #[cfg(target_os = "android")]
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_io_unom_punktfunk_kit_NativeBridge_nativeStartVideo(
@@ -23,17 +24,18 @@ pub extern "system" fn Java_io_unom_punktfunk_kit_NativeBridge_nativeStartVideo(
     decoder_name: JString,
     low_latency_mode: jboolean,
     ll_feature: jboolean,
+    decoder_pixel_rate: jlong,
     is_tv: jboolean,
     chromeos: jboolean,
     present_priority: jni::sys::jint,
     smooth_buffer: jni::sys::jint,
     panel_fps: jni::sys::jint,
+    app_vsync_offset_ns: jlong,
+    presentation_deadline_ns: jlong,
     surface_w: jni::sys::jint,
     surface_h: jni::sys::jint,
 ) {
     use super::VideoThread;
-    use std::sync::atomic::AtomicBool;
-    use std::sync::Arc;
 
     env.with_env(|env| -> jni::errors::Result<()> {
         if handle == 0 {
@@ -47,61 +49,62 @@ pub extern "system" fn Java_io_unom_punktfunk_kit_NativeBridge_nativeStartVideo(
         let Some(h) = SESSIONS.get(handle) else {
             return Ok(());
         };
-        let mut guard = lock_recover(&h.video);
-        if guard.is_some() {
-            return Ok(()); // already streaming
-        }
-        // SAFETY: Kotlin declares `surface` a non-null `Surface`.
-        let window = match unsafe { crate::window_from_surface(env, &surface) } {
-            Some(w) => w,
-            None => {
-                log::error!("nativeStartVideo: no ANativeWindow from Surface");
-                return Ok(());
-            }
-        };
-        let shutdown = Arc::new(AtomicBool::new(false));
-        let client = h.client.clone();
-        let sd = shutdown.clone();
-        let st = h.stats.clone(); // session-lifetime stats (gate survives surface recreate)
+        // A running decoder keeps streaming; the open runs only into an empty slot.
+        let open = || {
+            // SAFETY: Kotlin declares `surface` a non-null `Surface`.
+            let window = match unsafe { crate::window_from_surface(env, &surface) } {
+                Some(w) => w,
+                None => {
+                    log::error!("nativeStartVideo: no ANativeWindow from Surface");
+                    h.start_drain(); // nothing else pops the frame queue
+                    return None;
+                }
+            };
+            let client = h.client.clone();
+            let st = h.stats.clone(); // session-lifetime stats (gate survives surface recreate)
 
-        // Seed the live view size with what the view measures right now; `surfaceChanged` keeps it
-        // current from here on (the bars hide and the cutout mode changes AFTER this call).
-        h.surface_size.store(
-            super::pack_surface_size(surface_w, surface_h),
-            std::sync::atomic::Ordering::Relaxed,
-        );
-        let opts = crate::decode::DecodeOptions {
-            decoder_name: decoder,
-            decoder_mime: crate::decode::codec_mime(client.video_format().codec),
-            ll_feature,
-            low_latency_mode,
-            is_tv,
-            chromeos,
-            present_priority,
-            smooth_buffer,
-            panel_hz: panel_fps,
-            surface_size: h.surface_size.clone(),
-            src_crop: h.src_crop.clone(),
-            decoded_size: h.decoded_size.clone(),
-            layers: h.layers.clone(),
-            restart: h
-                .video_started
-                .swap(true, std::sync::atomic::Ordering::Relaxed),
-        };
-        let join = match std::thread::Builder::new()
-            .name("pf-decode".into())
-            .spawn(move || crate::decode::run(client, window, sd, st, opts))
-        {
-            Ok(join) => join,
-            Err(e) => {
-                log::error!("nativeStartVideo: decode thread spawn failed: {e}");
-                return Ok(());
+            // Seed the live view size with what the view measures right now; `surfaceChanged`
+            // keeps it current from here on (the bars hide and the cutout mode changes AFTER this
+            // call).
+            h.surface_size.store(
+                super::pack_surface_size(surface_w, surface_h),
+                std::sync::atomic::Ordering::Relaxed,
+            );
+            let opts = crate::decode::DecodeOptions {
+                decoder_name: decoder,
+                decoder_mime: crate::decode::codec_mime(client.video_format().codec),
+                ll_feature,
+                pixel_rate: u64::try_from(decoder_pixel_rate).unwrap_or(0),
+                low_latency_mode,
+                is_tv,
+                chromeos,
+                present_priority,
+                smooth_buffer,
+                panel_hz: panel_fps,
+                grid: crate::vsync_grid::GridFacts {
+                    app_offset_ns: app_vsync_offset_ns,
+                    lead_ns: presentation_deadline_ns,
+                },
+                surface_size: h.surface_size.clone(),
+                src_crop: h.src_crop.clone(),
+                decoded_size: h.decoded_size.clone(),
+                layers: h.layers.clone(),
+                restart: h
+                    .video_started
+                    .swap(true, std::sync::atomic::Ordering::Relaxed),
+            };
+            match VideoThread::spawn("pf-decode", move |sd| {
+                crate::decode::run(client, window, sd, st, opts)
+            }) {
+                Ok(thread) => Some(thread),
+                Err(e) => {
+                    log::error!("nativeStartVideo: decode thread spawn failed: {e}");
+                    h.start_drain(); // nothing else pops the frame queue
+                    None
+                }
             }
         };
-        *guard = Some(VideoThread {
-            shutdown,
-            join: Some(join),
-        });
+        h.video.start(open, |_| ());
         Ok(())
     })
     .resolve::<LogErrorAndDefault>()
@@ -142,7 +145,8 @@ pub extern "system" fn Java_io_unom_punktfunk_kit_NativeBridge_nativeVideoSurfac
 /// `NativeBridge.nativeVideoSourceCrop(handle, left, top, right, bottom)` — the visible part of
 /// the frame as fractions, from Kotlin's placement. The SurfaceView is laid out at the picture's
 /// rect; this is the one thing its size cannot say, the edges Crop to fill cuts off. Read live by
-/// both presenters. Out-of-range values reset to the full frame; no-op on a `0` handle.
+/// the ASurfaceControl and PyroWave presenters. Out-of-range values reset to the full frame;
+/// no-op on a `0` handle.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_io_unom_punktfunk_kit_NativeBridge_nativeVideoSourceCrop(
     _env: EnvUnowned,
@@ -192,7 +196,7 @@ pub extern "system" fn Java_io_unom_punktfunk_kit_NativeBridge_nativePictureWind
             super::pack_surface_size(width, height),
             std::sync::atomic::Ordering::Relaxed,
         );
-        *lock_recover(&h.layers.second_window) = window;
+        *super::lock_recover(&h.layers.second_window) = window;
         h.layers
             .generation
             .fetch_add(1, std::sync::atomic::Ordering::Release);
@@ -330,8 +334,8 @@ pub extern "system" fn Java_io_unom_punktfunk_kit_NativeBridge_nativePyrowaveCap
     jni_guard(false, crate::pyro::available)
 }
 
-/// `NativeBridge.nativeStopVideo(handle)` — stop + join the decode thread (without closing the
-/// session). No-op on `0`.
+/// `NativeBridge.nativeStopVideo(handle)` — stop the decode thread without closing the session,
+/// waiting at most `VIDEO_STOP_WAIT` for it. No-op on `0`.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_io_unom_punktfunk_kit_NativeBridge_nativeStopVideo(
     _env: EnvUnowned,
@@ -340,8 +344,26 @@ pub extern "system" fn Java_io_unom_punktfunk_kit_NativeBridge_nativeStopVideo(
 ) {
     jni_guard((), || {
         if let Some(h) = SESSIONS.get(handle) {
-            h.stop_video();
+            h.video.stop();
         }
+    })
+}
+
+/// A codec create or stop takes well under a second when the device's decoder service works.
+const DECODER_STUCK_AFTER: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// `NativeBridge.nativeVideoDecoderStuck(handle)` — whether a call into the device's video
+/// decoder has gone unanswered for `DECODER_STUCK_AFTER`. `false` on `0`.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_unom_punktfunk_kit_NativeBridge_nativeVideoDecoderStuck(
+    _env: EnvUnowned,
+    _this: JObject,
+    handle: jlong,
+) -> jboolean {
+    jni_guard(false, || {
+        SESSIONS
+            .get(handle)
+            .is_some_and(|h| h.stats.codec_stuck(DECODER_STUCK_AFTER))
     })
 }
 
@@ -349,7 +371,7 @@ pub extern "system" fn Java_io_unom_punktfunk_kit_NativeBridge_nativeStopVideo(
 ///
 /// While the app is backgrounded the decode thread is down: its `Surface` was destroyed with the
 /// window. Nothing else pops the frame queue, so it stands, the jump-to-live detector trips, and
-/// the host is asked for a keyframe every two seconds until the user comes back. `on` starts a
+/// the host is asked for a keyframe every `FLUSH_COOLDOWN` until the user comes back. `on` starts a
 /// thread that pops and discards instead; `off` stops and joins it. Idempotent either way, and a
 /// no-op on `0`.
 #[unsafe(no_mangle)]
@@ -364,7 +386,7 @@ pub extern "system" fn Java_io_unom_punktfunk_kit_NativeBridge_nativeVideoDrain(
             if on {
                 h.start_drain();
             } else {
-                h.stop_drain();
+                h.drain.stop();
             }
         }
     })
@@ -373,7 +395,8 @@ pub extern "system" fn Java_io_unom_punktfunk_kit_NativeBridge_nativeVideoDrain(
 /// `NativeBridge.nativeVideoStatsLines(handle, tier, advanced, panelHz, panelModeHz, preset):
 /// String?` — close the overlay window and return it formatted by `punktfunk_core::hud`, one
 /// `<role>\t<text>` per line, or `null` when no decode thread runs. `panelHz` is the rate this app
-/// may render at and `panelModeHz` the panel's mode (0 = unknown). Poll ~1 Hz; each call closes
+/// may render at and `panelModeHz` the panel's mode (0 = unknown). A picture smaller than the
+/// host's mode leads the mode line ([`punktfunk_core::hud::StatsSnapshot::picture`]). Poll ~1 Hz; each call closes
 /// the window. Not android-gated — pure `jni` + connector reads, so it links on the host build too.
 #[unsafe(no_mangle)]
 #[allow(clippy::too_many_arguments)]
@@ -392,7 +415,7 @@ pub extern "system" fn Java_io_unom_punktfunk_kit_NativeBridge_nativeVideoStatsL
         let Some(h) = SESSIONS.get(handle) else {
             return Ok(JString::default());
         };
-        if lock_recover(&h.video).is_none() {
+        if !h.video.running() {
             return Ok(JString::default()); // not streaming → no stats
         }
         let preset = preset.try_to_string(env).unwrap_or_default();
@@ -426,6 +449,8 @@ pub extern "system" fn Java_io_unom_punktfunk_kit_NativeBridge_nativeVideoStatsL
             });
         }
         h.stats.keep_sample(sample_of(&s, judder));
+        let decoded = h.decoded_size.load(std::sync::atomic::Ordering::Relaxed);
+        s.picture = super::unpack_surface_size(decoded).map(|(pw, ph)| (pw as u32, ph as u32));
         let lines = hud::format(&s, StatsVerbosity::from_index(tier.max(0) as u32), advanced);
         env.new_string(hud::encode_lines(&lines))
     })
@@ -508,19 +533,18 @@ fn panel_warning(rate: f32, mode: f32, stream_hz: u32, received: u32) -> Option<
     }
     let shown = rate.round() as i32;
     if rate > 0.0 && mode > 0.0 && rate + 1.0 < mode {
-        return Some(format!("⚠ app capped {shown} Hz by the system"));
+        return Some(pf_l10n::android::android_overlay_app_capped(shown));
     }
     (rate > 0.0 && stream_hz > 0 && rate + 1.0 < stream_hz as f32)
-        .then(|| format!("⚠ panel {shown} Hz, not {stream_hz} · check the game frame-rate limit"))
+        .then(|| pf_l10n::android::android_overlay_panel_rate(shown, stream_hz))
 }
 
 /// `NativeBridge.nativeVideoSize(handle): IntArray?` — the negotiated video mode as
-/// `[width, height, refreshHz]`. Resolved at the handshake (Welcome), so it is known before a
-/// single frame arrives: the UI sizes the video surface to the STREAM's aspect rather than
-/// stretching it to the panel's, and pins the panel's display mode to the stream refresh. The
-/// trailing `refreshHz` was appended later — old readers index only 0/1 and never see it. `null`
-/// on a `0` handle. Not android-gated — pure `jni` + a connector read, so it links on the host
-/// build too. Cheap; safe on the UI thread.
+/// `[width, height, refreshHz, refreshMilliHz]`. Resolved at the handshake (Welcome), so it is
+/// known before a single frame arrives: the UI sizes the video surface to the STREAM's aspect
+/// rather than stretching it to the panel's, and pins the panel's display mode to the stream
+/// refresh. `null` on a `0` handle. Not android-gated — pure `jni` + a connector read, so it
+/// links on the host build too. Cheap; safe on the UI thread.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_io_unom_punktfunk_kit_NativeBridge_nativeVideoSize<'local>(
     mut env: EnvUnowned<'local>,
@@ -535,10 +559,11 @@ pub extern "system" fn Java_io_unom_punktfunk_kit_NativeBridge_nativeVideoSize<'
             return Ok(JIntArray::default());
         };
         let mode = h.client.mode();
-        let buf: [i32; 3] = [
+        let buf: [i32; 4] = [
             mode.width as i32,
             mode.height as i32,
             mode.refresh_hz as i32,
+            mode.millihz() as i32,
         ];
         let arr = env.new_int_array(buf.len())?;
         arr.set_region(env, 0, &buf)?;
@@ -593,7 +618,7 @@ pub extern "system" fn Java_io_unom_punktfunk_kit_NativeBridge_nativeSetVideoSta
 
 /// `NativeBridge.nativeStartAudio(handle, lowLatencyMode, isTv)` — start the Opus→AAudio playback
 /// supervisor. `lowLatencyMode` (the experimental toggle) tags the stream usage=Game for the HAL's
-/// game-audio routing; `isTv` steers the AAudio open ladder (see `crate::audio::open_ladder`).
+/// game-audio routing; `isTv` steers the AAudio open ladder (`crate::audio_policy::ladder_for`).
 /// No-op if already started or on a `0` handle. Best-effort: a failure leaves video streaming.
 #[cfg(target_os = "android")]
 #[unsafe(no_mangle)]
@@ -608,14 +633,14 @@ pub extern "system" fn Java_io_unom_punktfunk_kit_NativeBridge_nativeStartAudio(
         let Some(h) = SESSIONS.get(handle) else {
             return;
         };
-        let mut guard = lock_recover(&h.audio);
-        if guard.is_some() {
-            return; // already playing
-        }
-        match crate::audio::AudioPlayback::start(h.client.clone(), low_latency_mode, is_tv) {
-            Some(p) => *guard = Some(p),
-            None => log::error!("nativeStartAudio: playback init failed (video unaffected)"),
-        }
+        let open = || {
+            let p = crate::audio::AudioPlayback::start(h.client.clone(), low_latency_mode, is_tv);
+            if p.is_none() {
+                log::error!("nativeStartAudio: playback init failed (video unaffected)");
+            }
+            p
+        };
+        h.audio.start(open, |_| ());
     })
 }
 
@@ -630,7 +655,7 @@ pub extern "system" fn Java_io_unom_punktfunk_kit_NativeBridge_nativeStopAudio(
 ) {
     jni_guard((), || {
         if let Some(h) = SESSIONS.get(handle) {
-            h.stop_audio();
+            h.audio.stop();
         }
     })
 }
@@ -643,6 +668,10 @@ pub extern "system" fn Java_io_unom_punktfunk_kit_NativeBridge_nativeStopAudio(
 /// open, a `0` handle, or the mic failed entirely). Already running (a surface recreate) returns
 /// the running capture's id. Caller MUST hold RECORD_AUDIO; a failure (e.g. no permission) leaves
 /// the rest of the session streaming.
+///
+/// The open blocks while it walks up to four AAudio rungs. It runs outside the slot lock, so
+/// `nativeStopMic` and `nativeMicActive` never wait on it. A stop during the open wins: this call
+/// drops the late capture and returns `0`.
 #[cfg(target_os = "android")]
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_io_unom_punktfunk_kit_NativeBridge_nativeStartMic(
@@ -655,23 +684,20 @@ pub extern "system" fn Java_io_unom_punktfunk_kit_NativeBridge_nativeStartMic(
         let Some(h) = SESSIONS.get(handle) else {
             return 0;
         };
-        let mut guard = lock_recover(&h.mic);
-        if let Some(m) = guard.as_ref() {
-            return m.session_id(); // already capturing — same stream, same session
-        }
         // The capture SHARES the session's mute flag, so one started while muted stays muted (and
         // sends nothing) from its very first frame — see `SessionHandle::mic_muted`.
-        match crate::mic::MicCapture::start(h.client.clone(), echo_cancel, h.mic_muted.clone()) {
-            Some(m) => {
-                let session_id = m.session_id();
-                *guard = Some(m);
-                session_id
-            }
-            None => {
+        let open = || {
+            let m =
+                crate::mic::MicCapture::start(h.client.clone(), echo_cancel, h.mic_muted.clone());
+            if m.is_none() {
                 log::error!("nativeStartMic: mic init failed (RECORD_AUDIO? — session unaffected)");
-                0
             }
-        }
+            m
+        };
+        // A running capture answers with its own id: same stream, same session.
+        h.mic
+            .start_unlocked(open, crate::mic::MicCapture::session_id)
+            .unwrap_or(0)
     })
 }
 
@@ -687,7 +713,7 @@ pub extern "system" fn Java_io_unom_punktfunk_kit_NativeBridge_nativeStopMic(
 ) {
     jni_guard((), || {
         if let Some(h) = SESSIONS.get(handle) {
-            h.stop_mic();
+            h.mic.stop();
         }
     })
 }
@@ -722,30 +748,45 @@ pub extern "system" fn Java_io_unom_punktfunk_kit_NativeBridge_nativeStartPadAud
         let Some(h) = SESSIONS.get(handle) else {
             return false;
         };
-        // Replace any previous renderer first: dropping it joins the old thread, so two of them
-        // can never hold the same descriptor at once.
-        h.stop_pad_audio();
-        // SAFETY: Kotlin keeps the connection that owns `fd` open until `nativeStopPadAudio`
-        // returns, and that call (or `nativeClose`) drops, and so joins, this renderer first.
-        let started = unsafe {
-            crate::pad_audio::start(
-                std::sync::Arc::clone(&h.client),
-                pad as u8,
-                fd,
-                haptics,
-                speaker,
-            )
+        // The previous renderer is joined before the new one starts, so two of them can never
+        // hold the same descriptor at once.
+        let open = || {
+            // SAFETY: Kotlin keeps the connection that owns `fd` open until `nativeStopPadAudio`
+            // returns, and that call (or `nativeClose`) drops, and so joins, this renderer first.
+            unsafe {
+                crate::pad_audio::start(
+                    std::sync::Arc::clone(&h.client),
+                    pad as u8,
+                    fd,
+                    haptics,
+                    speaker,
+                )
+            }
         };
         // The capability declaration and the rumble suppression are NOT done here: the renderer
         // makes both only once its USB stream actually opens (see `pad_audio::render`). Doing them
         // at spawn time would, on a kernel that refuses the interface claim, take the pad off wire
         // rumble and give it nothing in return — no haptics of any kind.
-        match started {
-            Some(p) => {
-                *lock_recover(&h.pad_audio) = Some(p);
-                true
-            }
-            None => false,
+        h.pad_audio.replace(open)
+    })
+}
+
+/// `NativeBridge.nativeSetPadSpeakerVolume(pad, percent)` — the speaker gain the decode stage
+/// applies to wire pad `pad`. Static per pad, so it needs no session and may precede the renderer.
+#[unsafe(no_mangle)]
+#[cfg(target_os = "android")]
+pub extern "system" fn Java_io_unom_punktfunk_kit_NativeBridge_nativeSetPadSpeakerVolume(
+    _env: EnvUnowned,
+    _this: JObject,
+    pad: jni::sys::jint,
+    percent: jni::sys::jint,
+) {
+    jni_guard((), || {
+        if (0..16).contains(&pad) {
+            punktfunk_core::audio::pad_mix::set_speaker_volume(
+                pad as u8,
+                percent.clamp(0, 100) as u8,
+            );
         }
     })
 }
@@ -811,9 +852,9 @@ pub extern "system" fn Java_io_unom_punktfunk_kit_NativeBridge_nativeStopPadAudi
 /// relaxed load per frame there, and takes effect on the very next 10 ms boundary.
 ///
 /// Sticky for the SESSION (the flag lives on the handle, not on the capture), so the mic restart a
-/// surface recreate performs comes back muted with no window for an unmuted frame to escape; a
-/// fresh session always starts unmuted. No-op on `0`. Not android-gated — pure `jni` + an atomic
-/// store, so it links on the host build too.
+/// surface recreate performs comes back muted with no window for an unmuted frame to escape. The
+/// app seeds it at session start from the mute the player last left. No-op on `0`. Not
+/// android-gated — pure `jni` + an atomic store, so it links on the host build too.
 ///
 /// One honest consequence of keeping the stream open: the platform's own recording indicator stays
 /// lit while muted, because the mic really is still open. What stops is the encode and the send —
@@ -846,9 +887,7 @@ pub extern "system" fn Java_io_unom_punktfunk_kit_NativeBridge_nativeMicActive(
     handle: jlong,
 ) -> jboolean {
     jni_guard(false, || {
-        SESSIONS
-            .get(handle)
-            .is_some_and(|h| lock_recover(&h.mic).is_some())
+        SESSIONS.get(handle).is_some_and(|h| h.mic.running())
     })
 }
 

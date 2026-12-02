@@ -1,4 +1,4 @@
-use pf_seats::backend::{BackendError, PlatformBackend};
+use pf_seats::backend::{Adopted, BackendError, PlatformBackend};
 use pf_seats::ipc::{Command, CommandResult, Diagnostic, ErrorCode, SeatingStatus};
 use pf_seats::model::{CreateSeat, Ledger, RuntimeState, RuntimeStatus, Seat};
 use pf_seats::persistence::{LedgerStore, LEDGER_FILE};
@@ -17,6 +17,10 @@ struct FakeState {
     calls: Mutex<Vec<String>>,
     statuses: Mutex<HashMap<String, RuntimeStatus>>,
     config_dir: Mutex<Option<std::path::PathBuf>>,
+    /// The uid of the owner the fake last adopted.
+    owner: Mutex<Option<u32>>,
+    /// The box's seat limit, when a test sets one.
+    limit: Mutex<Option<usize>>,
 }
 
 impl FakeBackend {
@@ -103,6 +107,11 @@ impl PlatformBackend for FakeBackend {
         Ok(vec![Diagnostic::info("fake", "fake backend is healthy")])
     }
 
+    fn seat_limit(&self) -> usize {
+        let limit = *self.state.limit.lock().unwrap();
+        limit.unwrap_or(pf_paths::seat::DEFAULT_SEAT_LIMIT)
+    }
+
     fn adopt(&self, seat: &Seat) -> Result<(), BackendError> {
         self.record("adopt", seat);
         if seat.account == "ghost" {
@@ -114,7 +123,18 @@ impl PlatformBackend for FakeBackend {
                 "not the recorded owner",
             ));
         }
+        // A directory service's spelling of the user `jdoe` names.
+        let uid = if seat.account == "jdoe@corp.example.com" {
+            1500
+        } else {
+            1000
+        };
+        *self.state.owner.lock().unwrap() = Some(uid);
         Ok(())
+    }
+
+    fn owner_uid(&self) -> Option<u32> {
+        *self.state.owner.lock().unwrap()
     }
 
     fn account_uid(&self, account: &str, ledger: &Ledger) -> Result<u32, BackendError> {
@@ -135,7 +155,8 @@ impl PlatformBackend for FakeBackend {
         }
     }
 
-    fn adopt_account(&self, seat: &Seat, password: &Secret) -> Result<bool, BackendError> {
+    /// A Windows account joins Remote Desktop Users; `Bärbel Ott` held the console deny already.
+    fn adopt_account(&self, seat: &Seat, password: &Secret) -> Result<Adopted, BackendError> {
         self.record("adopt_account", seat);
         if seat.account == "Administrator" {
             return Err(BackendError::new(
@@ -144,7 +165,10 @@ impl PlatformBackend for FakeBackend {
             ));
         }
         refuse_wrong(&seat.account, password)?;
-        Ok(seat.adopted_uid.is_none())
+        Ok(Adopted {
+            rdp_granted: seat.kind.uid().is_none(),
+            console_deny_kept: seat.account == "Bärbel Ott",
+        })
     }
 
     fn check_password(&self, seat: &Seat, password: &Secret) -> Result<(), BackendError> {
@@ -185,6 +209,39 @@ fn create(name: &str, account: &str, autostart: bool) -> Command {
         account: account.into(),
         autostart,
     })
+}
+
+/// A box at its seat limit refuses a new seat with the console's sentence and its count, before
+/// the backend makes an account. The owner's row counts as a seat, and a raised limit admits
+/// the next.
+#[test]
+fn a_new_seat_past_the_seat_limit_is_refused_before_the_backend() {
+    let temp = tempfile::tempdir().unwrap();
+    let backend = FakeBackend::default();
+    *backend.state.limit.lock().unwrap() = Some(2);
+    let service = SeatService::open(temp.path(), backend.clone()).unwrap();
+    service.dispatch(create("One", "pf-one", false)).unwrap();
+    service.dispatch(adopt("alice")).unwrap();
+    backend.clear_calls();
+
+    let refused = service
+        .dispatch(create("Three", "pf-three", false))
+        .unwrap_err();
+    assert_eq!(refused.code, ErrorCode::Capacity);
+    assert_eq!(refused.said.as_deref(), Some("seat_limit_reached"));
+    assert_eq!(refused.params.get("count").map(String::as_str), Some("2"));
+    assert_eq!(
+        refused.message,
+        "This host already serves 2 seats, the most its seat limit allows."
+    );
+    assert!(backend.calls().is_empty(), "no account was made");
+    assert_eq!(service.ledger().seats.len(), 2);
+
+    *backend.state.limit.lock().unwrap() = Some(3);
+    service
+        .dispatch(create("Three", "pf-three", false))
+        .unwrap();
+    assert_eq!(service.ledger().seats.len(), 3);
 }
 
 /// Off Windows seats can't be turned off: a disable is refused and every seat keeps running.
@@ -269,6 +326,31 @@ fn command_dispatch_persists_runtime_and_calls_only_the_backend_seam() {
     assert!(calls.iter().any(|call| call.starts_with("remove:")));
 }
 
+/// A state dir that takes no write still lists every seat as it is now.
+#[test]
+fn a_list_answers_when_the_ledger_cannot_be_saved() {
+    let temp = tempfile::tempdir().unwrap();
+    let backend = FakeBackend::default();
+    let service = SeatService::open(temp.path(), backend.clone()).unwrap();
+    let CommandResult::Created { seat } =
+        service.dispatch(create("Desk", "pf-desk", false)).unwrap()
+    else {
+        panic!("a seat is created")
+    };
+    let died = RuntimeStatus::failed("the unit ended");
+    backend
+        .state
+        .statuses
+        .lock()
+        .unwrap()
+        .insert(seat.id.to_string(), died.clone());
+    std::fs::create_dir(temp.path().join(format!("{LEDGER_FILE}.bak.tmp"))).unwrap();
+    let CommandResult::List { seats } = service.dispatch(Command::List).unwrap() else {
+        panic!("list answered something else")
+    };
+    assert_eq!(seats[0].runtime, died);
+}
+
 /// A running seat's row carries the pin of the certificate its host wrote, once it wrote one.
 #[test]
 fn a_running_seat_records_its_host_pin() {
@@ -347,7 +429,7 @@ fn the_owner_row_is_adopted_once_and_released_by_delete() {
     assert!(service.ledger().seats.is_empty());
 
     let first = owner(service.dispatch(adopt("enrico")));
-    assert!(first.owner);
+    assert!(first.kind.is_owner());
     let again = owner(service.dispatch(adopt("enrico")));
     assert_eq!(again.id, first.id);
     assert_eq!(
@@ -363,7 +445,7 @@ fn the_owner_row_is_adopted_once_and_released_by_delete() {
     assert_eq!(other.code, ErrorCode::Conflict);
 
     let seat = service.dispatch(create("Kid", "pf-kid", false)).unwrap();
-    assert!(matches!(seat, CommandResult::Created { seat } if !seat.owner));
+    assert!(matches!(seat, CommandResult::Created { seat } if !seat.kind.is_owner()));
     service
         .dispatch(Command::Delete {
             id: first.id.clone(),
@@ -504,8 +586,8 @@ fn adopt_existing(account: &str, sid: &str) -> Command {
     }
 }
 
-/// An adopted row carries its SID and the Remote Desktop grant the backend reports; a refused
-/// adopt leaves no row. Only an adopted row's password is resealed, and delete releases it
+/// An adopted row carries its SID, the Remote Desktop grant and the console deny the backend
+/// reports; a refused adopt leaves no row. Only an adopted row's password is resealed, and delete releases it
 /// through `remove` once.
 #[test]
 fn an_adopted_account_is_resealed_and_released_through_the_backend() {
@@ -530,8 +612,8 @@ fn an_adopted_account_is_resealed_and_released_through_the_backend() {
 
     let sid = "S-1-5-21-1-2-3-1001";
     let adopted = created(adopt_existing("Bärbel Ott", sid));
-    assert_eq!(adopted.adopted_sid.as_deref(), Some(sid));
-    assert!(adopted.rdp_granted);
+    assert_eq!(adopted.kind.sid(), Some(sid));
+    assert!(adopted.kind.adopted().rdp_granted && adopted.kind.adopted().console_deny_kept);
     assert_eq!(service.ledger().seats, std::slice::from_ref(&adopted));
     let made = created(create("Kid", "pf-kid", false));
     backend.clear_calls();
@@ -611,6 +693,42 @@ fn a_third_password_in_the_window_never_reaches_the_windows_sign_in() {
     };
 }
 
+/// An account's wrong passwords outlive the supervisor: a service opened again over the same root
+/// refuses the third password, a right one too, before the Windows sign-in sees it.
+#[test]
+fn a_restart_keeps_an_account_s_wrong_passwords() {
+    let temp = tempfile::tempdir().unwrap();
+    let backend = FakeBackend::default();
+    let credential = |id: &pf_seats::SeatId, password: &str| Command::Credential {
+        id: id.clone(),
+        password: Secret::new(password.into()),
+    };
+    let ben = {
+        let service = SeatService::open(temp.path(), backend.clone()).unwrap();
+        let CommandResult::Created { seat } = service
+            .dispatch(adopt_existing("Ben", "S-1-5-21-1-2-3-1001"))
+            .unwrap()
+        else {
+            panic!("adopt")
+        };
+        for _ in 0..2 {
+            let wrong = service.dispatch(credential(&seat.id, "wrong"));
+            assert!(wrong.unwrap_err().message.starts_with("credential_wrong: "));
+        }
+        seat
+    };
+    backend.clear_calls();
+
+    let service = SeatService::open(temp.path(), backend.clone()).unwrap();
+    let held = service.dispatch(credential(&ben.id, "right")).unwrap_err();
+    assert!(
+        held.message.starts_with("unlock_locked_out: "),
+        "{}",
+        held.message
+    );
+    assert!(!backend.calls().iter().any(|c| c.starts_with("reseal:")));
+}
+
 fn adopt_user(account: &str, password: &str) -> Command {
     Command::AdoptUser {
         seat: CreateSeat {
@@ -678,8 +796,8 @@ fn a_person_s_account_is_adopted_by_the_uid_the_backend_names() {
         expected,
         "the uid is named again after the check"
     );
-    assert_eq!(seat.adopted_uid, Some(1500));
-    assert!(seat.adopted_sid.is_none() && !seat.rdp_granted && !seat.owner);
+    assert_eq!(seat.kind.uid(), Some(1500));
+    assert!(seat.kind.sid().is_none() && !seat.kind.adopted().rdp_granted && !seat.kind.is_owner());
     assert_eq!(service.ledger().seats, std::slice::from_ref(&seat));
 
     let twice = service.dispatch(adopt_user("jdoe", "pw")).unwrap_err();
@@ -703,6 +821,60 @@ fn a_person_s_account_is_adopted_by_the_uid_the_backend_names() {
         .unwrap();
     assert_eq!(backend.calls(), [format!("remove:{}", seat.id)]);
     assert!(service.ledger().seats.is_empty());
+}
+
+/// The owner and a person's row never share a uid, whichever came first and however the account
+/// is spelled. A refused owner leaves the person's row, and what adopt prepared is taken back.
+#[test]
+fn the_owner_and_a_person_never_share_a_uid() {
+    let created = |service: &SeatService<FakeBackend>, command| match service.dispatch(command) {
+        Ok(CommandResult::Created { seat }) => seat,
+        other => panic!("unexpected result: {other:?}"),
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let backend = FakeBackend::default();
+    let service = SeatService::open(temp.path(), backend.clone()).unwrap();
+    let person = created(&service, adopt_user("jdoe", "pw"));
+    backend.clear_calls();
+    let refused = service
+        .dispatch(adopt("jdoe@corp.example.com"))
+        .unwrap_err();
+    assert_eq!(refused.code, ErrorCode::Conflict, "{}", refused.message);
+    assert_eq!(service.ledger().seats, [person]);
+    assert!(backend.calls().iter().any(|c| c.starts_with("remove:")));
+
+    let temp = tempfile::tempdir().unwrap();
+    let service = SeatService::open(temp.path(), FakeBackend::default()).unwrap();
+    let owner = created(&service, adopt("jdoe@corp.example.com"));
+    assert_eq!(owner.kind.uid(), Some(1500));
+    let refused = service.dispatch(adopt_user("jdoe", "pw")).unwrap_err();
+    assert_eq!(refused.code, ErrorCode::Conflict, "{}", refused.message);
+    assert_eq!(service.ledger().seats, [owner]);
+}
+
+/// An owner row saved without its uid gains the one the backend prepared it for at start. A uid
+/// a person's row holds stays off, and the start runs all the same.
+#[test]
+fn startup_records_the_owner_s_uid_unless_a_person_holds_it() {
+    for (prepared, recorded) in [(1000, Some(1000)), (1500, None)] {
+        let temp = tempfile::tempdir().unwrap();
+        let mut ledger = Ledger::new();
+        ledger.allocate_owner("enrico").unwrap();
+        let jdoe = CreateSeat {
+            name: "jdoe".into(),
+            account: "jdoe".into(),
+            autostart: false,
+        };
+        ledger.allocate_adopted_user(jdoe, 1500).unwrap();
+        let store = LedgerStore::open(temp.path()).unwrap();
+        store.save(&ledger).unwrap();
+        let backend = FakeBackend::default();
+        *backend.state.owner.lock().unwrap() = Some(prepared);
+        let service = SeatService::open(temp.path(), backend).unwrap();
+        service.reconcile_startup().unwrap();
+        let owner = service.ledger().owner().unwrap().kind.uid();
+        assert_eq!(owner, recorded, "prepared as {prepared}");
+    }
 }
 
 #[test]
@@ -752,6 +924,57 @@ fn ledger_recovers_the_last_valid_backup_and_newer_temporary() {
     assert_eq!(recovered.generation, 3);
     assert_eq!(recovered.seats[0].name, "Temporary");
     assert!(!temp.path().join(format!("{LEDGER_FILE}.tmp")).exists());
+}
+
+/// A save that fails after its temporary was written is not loaded later as the newer ledger.
+#[test]
+fn a_failed_save_is_not_loaded_later() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = LedgerStore::open(temp.path()).unwrap();
+    let mut first = Ledger::new();
+    first.generation = 1;
+    store.save(&first).unwrap();
+    // The backup step can't replace a directory: the save fails after the temporary is written.
+    let blocker = temp.path().join(format!("{LEDGER_FILE}.bak.tmp"));
+    std::fs::create_dir(&blocker).unwrap();
+    let mut second = first.clone();
+    second.generation = 2;
+    assert!(store.save(&second).is_err());
+    std::fs::remove_dir(&blocker).unwrap();
+    assert_eq!(store.load().unwrap().generation, 1);
+}
+
+/// Every ledger in `tests/fixtures/ledgers` loads and saves to its own bytes: a ledger an
+/// installed box holds reads unchanged, and a downgrade reads what this build writes. The two
+/// `-box` files are copies from a Bazzite box and a Windows seats VM, ids and pins replaced.
+#[test]
+fn a_ledger_loads_and_saves_byte_for_byte() {
+    // The running checkout: CI reuses a test binary, and its baked `env!` names the checkout
+    // that built it.
+    let root =
+        std::env::var("CARGO_MANIFEST_DIR").unwrap_or_else(|_| env!("CARGO_MANIFEST_DIR").into());
+    let dir = std::path::Path::new(&root).join("tests/fixtures/ledgers");
+    let mut seen = 0;
+    for entry in std::fs::read_dir(&dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().is_none_or(|e| e != "json") {
+            continue;
+        }
+        let bytes = std::fs::read(&path).unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let store = LedgerStore::open(temp.path()).unwrap();
+        store.root().write_atomic(LEDGER_FILE, &bytes).unwrap();
+        let ledger = store.load().unwrap();
+        store.save(&ledger).unwrap();
+        let saved = std::fs::read(temp.path().join(LEDGER_FILE)).unwrap();
+        assert!(
+            saved == bytes,
+            "{} changed in a load and save",
+            path.display()
+        );
+        seen += 1;
+    }
+    assert!(seen >= 4, "the fixtures are gone: {seen}");
 }
 
 #[cfg(unix)]
@@ -827,7 +1050,7 @@ impl PlatformBackend for SlowStart {
     }
 }
 
-/// A backend whose provision, remove, enable and disable park while the gate is shut.
+/// A backend whose provision, remove, enable and Flatpak install park while the gate is shut.
 #[derive(Clone)]
 struct SlowWork {
     inner: FakeBackend,

@@ -123,20 +123,24 @@ impl ScreenView for PaletteScreen {
     }
 
     fn announcement(&self, ctx: &Ctx) -> Option<String> {
+        use pf_l10n::console as m;
         let p = &PALETTES[self.cursor];
-        let tone = if p.light { "light" } else { "dark" };
-        let state = if ctx.settings.ui_palette == p.id {
-            ", selected"
+        let tone = if p.light {
+            m::console_palette_tone_light()
         } else {
-            ""
+            m::console_palette_tone_dark()
         };
-        Some(format!("{}, {tone}{state}", p.name))
+        let mut said = vec![(p.name)(), tone];
+        if ctx.settings.ui_palette == p.id {
+            said.push(m::console_palette_selected());
+        }
+        Some(said.join(", "))
     }
 
     fn hints(&self, _ctx: &Ctx) -> Vec<Hint> {
         vec![
-            Hint::new(HintKey::Confirm, "Select"),
-            Hint::new(HintKey::Back, "Done"),
+            Hint::new(HintKey::Confirm, pf_l10n::common::common_select()),
+            Hint::new(HintKey::Back, pf_l10n::common::common_done()),
         ]
     }
 
@@ -195,7 +199,7 @@ impl ScreenView for PaletteScreen {
         let root = El::scroll(grid, Axis::Vertical)
             .gap(gap as f32)
             .style(|s| {
-                s.align_items = Some(taffy::AlignItems::START);
+                s.align_items = taffy::AlignItems::START;
                 s.padding.left =
                     taffy::LengthPercentage::length((left - f64::from(rect.left)) as f32);
                 s.padding.top = taffy::LengthPercentage::length(pad_top);
@@ -230,7 +234,7 @@ impl ScreenView for PaletteScreen {
     }
 
     fn title(&self) -> String {
-        "Background".into()
+        pf_l10n::console::console_palette_title().into()
     }
 }
 
@@ -241,7 +245,7 @@ fn draw_card(canvas: &Canvas, fonts: &Fonts, p: &Palette, rect: Rect, chosen: bo
     let rgb = |(r, g, b): (f64, f64, f64), a: f32| Color4f::new(r as f32, g as f32, b as f32, a);
     canvas.save();
     canvas.clip_rrect(rr, ClipOp::Intersect, true);
-    // The field's gradient along its backdrop diagonal: the stops the shader blends,
+    // The field's stops, evenly spaced along the card's diagonal: what the shader blends,
     // without the noise. Enough to tell the palettes apart at card size.
     let colors: Vec<Color4f> = p
         .stops
@@ -277,7 +281,7 @@ fn draw_card(canvas: &Canvas, fonts: &Fonts, p: &Palette, rect: Rect, chosen: bo
     let pad = 16.0 * k;
     fonts.draw_clipped(
         canvas,
-        p.name,
+        (p.name)(),
         f64::from(rect.left) + pad,
         f64::from(rect.bottom) - pad,
         W::Bold,

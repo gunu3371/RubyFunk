@@ -9,8 +9,7 @@
 //! * `inapplicable` is a status, not an absent row: the troubleshooting page still answers
 //!   why the check does not apply here.
 //!
-//! Served by `mgmt/diagnostics.rs` on the authenticated admin lane. The unauthenticated
-//! loopback summary is counts only ([`Diagnostics::attention_counts`]).
+//! Served by `mgmt/diagnostics.rs` on the authenticated admin lane.
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -32,8 +31,12 @@ pub mod ids {
     pub const PAD_AUDIO: &str = "pad_audio";
     pub const PAD_DRIVER: &str = "pad_driver";
     pub const ENCODER_SHARING: &str = "encoder_sharing";
+    pub const GPU_FIRMWARE: &str = "gpu_firmware";
     pub const PLUGIN_SANDBOX: &str = "plugin_sandbox";
     pub const RESTART_PENDING: &str = "restart_pending";
+    pub const SCREEN_RECORDING: &str = "screen_recording";
+    pub const INPUT_CONTROL: &str = "input_control";
+    pub const VIRTUAL_CONTROLLERS: &str = "virtual_controllers";
 }
 
 /// Probe result. `Inapplicable` is not `Ok`: "never on this box" and "works here" are different
@@ -85,8 +88,7 @@ pub struct Remedy {
     pub relogin_required: bool,
 }
 
-/// Origin of a verdict. `Event` is for live feeds (push on transition); v1 emits `Startup` and
-/// `Refresh` only.
+/// Origin of a verdict. `Event` is one an event source pushes ([`Diagnostics::set`]).
 #[derive(Serialize, Deserialize, ToSchema, Clone, Copy, Debug, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum CheckSource {
@@ -111,6 +113,15 @@ pub struct HostCheck {
     pub remedy: Option<Remedy>,
     /// Interpolation for localized strings (`{user}`, `{group}`). Only the host can see these.
     pub params: BTreeMap<String, String>,
+    /// The host message `summary` is the English of, worded with `params`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary_id: Option<String>,
+    /// The host message `impact` is the English of.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub impact_id: Option<String>,
+    /// The host message the remedy's `text` is the English of.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remedy_id: Option<String>,
     /// First non-ok observation this run. Per-run stamp, not a history.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub since_unix: Option<u64>,
@@ -127,6 +138,9 @@ impl HostCheck {
             impact: String::new(),
             remedy: None,
             params: BTreeMap::new(),
+            summary_id: None,
+            impact_id: None,
+            remedy_id: None,
             since_unix: None,
             source: CheckSource::Startup,
         }
@@ -142,6 +156,9 @@ impl HostCheck {
             impact: String::new(),
             remedy: None,
             params: BTreeMap::new(),
+            summary_id: None,
+            impact_id: None,
+            remedy_id: None,
             since_unix: None,
             source: CheckSource::Startup,
         }
@@ -163,6 +180,9 @@ impl HostCheck {
             impact: impact.into(),
             remedy: None,
             params: BTreeMap::new(),
+            summary_id: None,
+            impact_id: None,
+            remedy_id: None,
             since_unix: None,
             source: CheckSource::Startup,
         }
@@ -175,6 +195,15 @@ impl HostCheck {
 
     pub fn with_param(mut self, key: &str, value: impl Into<String>) -> Self {
         self.params.insert(key.to_string(), value.into());
+        self
+    }
+
+    /// The message ids of `summary`, `impact` and the remedy's text, in that order; `None` for
+    /// a field this check leaves empty.
+    pub fn worded(mut self, summary: &str, impact: Option<&str>, remedy: Option<&str>) -> Self {
+        self.summary_id = Some(summary.to_string());
+        self.impact_id = impact.map(str::to_string);
+        self.remedy_id = remedy.map(str::to_string);
         self
     }
 
@@ -296,8 +325,9 @@ impl Diagnostics {
         }
     }
 
-    /// Unauthenticated loopback summary: counts by severity, never details.
-    #[allow(dead_code)] // tray `LocalSummary`
+    /// `warn`/`fail` checks as `(warning, critical)`: critical severity, else warning.
+    /// Never details.
+    #[allow(dead_code)] // only the tests call it
     pub fn attention_counts(&self) -> (u32, u32) {
         let checks = self.checks.read().unwrap();
         let mut warning = 0;
@@ -551,6 +581,10 @@ mod tests {
             ids::OMARCHY_UPDATES,
             ids::VDISPLAY_DRIVER,
             ids::ENCODER_SHARING,
+            ids::GPU_FIRMWARE,
+            ids::SCREEN_RECORDING,
+            ids::INPUT_CONTROL,
+            ids::VIRTUAL_CONTROLLERS,
         ] {
             assert!(
                 ids.iter().any(|i| i == expected),

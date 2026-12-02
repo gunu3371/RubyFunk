@@ -8,7 +8,8 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-/// No report for this long: the plugin is gone. Six missed 5 s heartbeats.
+/// No report for this long: the plugin is gone. Six missed heartbeats at plugin-kit's default
+/// `heartbeatMs`.
 pub const SILENCE: Duration = Duration::from_secs(30);
 /// `downloading` with no byte moved for this long: a read the plugin never timed out.
 pub const BYTE_STALL: Duration = Duration::from_secs(300);
@@ -106,7 +107,8 @@ pub struct DownloadReport {
     #[serde(default)]
     #[schema(value_type = u64, required = false)]
     pub total_bytes: Option<u64>,
-    /// What the plugin is doing, in its words: `File 2 of 3`, `Verifying`. At most 80 chars.
+    /// What the plugin is doing, in its words: `File 2 of 3`, `Verifying`. Cut to
+    /// [`PHASE_MAX`] bytes.
     #[serde(default)]
     pub phase: Option<String>,
     /// Why it failed, one sentence for the player.
@@ -125,11 +127,12 @@ pub struct Download {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schema(value_type = u64, required = false)]
     pub total_bytes: Option<u64>,
-    /// Bytes per second over the last 5 s, while downloading.
+    /// Bytes per second over the last [`RATE_WINDOW`], while downloading.
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schema(value_type = u64, required = false)]
     pub rate_bps: Option<u64>,
-    /// Seconds left at the last 30 s's pace, while downloading with a known total.
+    /// Seconds left at the pace over the last [`ETA_WINDOW`], while downloading with a known
+    /// total.
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schema(value_type = u64, required = false)]
     pub eta_s: Option<u64>,
@@ -274,23 +277,25 @@ fn changed(app: &str, title: &str, state: &str) {
     });
 }
 
-/// `provider`'s titles by `external_id`: library id and title. Only published entries resolve,
-/// so a report can't name a title it doesn't own.
-fn owned_by(provider: &str) -> HashMap<String, (String, String)> {
-    super::load_custom()
-        .into_iter()
-        .filter(|e| e.provider.as_deref() == Some(provider))
-        .filter_map(|e| {
-            let external = e.external_id.clone()?;
-            Some((external, (super::library_id_for(&e), e.title.clone())))
-        })
-        .collect()
+/// The titles of `provider` that `reports` name, by `external_id`: library id and title. Only
+/// published entries resolve, so a report can't name a title it doesn't own.
+fn owned_by(provider: &str, reports: &[DownloadReport]) -> HashMap<String, (String, String)> {
+    let named = |id: &&str| reports.iter().any(|r| r.external_id == *id);
+    super::map_provider_rows(provider, |e| {
+        let external = e.external_id.as_deref().filter(named)?;
+        Some((
+            external.to_owned(),
+            (super::library_id_for(e), e.title.clone()),
+        ))
+    })
+    .into_iter()
+    .collect()
 }
 
 /// Apply `provider`'s report. Returns how many rows matched one of its titles; the rest are
 /// dropped. Rows it leaves out age toward [`SILENCE`].
 pub fn report(provider: &str, reports: Vec<DownloadReport>) -> usize {
-    let owned = owned_by(provider);
+    let owned = owned_by(provider, &reports);
     let now = Instant::now();
     let stamp = now_rfc3339();
     let mut events = Vec::new();
@@ -469,18 +474,39 @@ pub enum Waited {
 }
 
 impl Waited {
-    /// The sentence the player gets for a launch that didn't happen; `None` for `Done` and
+    /// The refusal the player gets for a launch that didn't happen; `None` for `Done` and
     /// `Gone`, which need none.
-    pub fn sentence(&self, title: &str) -> Option<String> {
-        Some(match self {
+    pub fn outcome(&self, title: &str) -> Option<punktfunk_core::quic::LaunchOutcome> {
+        let (id, text) = match self {
             Self::Done | Self::Gone => return None,
-            Self::Failed(Some(why)) => format!("{title} didn't download — {why}"),
-            Self::Failed(None) => format!("{title} didn't download."),
-            Self::Cancelled => format!("{title}'s download was cancelled."),
-            Self::Paused => format!("{title}'s download was paused. Start it again to resume."),
-            Self::Stalled => {
-                format!("{title} stopped downloading. Start it again to try once more.")
-            }
+            Self::Failed(Some(why)) => (
+                "launch_download_failed_reason",
+                format!("{title} didn't download — {why}"),
+            ),
+            Self::Failed(None) => (
+                "launch_download_failed",
+                format!("{title} didn't download."),
+            ),
+            Self::Cancelled => (
+                "launch_download_cancelled",
+                format!("{title}'s download was canceled."),
+            ),
+            Self::Paused => (
+                "launch_download_paused",
+                format!("{title}'s download was paused. Start it again to resume."),
+            ),
+            Self::Stalled => (
+                "launch_download_stalled",
+                format!("{title} stopped downloading. Start it again to try once more."),
+            ),
+        };
+        let outcome = punktfunk_core::quic::LaunchOutcome::new(
+            punktfunk_core::quic::LaunchOutcomeKind::Refused,
+            &text,
+        );
+        Some(match self {
+            Self::Failed(Some(why)) => outcome.worded(id, &[("title", title), ("reason", why)]),
+            _ => outcome.worded(id, &[("title", title)]),
         })
     }
 }
@@ -593,7 +619,10 @@ pub fn call(provider: &str, app: &str, external_id: &str, action: Action) -> Res
             .send(body.to_string())
             .map_err(|e| Refusal::Unreachable(e.to_string()))?;
         let status = res.status().as_u16();
-        (status, res.body_mut().read_to_string().unwrap_or_default())
+        let text = pf_update_check::feed::read_capped(&mut res, 10 * 1024 * 1024)
+            .map(|b| String::from_utf8_lossy(&b).into_owned())
+            .unwrap_or_default();
+        (status, text)
     };
     match status {
         200..=299 => Ok(()),
@@ -612,9 +641,10 @@ pub fn call(provider: &str, app: &str, external_id: &str, action: Action) -> Res
 }
 
 /// Fill each entry's `free_bytes` from its `target`, which must lie under one of its plugin's
-/// write grants; a target outside them is dropped. One grant read and one stat per target.
+/// write grants, read where the plugin lives (`manifest::home_of`); a target outside them is
+/// dropped. One grant read and one stat per target. A target in a network grant keeps no free
+/// space: this host never reads a share as itself.
 pub fn fill_free<'a>(games: impl IntoIterator<Item = &'a mut GameEntry>) {
-    let mut access = None;
     // (provider, target) → free bytes when granted, `None` when not.
     let mut seen: HashMap<(String, String), Option<Option<u64>>> = HashMap::new();
     for g in games {
@@ -629,58 +659,21 @@ pub fn fill_free<'a>(games: impl IntoIterator<Item = &'a mut GameEntry>) {
         let answer = seen
             .entry((provider.clone(), target.clone()))
             .or_insert_with(|| {
-                let access = access.get_or_insert_with(|| {
-                    crate::plugins::access::AccessStore::open(pf_paths::seat::library_dir())
-                });
-                (!provider.is_empty() && access.may_write(&provider, Path::new(&target)))
-                    .then(|| free_bytes(Path::new(&target)))
+                let home = crate::plugins::manifest::home_of(&provider);
+                let access = crate::plugins::access::AccessStore::open(home);
+                let network = access.net_grant_for(&provider, &target, true).is_some();
+                (!provider.is_empty() && access.may_write(&provider, Path::new(&target))).then(
+                    || match network {
+                        true => None,
+                        false => crate::hostsys::files::free_bytes(Path::new(&target)),
+                    },
+                )
             });
         match answer {
             Some(free) => install.free_bytes = *free,
             None => install.target = None,
         }
     }
-}
-
-#[cfg(unix)]
-fn free_bytes(path: &Path) -> Option<u64> {
-    use std::os::unix::ffi::OsStrExt;
-    let c = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
-    let mut s = std::mem::MaybeUninit::<libc::statvfs>::uninit();
-    // SAFETY: `c` is a NUL-terminated path that outlives the call, and `s` is writable storage
-    // for one `statvfs`, which the call fills completely when it returns 0.
-    if unsafe { libc::statvfs(c.as_ptr(), s.as_mut_ptr()) } != 0 {
-        return None;
-    }
-    // SAFETY: the call returned 0, so it initialised `s`.
-    let s = unsafe { s.assume_init() };
-    // The field widths differ by platform: a cast one needs is a no-op on another.
-    #[allow(clippy::unnecessary_cast)]
-    Some((s.f_bavail as u64).saturating_mul(s.f_frsize as u64))
-}
-
-#[cfg(windows)]
-fn free_bytes(path: &Path) -> Option<u64> {
-    use windows::core::HSTRING;
-    use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
-    let mut free: u64 = 0;
-    // SAFETY: `HSTRING` is a valid path that outlives the call; `free` is a live local.
-    // The API retains neither.
-    unsafe {
-        GetDiskFreeSpaceExW(
-            &HSTRING::from(path.as_os_str()),
-            Some(&mut free),
-            None,
-            None,
-        )
-    }
-    .ok()?;
-    Some(free)
-}
-
-#[cfg(not(any(unix, windows)))]
-fn free_bytes(_path: &Path) -> Option<u64> {
-    None
 }
 
 #[cfg(test)]
@@ -744,15 +737,24 @@ mod tests {
 
     #[test]
     fn the_player_hears_why_a_launch_did_not_happen() {
-        assert_eq!(Waited::Done.sentence("Quail"), None);
-        assert_eq!(Waited::Gone.sentence("Quail"), None);
+        assert_eq!(Waited::Done.outcome("Quail"), None);
+        assert_eq!(Waited::Gone.outcome("Quail"), None);
+        let failed = Waited::Failed(Some("the server is down".into()))
+            .outcome("Quail")
+            .unwrap();
+        assert_eq!(failed.message, "Quail didn't download — the server is down");
+        assert_eq!(failed.message_id, "launch_download_failed_reason");
         assert_eq!(
-            Waited::Failed(Some("the server is down".into())).sentence("Quail"),
-            Some("Quail didn't download — the server is down".into())
+            failed.message_params,
+            [
+                ("title".to_string(), "Quail".to_string()),
+                ("reason".to_string(), "the server is down".to_string())
+            ]
         );
         assert!(Waited::Stalled
-            .sentence("Quail")
+            .outcome("Quail")
             .unwrap()
+            .message
             .starts_with("Quail stopped"));
     }
 

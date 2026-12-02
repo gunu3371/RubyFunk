@@ -10,7 +10,8 @@ import { isError } from "h3";
 import { mgmtFetch } from "./forward";
 import { consoleOriginPort, pluginOriginPort } from "./pluginOrigin";
 
-/** A plugin id — its `definePlugin` name; the same shape the host validates. */
+/** A plugin id — its `definePlugin` name. The host's `valid_id` (plugin_host/plugins/manifest.rs)
+ * also takes a leading digit, and caps the length at 64. */
 export const PLUGIN_ID_RE = /^[a-z][a-z0-9-]*$/;
 
 /**
@@ -124,38 +125,57 @@ interface PluginRequest {
 	redirect?: RequestRedirect;
 }
 
+/** Where a person's call finds a plugin's credential: their own seat host (personPlugins.ts). */
+export type CredentialSource = (opts: {
+	bustCache: boolean;
+}) => Promise<UiCredential | null>;
+
+/** A person's way to a plugin: the credential their seat host gives them, and that host's
+ * relay, on their session, for a plugin with no listener (personPlugins.ts). */
+export interface PersonReach {
+	credential: CredentialSource;
+	relay: (path: string, init: RequestInit) => Promise<Response>;
+}
+
 /**
  * The only dial to a plugin's UI server: `pathAndQuery` on 127.0.0.1 with its secret, or through
- * the host's relay for a plugin with no listener.
+ * the host's relay for a plugin with no listener. With `person`, the credential and the relay are
+ * their seat host's, on their session; the box's relay, which takes the admin token, is never used.
  *
  * A 401 means the secret rotated inside the cache window, so it retries once with a fresh
  * credential, and keeps the first answer when the retry finds no plugin. A throw (the port died)
  * busts the credential. `null` means unreachable. Callers read `body` before calling: a retry must
- * not resend an emptied stream.
+ * not resend an emptied stream. A redirect comes back as the answer, never followed: through the
+ * host's relay it would replay the request to the management API with the admin token.
  */
 export async function callPlugin(
 	id: string,
 	pathAndQuery: string,
-	{ headers = {}, body, ...init }: PluginRequest,
+	{ headers = {}, body, redirect = "manual", ...init }: PluginRequest,
+	person?: PersonReach,
 ): Promise<Response | null> {
 	const attempt = async (bustCache: boolean): Promise<Response | null> => {
 		// `null` also covers a port we refuse to dial (see isDialablePort).
-		const cred = await fetchUiCredential(id, { bustCache });
+		const cred = person
+			? await person.credential({ bustCache })
+			: await fetchUiCredential(id, { bustCache });
 		if (!cred) return null;
-		const sent = { ...init, body: body as BodyInit | undefined };
+		const sent = { ...init, redirect, body: body as BodyInit | undefined };
 		try {
 			if (viaHost(cred)) {
-				return await mgmtFetch(hostRelayPath(id, pathAndQuery), {
-					...sent,
-					headers,
-				});
+				const path = hostRelayPath(id, pathAndQuery);
+				return person
+					? await person.relay(path, { ...sent, headers })
+					: await mgmtFetch(path, { ...sent, headers });
 			}
 			return await fetch(`http://127.0.0.1:${cred.port}${pathAndQuery}`, {
 				...sent,
 				headers: { ...headers, authorization: `Bearer ${cred.secret}` },
 			});
 		} catch {
-			bustCredential(id);
+			// A person's dead port stays cached until the TTL in personPlugins.ts ends; the
+			// operator's credential is dropped.
+			if (!person) bustCredential(id);
 			return null;
 		}
 	};

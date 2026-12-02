@@ -61,7 +61,7 @@ async fn a_tunnelled_request_is_the_lan_peer_it_came_from() {
     let via = |head: Head| {
         let app = app.clone();
         async move {
-            dispatch(&app, lan, plane, None, head, Vec::new())
+            dispatch(&app, lan, plane, None, Relay::Direct, head, Vec::new())
                 .await
                 .status()
         }
@@ -87,8 +87,13 @@ async fn a_tunnelled_request_is_the_lan_peer_it_came_from() {
         "the position-authenticated lane is refused by the tunnel itself"
     );
     assert_eq!(
-        via(head("PUT", "/api/v1/clients", &admin)).await,
+        via(head("TRACE", "/api/v1/clients", &admin)).await,
         StatusCode::METHOD_NOT_ALLOWED
+    );
+    assert_eq!(
+        via(head("PUT", "/api/v1/library/hidden/steam:70", &admin)).await,
+        StatusCode::UNAUTHORIZED,
+        "PUT reaches the router, whose auth judges it as it judges HTTPS"
     );
     assert_eq!(
         via(head("DELETE", "/api/v1/clients", &admin)).await,
@@ -103,7 +108,8 @@ async fn a_tunnelled_request_is_the_lan_peer_it_came_from() {
 }
 
 /// A device token earned through the tunnel buys the paired-device lane through the tunnel, and
-/// no more — the roster that names every other device stays admin.
+/// no more — the roster that names every other device stays admin. The door's word on loopback
+/// buys nothing on it, through the tunnel or over HTTPS from the LAN.
 #[tokio::test]
 async fn a_tunnelled_device_token_reads_the_library_and_no_more() {
     use crate::webtransport::mgmt::{dispatch, Head};
@@ -129,7 +135,7 @@ async fn a_tunnelled_device_token_reads_the_library_and_no_more() {
             h,
         };
         async move {
-            let res = dispatch(&app, lan, plane, None, head, body).await;
+            let res = dispatch(&app, lan, plane, None, Relay::Direct, head, body).await;
             let status = res.status();
             let bytes = res.into_body().collect().await.unwrap().to_bytes();
             let json = serde_json::from_slice::<serde_json::Value>(&bytes)
@@ -187,8 +193,32 @@ async fn a_tunnelled_device_token_reads_the_library_and_no_more() {
         StatusCode::OK,
         "a device token must not reach the admin lane"
     );
-    let (status, _) = call("GET", "/api/v1/clients", bearer, vec![]).await;
+    let (status, _) = call("GET", "/api/v1/clients", bearer.clone(), vec![]).await;
     assert_ne!(status, StatusCode::OK);
+
+    let mut said = bearer;
+    for (name, value) in [
+        ("content-type", "application/json"),
+        (auth::VOUCH_HEADER, fp.as_str()),
+        (auth::LOOPBACK_HEADER, "1"),
+    ] {
+        said.push((name.to_string(), value.to_string()));
+    }
+    let launch = serde_json::json!({ "app_id": "custom:no-such-desk-title" });
+    let bytes = launch.to_string().into_bytes();
+    let (status, body) = call("POST", "/api/v1/game/launch", said.clone(), bytes).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "through the tunnel");
+    assert_eq!(body["code"], "local_not_this_device");
+    let mut req = json_req(Method::POST, "/api/v1/game/launch", launch);
+    req.extensions_mut().insert(PeerAddr(lan));
+    for (name, value) in &said {
+        let name = axum::http::HeaderName::from_bytes(name.as_bytes()).unwrap();
+        let value = axum::http::HeaderValue::from_str(value).unwrap();
+        req.headers_mut().insert(name, value);
+    }
+    let (status, body) = send(&app, req).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "over HTTPS");
+    assert_eq!(body["code"], "local_not_this_device");
 }
 
 /// A native management connection's proven certificate is the HTTPS client certificate: a
@@ -213,7 +243,7 @@ async fn a_paired_certificate_on_a_native_tunnel_reads_the_library() {
             h: vec![],
         };
         async move {
-            dispatch(&app, lan, plane, cert, head, Vec::new())
+            dispatch(&app, lan, plane, cert, Relay::Direct, head, Vec::new())
                 .await
                 .status()
         }
@@ -227,6 +257,58 @@ async fn a_paired_certificate_on_a_native_tunnel_reads_the_library() {
         StatusCode::OK,
         "a paired device never reaches the admin lane"
     );
+}
+
+/// A tunnelled call is from this machine only when its QUIC peer is and no page server relayed
+/// the session: a paired device with the launch grant on a LAN tunnel or a relayed one is not
+/// this device, and a direct loopback tunnel passes the gate to the route's own answer.
+#[allow(clippy::await_holding_lock)]
+#[tokio::test]
+async fn a_tunnelled_launch_is_this_device_only_from_loopback() {
+    use crate::webtransport::mgmt::{dispatch, Head};
+    use punktfunk_core::quic::GRANT_LAUNCH;
+    let _dir = ConfigDirOverride::new();
+    let path = crate::test_support::scratch().join("pf-mgmt-desk-tunnel.json");
+    let np =
+        Arc::new(crate::native_pairing::NativePairing::load_with(Some(path), None, false).unwrap());
+    let fp = "ab".repeat(32);
+    let access = crate::native_pairing::Access {
+        grants: GRANT_LAUNCH,
+        expires_unix: None,
+        until_disconnect: false,
+    };
+    np.add_with_access("Phone", &fp, Some(access)).unwrap();
+    let app = test_app_native(test_state(), np);
+    let plane: std::net::SocketAddr = "0.0.0.0:9777".parse().unwrap();
+    let launch = |peer: &str, relay: Relay| {
+        let app = app.clone();
+        let peer: std::net::SocketAddr = peer.parse().unwrap();
+        let head = Head {
+            m: "POST".into(),
+            p: "/api/v1/game/launch".into(),
+            h: vec![("content-type".into(), "application/json".into())],
+        };
+        let body = br#"{"app_id":"custom:no-such-desk-title"}"#.to_vec();
+        let cert = Some(fp.clone());
+        async move {
+            let res = dispatch(&app, peer, plane, cert, relay, head, body).await;
+            let status = res.status();
+            let bytes = res.into_body().collect().await.unwrap().to_bytes();
+            let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap_or_default();
+            (status, json["code"].as_str().unwrap_or("").to_string())
+        }
+    };
+    let refused = (StatusCode::FORBIDDEN, "local_not_this_device".to_string());
+    assert_eq!(launch("192.168.5.80:40100", Relay::Direct).await, refused);
+    let here = "127.0.0.1:40100";
+    assert_eq!(
+        launch(here, Relay::Direct).await,
+        (StatusCode::NOT_FOUND, "local_no_such_game".into())
+    );
+    let browser = Relay::For("192.168.5.80".parse().unwrap());
+    for relay in [browser, Relay::Unnamed] {
+        assert_eq!(launch(here, relay).await, refused, "{relay:?}");
+    }
 }
 
 /// The browser's whole route into the management API: challenge, sign, exchange, then use the
@@ -457,9 +539,9 @@ async fn a_preflight_is_answered_and_never_allows_credentials() {
         .is_none());
 }
 
-/// `/local/summary` is admitted by network position alone, so the same-origin policy was the
-/// only thing keeping a page off it. A host that serves browsers must still not stamp it: a
-/// page on a machine that trusts the host certificate reaches loopback like anything else.
+/// `/local/summary` is admitted from loopback on the tray token, which a standard local account
+/// may read. A host that serves browsers must still not stamp it: a page on a machine that
+/// trusts the host certificate reaches loopback like anything else.
 #[tokio::test]
 async fn the_loopback_lane_is_never_readable_cross_origin() {
     use axum::http::header;
@@ -511,7 +593,7 @@ async fn a_host_with_no_browser_plane_stamps_nothing() {
         .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
         .is_none());
 
-    // And the preflight is not answered either — `require_auth` refuses it, as it did before.
+    // And the preflight is not answered either — `require_auth` refuses it.
     let preflight = axum::http::Request::builder()
         .method("OPTIONS")
         .uri("/api/v1/library")

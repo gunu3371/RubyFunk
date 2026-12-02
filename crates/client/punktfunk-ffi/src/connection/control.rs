@@ -6,8 +6,8 @@
 use crate::*;
 
 /// Compositor the host resolved (`PUNKTFUNK_COMPOSITOR_*`; Welcome echo of
-/// [`punktfunk_connect_ex`]). `AUTO` = a host that didn't say. Gamescope PipeWire
-/// capture carries no cursor — default to a client-side cursor there.
+/// [`punktfunk_connect_ex`]). `AUTO` = a host that didn't say. Stock gamescope's
+/// PipeWire node carries no cursor, so the host composites one in.
 ///
 /// # Safety
 /// `c` is a valid connection handle; `compositor` is writable (NULL is skipped).
@@ -64,7 +64,8 @@ pub unsafe extern "C" fn punktfunk_connection_clock_offset_now_ns(
 }
 
 /// Request a live mode switch. On accept, the first new-mode AU is an IDR with
-/// in-band parameter sets — rebuild the decoder from it.
+/// in-band parameter sets — rebuild the decoder from it. At the live size the host keeps the
+/// view it scales to, so a rate change alone leaves its scale in place.
 ///
 /// # Safety
 /// `c` is a valid connection handle.
@@ -81,7 +82,66 @@ pub unsafe extern "C" fn punktfunk_connection_request_mode(
             width,
             height,
             refresh_hz,
+            refresh_mhz: 0,
         }))
+    })
+}
+
+/// [`punktfunk_connection_request_mode`] with the size this caller shows the picture at, when
+/// smaller than the mode: the host scales the picture to it before encoding. `0` on either
+/// view axis names none: the mode is encoded as it is, which is how a caller back at 1x
+/// clears the view.
+///
+/// # Safety
+/// `c` is a valid connection handle.
+#[cfg(feature = "quic")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn punktfunk_connection_request_mode_view(
+    c: *const PunktfunkConnection,
+    width: u32,
+    height: u32,
+    refresh_hz: u32,
+    view_width: u32,
+    view_height: u32,
+) -> PunktfunkStatus {
+    with_conn!(c => {
+        let mode = punktfunk_core::config::Mode {
+            width,
+            height,
+            refresh_hz,
+            refresh_mhz: 0,
+        };
+        let view = (view_width > 0 && view_height > 0).then_some((view_width, view_height));
+        status_of(c.inner.request_mode_view(mode, view))
+    })
+}
+
+/// A mode switch at an exact rate: `refresh_mhz` is the rate in millihertz, `59940` for
+/// 59.94 Hz, and the whole rate is its rounding. `keep_view` leaves the host's view in place
+/// as [`punktfunk_connection_request_mode`] does, and the view arguments are not read; without
+/// it they are [`punktfunk_connection_request_mode_view`]'s. A host that takes no fraction
+/// switches to the whole rate; [`punktfunk_connection_refresh_mhz`] reads which.
+///
+/// # Safety
+/// `c` is a valid connection handle.
+#[cfg(feature = "quic")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn punktfunk_connection_request_mode_exact(
+    c: *const PunktfunkConnection,
+    width: u32,
+    height: u32,
+    refresh_mhz: u32,
+    keep_view: bool,
+    view_width: u32,
+    view_height: u32,
+) -> PunktfunkStatus {
+    with_conn!(c => {
+        let mode = punktfunk_core::config::Mode::exact(width, height, refresh_mhz);
+        if keep_view {
+            return status_of(c.inner.request_mode(mode));
+        }
+        let view = (view_width > 0 && view_height > 0).then_some((view_width, view_height));
+        status_of(c.inner.request_mode_view(mode, view))
     })
 }
 
@@ -302,7 +362,8 @@ pub struct PunktfunkHudFacts {
     pub struct_size: u32,
     /// The displayed stamps are true on-glass instants.
     pub on_glass: bool,
-    /// Take the measured OS present floor off end-to-end and display (iOS, tvOS).
+    /// Take the measured OS present floor off end-to-end and display (the Apple clients set
+    /// it on every OS but macOS).
     pub shave_os_floor: bool,
     /// Decoded audio queued ahead of the speaker, ms, for an embedder that plays audio itself.
     /// `0` keeps the core's reading.
@@ -575,7 +636,7 @@ pub struct PunktfunkProbeResult {
 }
 
 /// Start a bandwidth speed test: host bursts filler at `target_kbps` goodput for
-/// `duration_ms` (clamped ≤ 10 Gbps / ≤ 5 s), briefly pausing video. Non-blocking —
+/// `duration_ms` (clamped ≤ 10 Gbps / ≤ 5 s) beside the video. Non-blocking —
 /// poll [`punktfunk_connection_probe_result`] until `done` is 1. Starting a probe
 /// resets any prior measurement.
 ///
@@ -672,9 +733,9 @@ pub struct PunktfunkHealthReport {
 }
 
 /// Run the network check over this connection and write its report into `*out`. Blocking
-/// for ten to twenty seconds — call it off the main thread. The connection should have been
-/// dialled for probes only (`delivery_flags` `2`). Errors: `Unsupported` when the host
-/// declined, `Timeout` when a round never reported.
+/// for several seconds, longer on a lossy link — call it off the main thread. The connection
+/// should have been dialled for probes only (`delivery_flags` `2`). Errors: `Unsupported`
+/// when the host declined, `Timeout` when a round never reported.
 ///
 /// # Safety
 /// `c` is a valid connection handle; `out` is writable for one `PunktfunkHealthReport`

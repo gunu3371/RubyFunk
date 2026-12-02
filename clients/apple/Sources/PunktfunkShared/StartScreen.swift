@@ -1,7 +1,8 @@
 // Where a bare launch opens: the host list, the default host's library, or its stream.
 //
-// The Swift half of the cross-client start-screen policy — `crates/client/pf-client-core/src/start.rs`
-// is the other, and `clients/shared/start-screen-vectors.json` holds them to the same answers.
+// The Swift half of the cross-client start-screen policy. The others are
+// `crates/client/pf-client-core/src/start.rs` and Android's `StartScreen.kt`;
+// `clients/shared/start-screen-vectors.json` holds all three to the same answers.
 // Lives in the dependency-free shared module because a widget or an App Intent that wants to
 // act on "your host" needs the same resolution the app boots with.
 
@@ -24,9 +25,9 @@ public enum StartIn: String, CaseIterable, Sendable {
     /// Settings-row label. The value line names the resolved host beside it.
     public var label: String {
         switch self {
-        case .hosts: return "Host list"
-        case .library: return "Library"
-        case .stream: return "Stream"
+        case .hosts: return String(localized: L10n.playerStartInHosts)
+        case .library: return String(localized: L10n.playerStartInLibrary)
+        case .stream: return String(localized: L10n.playerStartInStream)
         }
     }
 }
@@ -39,7 +40,8 @@ public enum StartScreen: Equatable, Sendable {
     /// and nothing retries.
     case stream(StoredHost)
 
-    /// Where a resolved default came from, for the one log line a launch prints.
+    /// Where a resolved default came from. No Swift caller reads it: it is here so the shared
+    /// start-screen vectors can hold the three resolvers to the same answer.
     public enum Source: String, Sendable {
         case explicit
         case derived
@@ -86,8 +88,8 @@ public enum StartScreen: Equatable, Sendable {
     }
 
     /// The saved-host store as the app last wrote it, in store order. For the readers that hold
-    /// no `HostStore` — the settings footer, an App Intent, the widget. Store order, not recency:
-    /// the derived rule counts paired records rather than picking a recent one.
+    /// no `HostStore`, such as the settings footer. Store order, not recency: the derived rule
+    /// counts paired records rather than picking a recent one.
     public static func savedHosts() -> [StoredHost] {
         StoredHost.loadAll(recentFirst: false)
     }

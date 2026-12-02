@@ -8,9 +8,9 @@
 //! stays an ordinary `async fn`: a `dyn`-compatible trait would box a future on `closed()`, which
 //! is on the per-session path. Datagrams carry a kind on both.
 //!
-//! Most of this delegates rather than branches: WebTransport *is* QUIC, and `wtransport` hands
-//! out the `quinn::Connection` underneath, so path and lifecycle questions have one answer for
-//! both. Only the two genuinely carrier-shaped questions branch.
+//! Path questions and `close` delegate rather than branch: WebTransport *is* QUIC, and
+//! `wtransport` hands out the `quinn::Connection` underneath ([`SessionLink::quic`]), so they
+//! have one answer for both.
 
 use punktfunk_core::quic::v2::clock::SessionClock;
 use std::net::{IpAddr, SocketAddr};
@@ -260,6 +260,15 @@ impl SessionLink {
         }
     }
 
+    /// Free bytes in the outgoing datagram buffer, which evicts its oldest datagram once
+    /// full. `None` on the browser plane, which does not say.
+    pub(crate) fn datagram_space(&self) -> Option<usize> {
+        match self {
+            SessionLink::QuicV2(c, _) => Some(c.datagram_send_buffer_space()),
+            SessionLink::Web(..) => None,
+        }
+    }
+
     pub(crate) fn remote_address(&self) -> SocketAddr {
         self.quic().remote_address()
     }
@@ -296,10 +305,15 @@ impl SessionLink {
     /// Close with a typed code and its reason. A browser is never shown a close reason, so it
     /// gets the same code and text on a stream first.
     pub(crate) async fn refuse(&self, code: u32, reason: &str) {
+        self.refuse_said(code, &super::Said::new("", reason)).await;
+    }
+
+    /// [`Self::refuse`] with words a browser also reads by their message id.
+    pub(crate) async fn refuse_said(&self, code: u32, said: &super::Said) {
         if let SessionLink::Web(c, ..) = self {
-            crate::webtransport::refuse(c, code, reason).await;
+            crate::webtransport::refuse(c, said.refused(code)).await;
         }
-        self.close(code, reason.as_bytes());
+        self.close(code, said.text.as_bytes());
     }
 
     /// Resolves when the peer is gone.

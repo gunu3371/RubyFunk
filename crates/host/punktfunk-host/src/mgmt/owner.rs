@@ -1,11 +1,12 @@
 //! The door's rule for who answers a request. The door opens no device, encodes nothing and
 //! runs no plugin: it pairs, places and keeps the box's files. Everything else is a host that
 //! streams. So the door answers only what [`DOOR`] names and passes every other admin call to
-//! the owner's host; a device's call about its own play goes to the seat it plays on, as that
-//! device. `mgmt::tests::routes` holds the table against the API document.
+//! the owner's host; a device's call about its own play goes, as that device, to the host
+//! [`DEVICE`] names. `mgmt::tests::routes` holds the tables against the API document.
 
-use super::auth::{AuthLane, PairedDevice};
+use super::auth::{AuthLane, Loopback, PairedDevice};
 use super::shared::*;
+use crate::seats::{Caller, Turn};
 use axum::body::Body;
 use axum::extract::Request;
 use axum::http::{header, Method};
@@ -27,6 +28,8 @@ pub(crate) const DOOR: &[(&str, &str)] = &[
     ("*", "health"),
     ("*", "webtransport"),
     ("*", "auth/device/*"),
+    // A person's session is their seat host's: the door opens and checks none.
+    ("*", "auth/person/*"),
     ("*", "local/summary"),
     // The door merges these with the owner's host's.
     ("GET", "host"),
@@ -52,14 +55,41 @@ pub(crate) const DOOR: &[(&str, &str)] = &[
     // The box's library copy, which every client reads; its writes are the owner's.
     ("GET", "library"),
     ("GET", "library/page"),
+    ("GET", "library/changes"),
     ("GET", "library/art/*"),
 ];
 
-/// Routes a device may call about its own play, which go to the seat it plays on.
-const DEVICE: &[(&str, &str)] = &[
-    ("POST", "game/end"),
-    ("POST", "library/install/*"),
-    ("DELETE", "library/install/*"),
+/// Which host answers a device's call about its own play.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Side {
+    /// The seat it plays on.
+    Seat,
+    /// The owner's host, which runs the plugins.
+    Owner,
+    /// The owner's host for a call from this machine: the box's own screen plays there.
+    /// [`Side::Seat`] for any other call.
+    Desk,
+}
+
+/// Routes a device may call about its own play, and the host each goes to as that device: its
+/// game, its screen and the compositors on its seat; its installs on the owner's host, whose
+/// plugins download into the box's shared game files, a person's routes there too, which write
+/// the library, and a launch on the box's own screen, which that host plays.
+/// `mgmt::tests::routes` holds every other device route to the door.
+pub(crate) const DEVICE: &[(&str, &str, Side)] = &[
+    ("POST", "game/end", Side::Desk),
+    ("POST", "game/launch", Side::Owner),
+    ("POST", "library/install/*", Side::Owner),
+    ("DELETE", "library/install/*", Side::Owner),
+    ("PUT", "library/hidden/*", Side::Owner),
+    ("PUT", "library/overrides/games/*", Side::Owner),
+    ("PUT", "library/overrides/sources/*", Side::Owner),
+    ("PUT", "library/scanners/*", Side::Owner),
+    ("PUT", "session/settings", Side::Owner),
+    ("DELETE", "session/settings", Side::Owner),
+    ("GET", "display/targets", Side::Seat),
+    ("PUT", "display/clients/*", Side::Seat),
+    ("GET", "compositors", Side::Seat),
 ];
 
 /// Answers that never end: a tail the console keeps open.
@@ -104,9 +134,15 @@ pub(crate) fn classify(method: &Method, rest: &str) -> Verdict {
     }
 }
 
-/// Whether a device's call to `method` `rest` is about its own play.
-fn device_route(method: &Method, rest: &str) -> bool {
-    !has_dot_segment(rest) && listed(DEVICE, method, rest)
+/// The host a device's call to `method` `rest` goes to, when it is about its own play.
+pub(crate) fn device_route(method: &Method, rest: &str) -> Option<Side> {
+    if has_dot_segment(rest) {
+        return None;
+    }
+    DEVICE
+        .iter()
+        .find(|(m, t, _)| *m == method.as_str() && template_matches(t, rest))
+        .map(|(_, _, side)| *side)
 }
 
 /// Whether `rest` is a tail, to hand over as it arrives.
@@ -115,7 +151,7 @@ pub(crate) fn tail(rest: &str) -> bool {
 }
 
 /// Which seat host a call goes to.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Target {
     Owner,
     Seat(String),
@@ -131,6 +167,10 @@ pub(crate) struct Forwarded {
     pub body: Vec<u8>,
     /// The device the door vouches for: the seat host answers as it would that device.
     pub device: Option<String>,
+    /// The profile the door found `device` is the person of ([`super::person`]).
+    pub person: Option<String>,
+    /// `device` called the door from this machine: the door's own [`Loopback`] for that call.
+    pub local: bool,
     /// Hand the body over as it arrives.
     pub stream: bool,
     /// Start a stopped seat; a check that must not wake anyone passes `false`.
@@ -146,9 +186,38 @@ impl Forwarded {
             content_type: None,
             body: Vec::new(),
             device: None,
+            person: None,
+            local: false,
             stream: false,
             start: false,
         }
+    }
+
+    /// The request a seat host gets for this call at `uri`: `authorization`, the body's type, and
+    /// the door's word on the device, its call from this machine and its person. Built from
+    /// these fields alone, so no header of the caller's own passes.
+    pub(crate) fn request(
+        self,
+        uri: String,
+        authorization: &str,
+    ) -> axum::http::Result<axum::http::Request<Vec<u8>>> {
+        let mut req = axum::http::Request::builder()
+            .method(self.method.as_str())
+            .uri(uri)
+            .header(header::AUTHORIZATION, authorization);
+        if let Some(ct) = &self.content_type {
+            req = req.header(header::CONTENT_TYPE, ct);
+        }
+        if let Some(fp) = &self.device {
+            req = req.header(super::auth::VOUCH_HEADER, fp);
+            if self.local {
+                req = req.header(super::auth::LOOPBACK_HEADER, "1");
+            }
+        }
+        if let Some(id) = &self.person {
+            req = req.header(super::person::VOUCH_HEADER, id);
+        }
+        req.body(self.body)
     }
 }
 
@@ -169,15 +238,21 @@ pub(crate) enum Answer {
 pub(crate) trait Seats: Send + Sync {
     /// Blocking.
     fn snapshot(&self) -> Arc<crate::seats::Snapshot>;
-    /// Blocking.
-    fn call(&self, target: &Target, call: Forwarded) -> Answer;
+    /// `call` on `target`, on a turn for that host ([`call_seat`]). Blocking.
+    fn call(&self, target: &Target, call: Forwarded, turn: &Turn) -> Answer;
     /// The ledger, with no seat host asked. Blocking.
     fn ledger(&self) -> crate::seats::Snapshot;
+    /// [`Self::ledger`], shared by a burst of calls ([`crate::seats::recent_ledger`]). Blocking.
+    fn recent_ledger(&self) -> Arc<crate::seats::Snapshot> {
+        Arc::new(self.ledger())
+    }
     /// One request to the seat supervisor. Blocking.
     fn ask(
         &self,
         command: pf_seats::ipc::Command,
     ) -> Result<pf_seats::ipc::CommandResult, pf_seats::ipc::ApiError>;
+    /// The seat the door sent `fp` to, while it holds the device there.
+    fn sent_to(&self, fp: &str) -> Option<String>;
 }
 
 /// The live seats, through the supervisor and each seat host's loopback API.
@@ -192,6 +267,10 @@ impl Seats for LiveSeats {
         crate::seats::ledger()
     }
 
+    fn recent_ledger(&self) -> Arc<crate::seats::Snapshot> {
+        crate::seats::recent_ledger()
+    }
+
     fn ask(
         &self,
         command: pf_seats::ipc::Command,
@@ -199,8 +278,12 @@ impl Seats for LiveSeats {
         crate::seats::call(command)
     }
 
-    fn call(&self, target: &Target, call: Forwarded) -> Answer {
-        let seats = crate::seats::snapshot();
+    fn sent_to(&self, fp: &str) -> Option<String> {
+        crate::seats::sent::sent_to(fp).map(|sent| sent.seat)
+    }
+
+    fn call(&self, target: &Target, call: Forwarded, turn: &Turn) -> Answer {
+        let seats = crate::seats::recent_ledger();
         let row = match row(&seats, target) {
             Ok(row) => row,
             Err(answer) => return answer,
@@ -212,7 +295,58 @@ impl Seats for LiveSeats {
             super::profiles::start_seat(row.id.as_str());
             return Answer::Starting;
         }
-        crate::seats::forward(row, call).unwrap_or(Answer::Down)
+        let limit = crate::ctl::client::RAW_BODY_LIMIT;
+        crate::seats::forward_in(row, call, turn, limit).unwrap_or(Answer::Down)
+    }
+}
+
+/// `call` on `target` for `caller`, off the async workers, once a turn for that host comes:
+/// [`Answer::Down`] when none does. The blocking call owns the turn.
+pub(crate) async fn call_seat(
+    seats: Arc<dyn Seats>,
+    target: Target,
+    caller: Caller,
+    call: Forwarded,
+) -> Answer {
+    let Some(turn) = crate::seats::turn(target.clone(), caller).await else {
+        return Answer::Down;
+    };
+    tokio::task::spawn_blocking(move || seats.call(&target, call, &turn))
+        .await
+        .unwrap_or(Answer::Down)
+}
+
+impl Caller {
+    /// Who a request is from, as [`super::auth::require_auth`] stamped it. An open route's call
+    /// waits with the operator's: none of those reaches a seat host.
+    pub(crate) fn of(ext: &axum::http::Extensions) -> Caller {
+        let named = |name: Option<&String>| name.cloned().unwrap_or_default();
+        match ext.get::<AuthLane>() {
+            Some(AuthLane::Cert) => Caller::Device(named(ext.get::<PairedDevice>().map(|d| &d.0))),
+            Some(AuthLane::PersonVouched) => {
+                Caller::Person(named(ext.get::<super::person::Vouched>().map(|v| &v.0)))
+            }
+            Some(AuthLane::Person) => {
+                let of = ext.get::<super::person_session::PersonOf>();
+                Caller::Person(named(of.map(|of| &of.profile)))
+            }
+            Some(AuthLane::Plugin) => {
+                let id = ext.get::<super::auth::PluginIdentity>();
+                Caller::Plugin(named(id.map(|p| &p.0)))
+            }
+            Some(AuthLane::Admin | AuthLane::Public) | None => Caller::Admin,
+        }
+    }
+}
+
+impl<S: Send + Sync> axum::extract::FromRequestParts<S> for Caller {
+    type Rejection = std::convert::Infallible;
+
+    async fn from_request_parts(
+        parts: &mut axum::http::request::Parts,
+        _: &S,
+    ) -> Result<Self, Self::Rejection> {
+        Ok(Caller::of(&parts.extensions))
     }
 }
 
@@ -231,14 +365,12 @@ fn row<'a>(
 }
 
 impl MgmtState {
-    /// `call` on `target`, off the async workers. [`Answer::NoSeat`] off a door.
+    /// `call` on `target` for the operator ([`call_seat`]). [`Answer::NoSeat`] off a door.
     pub(crate) async fn seat_call(&self, target: Target, call: Forwarded) -> Answer {
         let Some(seats) = self.door.clone() else {
             return Answer::NoSeat;
         };
-        tokio::task::spawn_blocking(move || seats.call(&target, call))
-            .await
-            .unwrap_or(Answer::Down)
+        call_seat(seats, target, Caller::Admin, call).await
     }
 
     /// The owner's host's answer to a buffered `method` `target`. `start` as [`Forwarded::start`].
@@ -258,6 +390,8 @@ impl MgmtState {
                 content_type: json,
                 body: body.unwrap_or_default(),
                 device: None,
+                person: None,
+                local: false,
                 stream: false,
                 start,
             },
@@ -294,12 +428,14 @@ impl Answer {
             Answer::Stream(code, content_type, body) => {
                 with_type((status(code), body).into_response(), content_type)
             }
-            Answer::Starting => api_error(
+            Answer::Starting => api_error_coded(
                 StatusCode::SERVICE_UNAVAILABLE,
+                "seat_session_starting",
                 "That session is starting. Try again in a moment.",
             ),
-            Answer::Down | Answer::NoSeat => api_error(
+            Answer::Down | Answer::NoSeat => api_error_coded(
                 StatusCode::BAD_GATEWAY,
+                "seat_host_no_answer",
                 "That host didn't answer. Try again in a moment.",
             ),
         }
@@ -317,26 +453,37 @@ impl Answer {
 /// axum's default request limit: a policy, a hook list, a PIN, a plugin page's form.
 const BODY_LIMIT: usize = 2 * 1024 * 1024;
 
-/// The seat a device plays on: where its host lists it now, else its own profile's row. A
-/// person's own Linux account is only ever the first: a device reaches it by unlocking.
-fn device_seat(st: &MgmtState, seats: &crate::seats::Snapshot, fp: &str) -> Option<String> {
-    let seen = seats.occupants.iter().find(|(_, who)| {
-        who.iter()
-            .any(|o| crate::session_status::is_client(&o.client, fp))
-    });
-    if let Some((id, _)) = seen {
-        return Some(id.clone());
+/// The seat a device plays on: `sent`, the one the door sent it to, else its own profile's row
+/// in the `ledger` while it opens that profile with nothing asked. What a seat host lists never
+/// decides it: the player on a seat controls that host. A person's own Linux account is only
+/// ever the first: a device reaches it by unlocking.
+fn device_seat(
+    st: &MgmtState,
+    ledger: &crate::seats::Snapshot,
+    sent: Option<String>,
+    fp: &str,
+) -> Option<String> {
+    if sent.is_some() {
+        return sent;
     }
-    let profile = st.app.profiles.get()?.resolve(Some(fp), None).ok()?;
-    if seats.person_row(&profile.os_account).is_some() {
+    let profiles = st.app.profiles.get()?;
+    let profile = profiles.resolve(Some(fp), None).ok()?;
+    if ledger.person_row(&profile.os_account).is_some()
+        || profiles.opens(&profile.id, Some(fp)) != crate::profiles::Opens::Yes
+    {
         return None;
     }
-    seats.row_of(&profile.os_account).map(str::to_string)
+    ledger.row_of(&profile.os_account).map(str::to_string)
 }
 
 /// On a door: an admin call the door does not answer itself goes to the owner's host, and a
-/// device's call about its own play to the seat it plays on. Every other lane, and every
-/// other host, is answered here.
+/// device's call about its own play to the host [`device_route`] names, carrying the device and
+/// whether it called from this machine, so that host answers as it would the device. A person's
+/// call carries the profile the door found the device is the person of, and any other is
+/// refused here. A person session goes to the owner's host as its profile, with no device,
+/// where the admin call would. A device's or a person session's read wakes no seat. Each call
+/// waits for its caller's turn on that host ([`call_seat`]). Every other lane, and every other
+/// host, is answered here.
 pub(crate) async fn pass_on(
     State(st): State<Arc<MgmtState>>,
     req: Request,
@@ -352,21 +499,47 @@ pub(crate) async fn pass_on(
         .strip_prefix("/api/v1/")
         .unwrap_or_default()
         .to_string();
-    let target = match lane {
-        Some(AuthLane::Admin) if classify(req.method(), &rest) == Verdict::Forward => Target::Owner,
-        Some(AuthLane::Cert) if device_route(req.method(), &rest) => {
+    // `require_auth`'s loopback verdict for this call, stamped on the device lane alone.
+    let local = req.extensions().get::<Loopback>().is_some_and(|l| l.0);
+    let caller = Caller::of(req.extensions());
+    let mut person = None;
+    let target = match (lane, device_route(req.method(), &rest)) {
+        (Some(AuthLane::Admin), _) if classify(req.method(), &rest) == Verdict::Forward => {
+            Target::Owner
+        }
+        // A person session its seat host vouched for: the owner's host writes the library.
+        (Some(AuthLane::PersonVouched), _) if classify(req.method(), &rest) == Verdict::Forward => {
+            person = req
+                .extensions()
+                .get::<super::person::Vouched>()
+                .map(|v| v.0.clone());
+            Target::Owner
+        }
+        (Some(AuthLane::Cert), Some(side)) => {
             let Some(PairedDevice(fp)) = req.extensions().get::<PairedDevice>().cloned() else {
                 return next.run(req).await;
             };
-            let snapshot = {
-                let seats = seats.clone();
-                tokio::task::spawn_blocking(move || seats.snapshot())
-                    .await
-                    .unwrap_or_default()
-            };
-            match device_seat(&st, &snapshot, &fp) {
-                Some(id) => Target::Seat(id),
-                None => return next.run(req).await,
+            let method = req.method().as_str();
+            if super::person::person_route(method, req.uri().path()) {
+                let named = super::person::named(req.uri());
+                match super::person::check(&st, named.as_deref(), &fp, None).await {
+                    Ok(id) => person = Some(id),
+                    Err(refused) => return refused,
+                }
+            }
+            if side == Side::Owner || (side == Side::Desk && local) {
+                Target::Owner
+            } else {
+                let (ledger, sent) = {
+                    let (seats, fp) = (seats.clone(), fp.clone());
+                    tokio::task::spawn_blocking(move || (seats.recent_ledger(), seats.sent_to(&fp)))
+                        .await
+                        .unwrap_or_default()
+                };
+                match device_seat(&st, &ledger, sent, &fp) {
+                    Some(id) => Target::Seat(id),
+                    None => return next.run(req).await,
+                }
             }
         }
         _ => return next.run(req).await,
@@ -390,26 +563,80 @@ pub(crate) async fn pass_on(
             .map(str::to_string),
         body: bytes.to_vec(),
         device: parts.extensions.get::<PairedDevice>().map(|d| d.0.clone()),
+        person,
+        local,
         stream: tail(&rest),
-        start: true,
+        start: !matches!(lane, Some(AuthLane::Cert | AuthLane::PersonVouched))
+            || parts.method != Method::GET,
     };
     let to_owner = target == Target::Owner;
-    match tokio::task::spawn_blocking(move || seats.call(&target, call)).await {
+    match call_seat(seats, target, caller, call).await {
         // A running door always has an owner row; its own files are no stand-in for the owner's.
-        Ok(Answer::NoSeat) if to_owner => api_error(StatusCode::SERVICE_UNAVAILABLE, NO_OWNER),
-        Ok(Answer::NoSeat) => next.run(Request::from_parts(parts, bytes.into())).await,
-        Ok(answer) => answer.into_response(),
-        Err(_) => Answer::Down.into_response(),
+        Answer::NoSeat if to_owner => no_owner(StatusCode::SERVICE_UNAVAILABLE),
+        Answer::NoSeat => next.run(Request::from_parts(parts, bytes.into())).await,
+        answer => answer.into_response(),
     }
 }
 
 /// A door with no owner row: the switch that made the door made none, or one was removed.
-pub(crate) const NO_OWNER: &str =
-    "This box has no owner's host to answer that. Turn Reachable without logging in off and on again.";
+pub(crate) fn no_owner(status: StatusCode) -> Response {
+    api_error_coded(
+        status,
+        "door_no_owner",
+        "This box has no owner's host to answer that. Turn Reachable without logging in off and on again.",
+    )
+}
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Each lane maps to its own caller, so a device never spends the operator's turns.
+    #[test]
+    fn each_lane_is_its_own_caller() {
+        let of = |lane: Option<AuthLane>, stamp: &dyn Fn(&mut axum::http::Extensions)| {
+            let mut ext = axum::http::Extensions::new();
+            if let Some(lane) = lane {
+                ext.insert(lane);
+            }
+            stamp(&mut ext);
+            Caller::of(&ext)
+        };
+        let fp = |e: &mut axum::http::Extensions| {
+            e.insert(PairedDevice("c0ffee".into()));
+        };
+        let vouched = |e: &mut axum::http::Extensions| {
+            e.insert(super::super::person::Vouched("anna".into()));
+        };
+        let session = |e: &mut axum::http::Extensions| {
+            e.insert(super::super::person_session::PersonOf {
+                profile: "ben".into(),
+            });
+        };
+        let plugin = |e: &mut axum::http::Extensions| {
+            e.insert(super::super::auth::PluginIdentity("steam".into()));
+        };
+        let none = |_: &mut axum::http::Extensions| {};
+        assert_eq!(
+            of(Some(AuthLane::Cert), &fp),
+            Caller::Device("c0ffee".into())
+        );
+        assert_eq!(
+            of(Some(AuthLane::PersonVouched), &vouched),
+            Caller::Person("anna".into())
+        );
+        assert_eq!(
+            of(Some(AuthLane::Person), &session),
+            Caller::Person("ben".into())
+        );
+        assert_eq!(
+            of(Some(AuthLane::Plugin), &plugin),
+            Caller::Plugin("steam".into())
+        );
+        assert_eq!(of(Some(AuthLane::Admin), &fp), Caller::Admin);
+        assert_eq!(of(None, &fp), Caller::Admin);
+        assert_eq!(of(None, &none), Caller::Admin);
+    }
 
     /// The door keeps pairing, placement, power and the box's files, and passes the rest on.
     #[test]
@@ -453,19 +680,26 @@ mod tests {
         assert_eq!(get("plugins/steam/ui/%2E%2e/x"), Verdict::Door);
     }
 
-    /// A device's own play goes to its seat; its reads of the box stay on the door.
+    /// A device's game goes to its seat, or from this machine to the box's own screen; a launch
+    /// there and its installs go to the owner's host; its reads of the box stay on the door.
     #[test]
-    fn a_device_s_own_play_is_its_seat_s() {
-        assert!(device_route(&Method::POST, "game/end"));
-        assert!(device_route(&Method::POST, "library/install/steam:570"));
-        assert!(device_route(&Method::DELETE, "library/install/steam:570"));
-        assert!(device_route(
-            &Method::POST,
-            "library/install/steam:570/pause"
-        ));
-        assert!(!device_route(&Method::GET, "status"));
-        assert!(!device_route(&Method::GET, "library"));
-        assert!(!device_route(&Method::POST, "actions/power.sleep"));
+    fn a_device_s_own_play_has_its_host() {
+        let route = |method, rest| device_route(&method, rest);
+        assert_eq!(route(Method::POST, "game/end"), Some(Side::Desk));
+        assert_eq!(route(Method::POST, "game/launch"), Some(Side::Owner));
+        assert_eq!(route(Method::GET, "display/targets"), Some(Side::Seat));
+        for rest in [
+            "library/install/steam:570",
+            "library/install/steam:570/pause",
+        ] {
+            assert_eq!(route(Method::POST, rest), Some(Side::Owner), "{rest}");
+        }
+        let remove = route(Method::DELETE, "library/install/steam:570");
+        assert_eq!(remove, Some(Side::Owner));
+        assert_eq!(route(Method::POST, "library/install/%2e%2e/x"), None);
+        assert_eq!(route(Method::GET, "status"), None);
+        assert_eq!(route(Method::GET, "library"), None);
+        assert_eq!(route(Method::POST, "actions/power.sleep"), None);
     }
 
     /// A supervisor that didn't answer is a host that didn't, never a box without the row.

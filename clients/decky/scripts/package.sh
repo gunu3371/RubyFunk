@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Assemble the Decky plugin into the canonical store/sideload layout:
 #
-#   out/punktfunk-v<version>.zip   ->  punktfunk/{dist/index.js,main.py,plugin.json,
+#   out/punktfunk-v<version>.zip   ->  punktfunk/{dist/index.js,main.py,py_modules/pf_decky/,
+#                                                  bin/,assets/,controller_config/,plugin.json,
 #                                                  package.json,decky.pyi,LICENSE,README.md}
 #   out/punktfunk/                 (the same tree, unzipped — rsync this with scripts/deploy.sh)
 #
@@ -27,7 +28,12 @@ DEST="$STAGE/$NAME"
 mkdir -p "$DEST/dist" "$DEST/bin" "$DEST/assets"
 cp dist/index.js "$DEST/dist/index.js"          # ship the bundle only, not the sourcemap
 cp main.py plugin.json package.json LICENSE "$DEST/"
-# The stream-launch wrapper (target of the Steam shortcut) — must stay executable.
+# The backend's modules, sources only: Decky puts py_modules/ on sys.path, and a stray
+# __pycache__ from a local test run must not ship.
+mkdir -p "$DEST/py_modules/pf_decky"
+cp py_modules/pf_decky/*.py "$DEST/py_modules/pf_decky/"
+# The stream-launch wrapper (target of the Steam shortcut). Shipped 0755, though the shortcut
+# runs it through /bin/sh and never needs the bit.
 cp bin/punktfunkrun.sh "$DEST/bin/punktfunkrun.sh"
 chmod 0755 "$DEST/bin/punktfunkrun.sh"
 # Steam-shortcut artwork (grid/gridwide/hero/logo/icon — committed under assets/).

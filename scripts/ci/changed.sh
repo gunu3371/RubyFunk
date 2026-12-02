@@ -35,11 +35,12 @@ classify() {
                     ;;
             esac
             case "$path" in
-                .cargo/*|Cargo.toml|Cargo.lock|rust-toolchain.toml|rustfmt.toml|\
+                .cargo/*|Cargo.toml|Cargo.lock|rust-toolchain.toml|rustfmt.toml|l10n/*|\
                 crates/*|tools/*|clients/cli/*|clients/linux/*|clients/probe/*|clients/session/*|\
                 clients/shared/*|clients/android/native/*|clients/apple/native/*|include/*|\
-                api/openapi.json|\
-                data/platforms.json|ci/rust-ci.Dockerfile|web/src/lib/command-execution.ts|\
+                api/openapi.json|l10n/*|\
+                packaging/platforms.json|ci/rust-ci.Dockerfile|web/src/lib/command-execution.ts|\
+                web/project.inlang/settings.json|\
                 scripts/ci/ensure-sccache.sh|scripts/ci/install-retrying-curl.sh|\
                 scripts/ci/check-installer-behavior.sh|scripts/ci/check-install-defaults.sh|\
                 scripts/ci/check-unsafe-hygiene.sh|scripts/ci/check-android-jni-names.sh|\
@@ -49,7 +50,7 @@ classify() {
                 clients/windows/*.rs|packaging/windows/pf-vkhdr-layer/*.rs|\
                 scripts/ci/check-workflow-paths.py|scripts/ci/cargo_graph.py|\
                 scripts/gen-third-party-notices.sh|scripts/gen-third-party-notices.py|\
-                about.toml|about.hbs|\
+                compliance/about.toml|compliance/about.hbs|\
                 assets/os-icons/LICENSES/*|assets/launcher-icons/LICENSES/*|\
                 THIRD-PARTY-NOTICES.txt|clients/windows/THIRD-PARTY-NOTICES.txt|\
                 clients/apple/Sources/PunktfunkKit/Resources/THIRD-PARTY-NOTICES.txt|\
@@ -70,7 +71,9 @@ classify() {
             esac
             case "$path" in
                 web/*|api/openapi.json|scripts/ci/retry.sh|clients/shared/library-id-vectors.json|\
+                l10n/messages/web/*|l10n/messages/common/*|l10n/messages/host/*|l10n/vectors.json|\
                 crates/host/punktfunk-host/src/library/custom.rs|plugin-kit/src/wire.ts|\
+                crates/host/punktfunk-host/src/mgmt/owner.rs|\
                 crates/core/punktfunk-core/testdata/grant-vectors.json|\
                 crates/core/punktfunk-core/testdata/gamepad-button-vectors.json)
                     web=true
@@ -138,11 +141,14 @@ self_test() {
     # The console header's drift gate runs in the rust job.
     check apple-console 'clients/apple/native/src/console.rs' \
         'rust=true rust_arm64=false web=false docs_site=false sdk_plugin_kit=false decky_typecheck=false'
-    check notice-config 'about.toml' \
+    check notice-config 'compliance/about.toml' \
         'rust=true rust_arm64=false web=false docs_site=false sdk_plugin_kit=false decky_typecheck=false'
-    check notice-template 'about.hbs' \
+    check notice-template 'compliance/about.hbs' \
         'rust=true rust_arm64=false web=false docs_site=false sdk_plugin_kit=false decky_typecheck=false'
     check host 'crates/host/punktfunk-host/src/main.rs' \
+        'rust=true rust_arm64=false web=false docs_site=false sdk_plugin_kit=false decky_typecheck=false'
+    # The rust job runs `pf-l10n check` over the message files.
+    check messages 'l10n/messages/client/en.json' \
         'rust=true rust_arm64=false web=false docs_site=false sdk_plugin_kit=false decky_typecheck=false'
     check workspace-tool 'tools/loss-harness/src/main.rs' \
         'rust=true rust_arm64=false web=false docs_site=false sdk_plugin_kit=false decky_typecheck=false'
@@ -177,7 +183,16 @@ self_test() {
     # The host's unprivileged launch kinds and the console's copy: each side's test reads the other.
     check launch-kinds-console 'web/src/lib/command-execution.ts' \
         'rust=true rust_arm64=false web=true docs_site=false sdk_plugin_kit=false decky_typecheck=false'
+    # `pf-l10n check` compares the console's language list with locales.json.
+    check web-locales 'web/project.inlang/settings.json' \
+        'rust=true rust_arm64=false web=true docs_site=false sdk_plugin_kit=false decky_typecheck=false'
     check launch-kinds-host 'crates/host/punktfunk-host/src/library/custom.rs' \
+        'rust=true rust_arm64=false web=true docs_site=false sdk_plugin_kit=false decky_typecheck=false'
+    # The console's tests read the door's stream list from the source, and the scopes from the
+    # API document.
+    check seat-proxy-host 'crates/host/punktfunk-host/src/mgmt/seat_proxy.rs' \
+        'rust=true rust_arm64=false web=false docs_site=false sdk_plugin_kit=false decky_typecheck=false'
+    check door-table-host 'crates/host/punktfunk-host/src/mgmt/owner.rs' \
         'rust=true rust_arm64=false web=true docs_site=false sdk_plugin_kit=false decky_typecheck=false'
     check grant-vectors 'crates/core/punktfunk-core/testdata/grant-vectors.json' \
         'rust=true rust_arm64=true web=true docs_site=false sdk_plugin_kit=false decky_typecheck=false'
@@ -194,7 +209,12 @@ self_test() {
         'rust=false rust_arm64=false web=false docs_site=false sdk_plugin_kit=true decky_typecheck=false'
     check openapi 'api/openapi.json' \
         'rust=true rust_arm64=false web=true docs_site=false sdk_plugin_kit=true decky_typecheck=false'
-    check platforms 'data/platforms.json' \
+    # pf-l10n's tests are the message check; the console compiles three of its parts.
+    check l10n-web 'l10n/messages/web/en.json' \
+        'rust=true rust_arm64=false web=true docs_site=false sdk_plugin_kit=false decky_typecheck=false'
+    check l10n-client 'l10n/messages/client/en.json' \
+        'rust=true rust_arm64=false web=false docs_site=false sdk_plugin_kit=false decky_typecheck=false'
+    check platforms 'packaging/platforms.json' \
         'rust=true rust_arm64=false web=false docs_site=false sdk_plugin_kit=false decky_typecheck=false'
     check workflow '.gitea/workflows/ci.yml' \
         'rust=true rust_arm64=true web=true docs_site=true sdk_plugin_kit=true decky_typecheck=true'

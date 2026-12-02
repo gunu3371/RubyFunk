@@ -81,6 +81,8 @@ pub struct WlrootsDisplay {
     /// Whose display this is. Set by `set_client_identity` before `create`, so the
     /// per-device topology (`design/web-console-overhaul.md` §6.1) can be resolved here.
     client_fp: Option<[u8; 32]>,
+    /// The session's topology ([`VirtualDisplay::set_topology`]).
+    topology: Option<crate::policy::Topology>,
     /// The identity slot `create` resolves for `client_fp`, peeked by `set_client_identity`
     /// before it: the owner key of this output once kept, and the budget's own-display exemption.
     last_slot: Option<u32>,
@@ -111,6 +113,27 @@ pub struct WlrootsDisplay {
     join_live: bool,
     /// The last `create`'s head, which [`apply_position`](VirtualDisplay::apply_position) moves.
     last_output: Option<String>,
+    /// The size the picture has on the client's glass ([`VirtualDisplay::set_display_mm`]).
+    display_mm: Option<(u16, u16)>,
+}
+
+/// Put `name` at `scale`, the one that fits the client's glass, when sway brought it up at
+/// scale 1. Any other scale is an `output` rule in the sway config and stays.
+fn fit_scale(name: &str, scale: f64) {
+    let heads = list_monitors().unwrap_or_default();
+    let unscaled = |m: &crate::monitors::PhysicalMonitor| {
+        m.connector == name && crate::panel_scale::same(m.scale, 1.0)
+    };
+    if !heads.iter().any(unscaled) {
+        return;
+    }
+    match swaymsg(&["output", name, "scale", &scale.to_string()]) {
+        Ok(_) => tracing::info!(output = %name, scale, "sway: output scaled to fit the client"),
+        Err(e) => tracing::warn!(
+            output = %name, scale, error = %format!("{e:#}"),
+            "sway kept the output at scale 1"
+        ),
+    }
 }
 
 /// A parked ScreenCast of `name`: node, portal fd, and the guard that closes it.
@@ -132,6 +155,7 @@ impl WlrootsDisplay {
     pub fn new() -> Result<Self> {
         Ok(WlrootsDisplay {
             client_fp: None,
+            topology: None,
             last_slot: None,
             hw_cursor: false,
             last_cursor_mode: None,
@@ -140,6 +164,7 @@ impl WlrootsDisplay {
             handoff_cast: false,
             join_live: false,
             last_output: None,
+            display_mm: None,
         })
     }
 
@@ -155,7 +180,7 @@ impl WlrootsDisplay {
 /// Children get the socket via [`swaymsg_command`], so a `systemd --user` host
 /// never sees it here. [`crate::available`] asks the `/proc` scan first.
 ///
-/// Under [`crate::with_env_lock`] against this crate's remaining env writers. The mutex
+/// Under [`crate::with_env_lock`], so an env writer cannot race the read. The mutex
 /// is not reentrant; no caller holds it.
 pub fn is_available() -> bool {
     crate::with_env_lock(|| std::env::var_os("SWAYSOCK")).is_some()
@@ -179,6 +204,18 @@ impl VirtualDisplay for WlrootsDisplay {
         self.client_fp = fingerprint;
         let default = crate::policy::Identity::Shared;
         self.last_slot = crate::identity::peek_slot(fingerprint, (0, 0), default);
+    }
+
+    fn set_topology(&mut self, topology: Option<crate::policy::Topology>) {
+        self.topology = topology;
+    }
+
+    fn set_display_mm(&mut self, mm: Option<(u16, u16)>) {
+        self.display_mm = mm;
+    }
+
+    fn topology(&self) -> Option<crate::policy::Topology> {
+        Some(crate::create_topology(self.topology, self.client_fp))
     }
 
     fn last_identity_slot(&self) -> Option<u32> {
@@ -319,16 +356,22 @@ impl VirtualDisplay for WlrootsDisplay {
         self.last_output = Some(name.clone());
 
         // Client mode is also the refresh clock; without it the output produces no frames.
+        // sway reads the rate as a decimal, so a 59.94 Hz session gets a 59.94 Hz clock.
         let m = format!(
             "{}x{}@{}Hz",
             mode.width,
             mode.height,
-            mode.refresh_hz.max(1)
+            punktfunk_core::config::hz_decimal(mode.millihz().max(1000))
         );
         swaymsg(&["output", &name, "mode", "--custom", &m])
             .with_context(|| format!("swaymsg output {name} mode --custom {m}"))?;
         swaymsg(&["output", &name, "enable"])
             .with_context(|| format!("swaymsg output {name} enable"))?;
+        if let Some(scale) =
+            crate::panel_scale::for_panel((mode.width, mode.height), self.display_mm)
+        {
+            fit_scale(&name, scale);
+        }
 
         focus_output(&name);
 
@@ -346,7 +389,7 @@ impl VirtualDisplay for WlrootsDisplay {
             "sway headless output ready"
         );
         // Last: nothing fails after this, so no path darkens heads and then unwinds.
-        if crate::backend::exclusive_wanted("wlroots", self.client_fp) {
+        if crate::backend::exclusive_wanted("wlroots", self.topology, self.client_fp) {
             disable_other_heads(&name, &mut self.pending_undo);
         }
         // The registry pools the output and hands the cast to the session; a direct
@@ -372,6 +415,7 @@ impl VirtualDisplay for WlrootsDisplay {
             node_id,
             remote_fd,
             preferred_mode: Some((mode.width, mode.height, mode.refresh_hz)),
+            refresh_mhz: None,
             keepalive,
             ownership: DisplayOwnership::Owned,
             reused_gen: None,
@@ -405,7 +449,7 @@ static CREATE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// `HEADLESS-` prefix only: sway names these itself, so an operator-made headless
 /// output is indistinguishable. Callers stay narrow: [`unplug_strays`] also requires
-/// it appeared during our `create_output`; [`super::super::focus_streamed_output`]
+/// it appeared during our `create_output`; [`crate::focus_streamed_output`]
 /// only passes the head this session is streaming.
 pub(crate) fn is_managed_output(name: &str) -> bool {
     name.starts_with("HEADLESS-")
@@ -717,8 +761,26 @@ fn dpms_argv(name: &str, on: bool) -> [&str; 4] {
 }
 
 /// `output <name> dpms on|off`. Sway's dpms sets state, so every accepted call counts as a change.
-fn set_dpms(name: &str, on: bool) -> Result<bool> {
+pub(crate) fn set_dpms(name: &str, on: bool) -> Result<bool> {
     swaymsg(&dpms_argv(name, on)).map(|_| true)
+}
+
+/// Whether sway reports `name` powered. `None` when unlisted, or off sway (river has no swaymsg).
+pub(crate) fn head_powered(name: &str) -> Option<bool> {
+    let outputs = swaymsg_query("get_outputs").ok()?;
+    outputs
+        .as_array()?
+        .iter()
+        .find(|o| o.get("name").and_then(|n| n.as_str()) == Some(name))
+        .and_then(output_powered)
+}
+
+/// One `get_outputs` row's power state: `power` since sway 1.9, the deprecated `dpms` before it.
+fn output_powered(output: &serde_json::Value) -> Option<bool> {
+    output
+        .get("power")
+        .or_else(|| output.get("dpms"))
+        .and_then(|v| v.as_bool())
 }
 
 /// DPMS off every head but a sibling's for a **gamescope** `exclusive` stream
@@ -1303,6 +1365,18 @@ mod tests {
         assert_eq!(disable_argv("DP-1"), ["output", "DP-1", "disable"]);
     }
 
+    /// sway 1.9 reports `power` beside the deprecated `dpms`; 1.8 only `dpms`.
+    #[test]
+    fn power_wins_over_the_deprecated_dpms_field() {
+        let row = |v: serde_json::Value| output_powered(&v);
+        assert_eq!(
+            row(serde_json::json!({"power": false, "dpms": true})),
+            Some(false)
+        );
+        assert_eq!(row(serde_json::json!({"dpms": false})), Some(false));
+        assert_eq!(row(serde_json::json!({"name": "DP-1"})), None);
+    }
+
     /// Gamescope DPMS reuses the disable filter with empty `ours`: nothing of ours
     /// to spare, but a concurrent session's `HEADLESS-*` still must not go dark.
     #[test]
@@ -1396,6 +1470,7 @@ mod tests {
         width: 1920,
         height: 1080,
         refresh_hz: 60,
+        refresh_mhz: 0,
     };
 
     /// A fake `swaymsg`: logs each call to `$HOME/swaymsg.log` and lists what `$HOME/outputs`

@@ -2,6 +2,7 @@ package io.unom.punktfunk.kit.security
 
 import android.content.Context
 import io.unom.punktfunk.kit.ProfilePick
+import io.unom.punktfunk.kit.nameOrder
 import java.util.UUID
 import org.json.JSONArray
 import org.json.JSONObject
@@ -14,7 +15,7 @@ import org.json.JSONObject
  * stored under. Everything that needs to point AT a host (a settings-preset binding, a pinned
  * card, a `punktfunk://` link) points at the id, so renaming a host or moving it to a new address
  * doesn't strand those references. Mirrors the Apple client's `StoredHost.id` and the Rust
- * `KnownHost.id`; the shape is a lowercase UUID v4, one grammar on every platform.
+ * `KnownHost.id`: a UUID v4, written lowercase here and by Rust, upper case by Apple.
  */
 data class KnownHost(
     val address: String,
@@ -36,10 +37,10 @@ data class KnownHost(
     /**
      * The host's management-API port (mDNS `mgmt` TXT), where the game library is served — NOT
      * [port], which is the native QUIC plane. Learned while online and kept for the same reason as
-     * [mac] and [os], except this one is load-bearing: a host that moved its mgmt port off 47990
-     * (the supported way to share a machine with a Sunshine fork, whose web UI owns that port)
-     * served its library only while mDNS was reachable, because the advert was the sole place the
-     * real port ever existed. `null` until learned — resolve with [effectiveMgmtPort].
+     * [mac] and [os], except this one is load-bearing: a host that moved its mgmt port off the
+     * default (the supported way to share a machine with a Sunshine fork, whose web UI owns that
+     * port) can serve its library without mDNS only through the saved value. `null` until
+     * learned — resolve with [effectiveMgmtPort].
      * Mirrors the Apple client's `StoredHost.mgmtPort` and the Rust `KnownHost.mgmt_port`.
      */
     val mgmtPort: Int? = null,
@@ -54,13 +55,13 @@ data class KnownHost(
      *
      * Off until the user enables it for THIS host: a newly paired or TOFU-trusted machine must
      * not read the clipboard by default, and every absent-value fallback matches (Rust and Apple
-     * already defaulted off; security-review 2026-08-31 M-8).
+     * default off too).
      */
     val clipboardSync: Boolean = false,
     /**
      * The settings preset a plain tap on this host connects with — `null` (or an id whose preset
-     * was deleted) means the global defaults, i.e. today's behaviour. A dangling id is never an
-     * error and never blocks a connect.
+     * was deleted) means the global defaults. A dangling id is never an error and never blocks a
+     * connect.
      */
     val presetId: String? = null,
     /**
@@ -79,7 +80,8 @@ data class KnownHost(
     /**
      * Addresses this host was moved away from automatically, newest first, at most
      * [PREV_ADDRESSES_MAX]. A host lives at more than one — its LAN lease at home, a Tailscale
-     * address anywhere — so when [address] goes silent the presence sweep asks these too.
+     * address anywhere — so when [address] goes silent the presence sweep asks these too, unless
+     * [keepAddress] is on.
      * Mirrors the Rust `KnownHost.prev_addrs` and the Apple client's `StoredHost.previousAddresses`.
      */
     val prevAddresses: List<String> = emptyList(),
@@ -89,11 +91,20 @@ data class KnownHost(
     /** Unix seconds of the last session that connected; `null` until one has. Mirrors the Rust
      *  `KnownHost.last_used` and the Apple client's `StoredHost.lastConnected`. */
     val lastUsed: Long? = null,
-    /** The profile on the host this device plays as, `null` until one is picked. */
+    /** The pick this device saved for the host, `null` until one is. See [remembered]. */
     val asProfile: ProfilePick? = null,
     /** The name the host last advertised; empty until learned. See [followingName]. */
     val advertName: String = "",
+    /**
+     * The player's pick: dial and probe [address] alone, never follow the host to another one.
+     * A host on two networks, such as a direct link beside the LAN, stays where it was saved.
+     * Mirrors the Rust `KnownHost.keep_addr`.
+     */
+    val keepAddress: Boolean = false,
 ) {
+    /** The saved pick a connect plays as without asking: the one the player asked this device to remember. */
+    val remembered: ProfilePick? get() = asProfile?.takeIf { it.remember }
+
     /** This record re-pointed at [to]:[toPort], remembering the address it leaves. */
     fun movedTo(to: String, toPort: Int): KnownHost = copy(
         address = to,
@@ -118,7 +129,8 @@ data class KnownHost(
     }
 
     /**
-     * Where this host's management API actually is: the port learned from its advert, else 47990.
+     * Where this host's management API actually is: the port learned from its advert, else
+     * [io.unom.punktfunk.kit.library.DEFAULT_MGMT_PORT].
      * The twin of the Apple client's `StoredHost.effectiveMgmtPort` and the Rust
      * `KnownHost::effective_mgmt_port`. Resolve through this — the constant is the FALLBACK, not
      * the answer.
@@ -132,10 +144,9 @@ data class KnownHost(
  * [KnownHost.id]. Plain `SharedPreferences` in app-private storage: pinned fingerprints are public
  * host identities, not secrets; the property we need is integrity, which app sandboxing provides.
  *
- * Records used to be keyed by `"address:port"`, which meant editing a host's address had to
- * re-key its record (delete + write) or leave a ghost behind, and meant nothing could hold a
- * durable reference to a host. Keying by the minted stable id retires both. [migrate] moves an
- * existing store over in one pass — see its doc for what else rides along.
+ * Records are keyed by the minted stable id, not by `"address:port"`: editing a host's address
+ * re-keys nothing, and a durable reference can point at a host. [migrate] moves a store keyed
+ * the old way over in one pass — see its doc for what else rides along.
  */
 class KnownHostStore(context: Context) {
     private val prefs =
@@ -185,7 +196,7 @@ class KnownHostStore(context: Context) {
 
     /**
      * Pin (or update) a trusted host — upsert by [KnownHost.id]. An edit that moves the address or
-     * port is a plain save now: the key is the identity, not the address.
+     * port is a plain save: the key is the identity, not the address.
      */
     fun save(host: KnownHost) {
         prefs.edit().putString(host.id, encode(host)).apply()
@@ -200,7 +211,8 @@ class KnownHostStore(context: Context) {
      * `punktfunk://` shortcut still point at it), the per-host clipboard decision, the binding,
      * the pins and the learned MACs. Only the pin and paired flag are refreshed, plus [name] on a
      * placeholder taking its first pin: a pinned record keeps the name the user knows it by, even
-     * when a dial meant for another card at this address landed on it. Returns the stored record.
+     * when a dial meant for another card at this address landed on it. A record that keeps its
+     * address stays there. Returns the stored record.
      *
      * The record is found by its PIN wherever it now answers, so re-pairing a host that moved
      * lease re-points the one record instead of forking a second with the same fingerprint;
@@ -212,8 +224,8 @@ class KnownHostStore(context: Context) {
     fun trust(address: String, port: Int, name: String, fpHex: String, paired: Boolean): KnownHost {
         val existing = getByFp(fpHex) ?: placeholderAt(address, port)
         val host = existing?.copy(
-            address = address,
-            port = port,
+            address = if (existing.keepAddress) existing.address else address,
+            port = if (existing.keepAddress) existing.port else port,
             name = if (existing.fpHex.isEmpty()) name else existing.name,
             fpHex = fpHex,
             paired = paired,
@@ -234,8 +246,7 @@ class KnownHostStore(context: Context) {
      * prefs on every discovery tick.
      *
      * Keyed by the record the caller matched, re-read by its id: an address names more than one
-     * record once a dual-boot box has both its OS installs saved, and the advert of one used to
-     * teach whichever of them the address answered with.
+     * record once a dual-boot box has both its OS installs saved.
      */
     fun learnMac(host: KnownHost, mac: List<String>) {
         if (mac.isEmpty()) return
@@ -248,7 +259,7 @@ class KnownHostStore(context: Context) {
      * Learn/refresh [host]'s OS-identity chain from its live advert — same contract as
      * [learnMac]: no-op when the record is gone, empty, or unchanged. Keyed by the record for
      * the same reason, and it matters most here: the chain draws the card's OS mark, so the
-     * wrong record took the neighbouring OS's icon.
+     * wrong record would take the neighbouring OS's icon.
      */
     fun learnOs(host: KnownHost, os: String) {
         if (os.isEmpty()) return
@@ -285,13 +296,13 @@ class KnownHostStore(context: Context) {
      * fingerprint — the record's identity, which neither a new DHCP lease nor a VPN changes.
      * Every dial, library fetch and wake reads the saved address. The one it leaves is kept in
      * [KnownHost.prevAddresses], so the sweep can find the host there again. Unpinned records
-     * are left alone: the address is all that names them. No-op, and no write, when unchanged.
-     * Returns whether anything moved.
+     * are left alone: the address is all that names them, and a record that keeps its address
+     * stays put. No-op, and no write, when unchanged. Returns whether anything moved.
      */
     fun learnAddress(fpHex: String, address: String, port: Int): Boolean {
         if (fpHex.isEmpty() || address.isBlank() || port !in 1..65535) return false
         val h = getByFp(fpHex) ?: return false
-        if (h.address == address && h.port == port) return false
+        if (h.keepAddress || (h.address == address && h.port == port)) return false
         save(h.movedTo(address, port))
         return true
     }
@@ -306,7 +317,7 @@ class KnownHostStore(context: Context) {
         .filterKeys { it != K_SCHEMA }
         .values
         .mapNotNull { (it as? String)?.let(::parse) }
-        .sortedBy { it.name.lowercase() }
+        .sortedWith(nameOrder { it.name })
 
     /**
      * One-time move from the `"address:port"`-keyed schema to id-keyed records, run on first
@@ -321,9 +332,9 @@ class KnownHostStore(context: Context) {
         if (prefs.getInt(K_SCHEMA, 0) >= SCHEMA_VERSION) return
         val settings =
             context.applicationContext.getSharedPreferences(PREFS_SETTINGS, Context.MODE_PRIVATE)
-        // Fallback false: an install that never wrote the global gets the secure default, not
-        // the old implicit on (security-review 2026-08-31 M-8). A global the user DID set — either
-        // way — still lands on every host, which is the behaviour-preserving half below.
+        // Fallback false: an install that never wrote the global gets the secure default, not an
+        // implicit on. A global the user DID set — either way — still lands on every host,
+        // which is the behaviour-preserving half below.
         val result = migrate(prefs.all, settings.getBoolean(K_GLOBAL_CLIPBOARD_SYNC, false))
         // `commit`, not `apply`: the re-keyed records and the schema flag are one atomic write to
         // disk, and the global below is only retired once that write has landed. With `apply` a
@@ -350,7 +361,7 @@ class KnownHostStore(context: Context) {
 
         /**
          * The global clipboard-sync key this migration retires. Clipboard sync is a decision about
-         * a HOST (design §3, tier H), so it lives on the record now; the global is read once, to
+         * a HOST (design §3, tier H), so it lives on the record; the global is read once, to
          * seed every host, and then deleted.
          */
         private const val K_GLOBAL_CLIPBOARD_SYNC = "clipboard_sync"
@@ -432,6 +443,7 @@ class KnownHostStore(context: Context) {
             // Not `profile`: that key is the old spelling of the settings preset.
             .put("as_profile", host.asProfile?.toJson() ?: JSONObject.NULL)
             .put("advert_name", host.advertName)
+            .put("keep_addr", host.keepAddress)
             .toString()
 
         /** One stored record, or null when it does not parse. */
@@ -446,11 +458,11 @@ class KnownHostStore(context: Context) {
                 mac = j.optString("mac", "").split(",").map { it.trim() }.filter { it.isNotEmpty() },
                 os = j.optString("os", ""),
                 // 0 (or absent) = never learned. `optInt` cannot express "missing", hence the sentinel
-                // rather than a bare default — a record written before this field existed must decode
-                // to null and fall back to 47990, not to port 0.
+                // rather than a bare default — a record without this field must decode to null and
+                // take the default port in [effectiveMgmtPort], not port 0.
                 mgmtPort = j.optInt("mgmt", 0).takeIf { it > 0 },
-                // A record without an id can only be one this build wrote before the migration ran, or
-                // a hand-edited file; minting here keeps the parse total rather than dropping a host.
+                // A record without an id (hand-edited, or from the schema [migrate] upgrades) gets
+                // one here: minting keeps the parse total rather than dropping a host.
                 id = j.optString("id", "").ifEmpty { newRecordId() },
                 clipboardSync = j.optBoolean("clip", false),
                 // `profile` and `game_profiles` are the pre-rename keys, read when the new key is absent.
@@ -465,6 +477,7 @@ class KnownHostStore(context: Context) {
                 lastUsed = j.optLong("last_used", 0).takeIf { it > 0 },
                 asProfile = ProfilePick.fromJson(j.optJSONObject("as_profile")),
                 advertName = j.optString("advert_name", ""),
+                keepAddress = j.optBoolean("keep_addr", false),
             )
         }.getOrNull()
 
@@ -487,9 +500,9 @@ class KnownHostStore(context: Context) {
 }
 
 /**
- * A fresh stable record identity: a lowercase UUID v4, the shape the Apple client's `StoredHost.id`
- * and the Rust `KnownHost.id` already use, so a `punktfunk://` host reference is one grammar
- * everywhere.
+ * A fresh stable record identity: a lowercase UUID v4, the shape the Apple client's
+ * `StoredHost.id` (printed upper case) and the Rust `KnownHost.id` use, so a `punktfunk://` host
+ * reference is one grammar everywhere.
  */
 fun newRecordId(): String = UUID.randomUUID().toString()
 

@@ -7,7 +7,8 @@
 //! value, and only the row's reset drops the pin.
 //!
 //! [`spec`] holds each row's key and text, [`field`] binds a row to its setting and writes it,
-//! [`pages`] lays the rows out, and [`presets`] is the scope switcher.
+//! [`pages`] lays the rows out, and [`presets`] is the scope switcher. [`quick_actions`] and
+//! [`shortcuts`] are the editors the Input page opens.
 
 mod about;
 mod choice;
@@ -15,6 +16,7 @@ mod field;
 mod pages;
 mod presets;
 pub mod quick_actions;
+pub mod shortcuts;
 mod spec;
 mod tables;
 
@@ -55,15 +57,14 @@ fn native_mode(window: &gtk::Widget) -> punktfunk_core::Mode {
             width: 1920,
             height: 1080,
             refresh_hz: 60,
+            refresh_mhz: 0,
         };
     };
     let g = m.geometry();
     let px = |logical: i32| (f64::from(logical.max(0)) * m.scale()).round() as u32;
-    punktfunk_core::Mode {
-        width: px(g.width()),
-        height: px(g.height()),
-        refresh_hz: ((m.refresh_rate().max(0) + 500) / 1000) as u32,
-    }
+    // GDK states the rate in millihertz: 59 940 for a 59.94 Hz monitor.
+    let mhz = m.refresh_rate().max(0) as u32;
+    punktfunk_core::Mode::exact(px(g.width()), px(g.height()), mhz)
 }
 
 /// The dialog in a given [`Scope`]. `on_scope` asks the app to open it again in another one:
@@ -88,11 +89,12 @@ pub fn show_scoped(
         Some(p) => p.overrides.apply(&store.settings()),
         None => store.settings().clone(),
     };
+    shortcuts::show_scope(&seed);
     let dialog = adw::PreferencesDialog::new();
-    dialog.set_title("Preferences");
+    dialog.set_title(pf_l10n::desktop::desktop_preferences_title());
     dialog.set_search_enabled(true);
-    // Wide enough that the page switcher sits in the header: the dialog moves it to a bottom
-    // bar below 110 pt per page, ≈ 733 px for five.
+    // Wide enough that the page switcher sits in the header: libadwaita 1.8 moves it to a
+    // bottom bar below 110 pt per page, ≈ 733 px for five.
     dialog.set_content_width(830);
     let next: presets::NextScope = Rc::default();
     let mut b = pages::Build {
@@ -111,7 +113,7 @@ pub fn show_scoped(
         show_advanced: None,
     };
     let switcher = presets::scope_group(&b, &scope, active.as_ref(), &next, parent.as_ref());
-    pages::general(&mut b, switcher);
+    pages::general(&mut b, switcher, &next);
     pages::display(&mut b);
     pages::input(&mut b);
     pages::audio(&mut b);

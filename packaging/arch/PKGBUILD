@@ -14,11 +14,12 @@
 # picks per GPU. The CLIENT decodes via VAAPI (AMD/Intel, incl. the Deck) with a software
 # fallback, so it works everywhere. See README.md.
 pkgbase=punktfunk
-# punktfunk-web (the browser console) and punktfunk-scripting (the plugin/script runner) are OPT-IN:
-# both need `bun` (AUR-only as bun-bin on stock Arch/SteamOS), so a default makepkg builds only
-# host+client with no JS tooling — mirroring the RPM spec's `%bcond_with web` / `%bcond_with
+# punktfunk-web (the browser console) and punktfunk-scripting (the plugin/script runner) are OPT-IN
+# BUILDS: both need `bun` (AUR-only as bun-bin on stock Arch/SteamOS), so a default makepkg builds
+# only host+client with no JS tooling — mirroring the RPM spec's `%bcond_with web` / `%bcond_with
 # scripting` (off by default). Set PF_WITH_WEB=1 / PF_WITH_SCRIPTING=1 to also build them (each
-# appends its pkgname + bun to makedepends below).
+# appends its pkgname + bun to makedepends below). Once installed, punktfunk-scripting's unit is
+# enabled for every user (punktfunk-scripting.install); the console's is not.
 # aarch64 (Arch Linux ARM) is CLIENT-ONLY — see the `arch` note below. Dropping the host from
 # `pkgname` (rather than giving package_punktfunk-host a per-package arch) is what keeps makepkg
 # from entering the host's build/package path at all, and mirrors how PF_WITH_WEB extends this
@@ -141,7 +142,7 @@ build() {
     if [ -f web/.output/server/index.mjs ]; then
       echo "==> reusing the already-built web console at web/.output"
     else
-      ( cd web && bun install --frozen-lockfile && bun run build )
+      ( cd web && bun install --frozen-lockfile --ignore-scripts && bun run build )
     fi
     grep -q 'Bun\.serve' web/.output/server/index.mjs \
       || { echo "ERROR: web build is not a bun bundle — need the 'bun' preset + custom entry" >&2; exit 1; }
@@ -189,7 +190,7 @@ package_punktfunk-host() {
               'biri-git: niri host (virtual outputs)'
               'umbriel-git: Umbriel host (virtual outputs)'
               'xdg-desktop-portal-kde: portal for the headless KDE session helper'
-              'xdg-desktop-portal-wlr: portal for the headless Sway session helper'
+              'xdg-desktop-portal-wlr: screen capture portal for a Sway desktop'
               'punktfunk-web: browser management console (device pairing + status)'
               'punktfunk-scripting: plugin/script runner for host automation (bun)')
   install=punktfunk-host.install
@@ -254,6 +255,9 @@ package_punktfunk-host() {
   install -Dm0644 "$R/scripts/punktfunk-modules.conf" "$pkgdir/usr/lib/modules-load.d/punktfunk.conf"
   # 32 MB UDP socket buffers (send-side headroom at high bitrate)
   install -Dm0644 "$R/scripts/99-punktfunk-net.conf"  "$pkgdir/usr/lib/sysctl.d/99-punktfunk-net.conf"
+  # Keeps a connected Steam Frame wireless adapter out of power save, which drops the headset link
+  install -Dm0755 "$R/packaging/linux/90-punktfunk-frame-adapter" \
+    "$pkgdir/usr/lib/NetworkManager/dispatcher.d/90-punktfunk-frame-adapter"
   # Nice-limit headroom for the host's data-plane threads: raises the user-session RLIMIT_NICE so
   # pf-frame's setpriority() works on boxes without RealtimeKit (with rtkit the host never needs
   # it). A limit, not a grant — and NEVER a file capability on the host binary (see the KWin
@@ -290,6 +294,9 @@ package_punktfunk-host() {
   install -Dm0755 "$T/punktfunk-tray" "$pkgdir/usr/bin/punktfunk-tray"
   install -Dm0644 "$R/packaging/linux/io.unom.punktfunk.starthost.desktop" \
     "$pkgdir/usr/share/applications/io.unom.punktfunk.starthost.desktop"
+  # Opens the web console signed in: a person's own inside their seat, the operator's elsewhere.
+  install -Dm0644 "$R/packaging/linux/io.unom.punktfunk.webconsole.desktop" \
+    "$pkgdir/usr/share/applications/io.unom.punktfunk.webconsole.desktop"
   local sz png
   for sz in 22x22 48x48; do
     for png in "$R"/packaging/linux/icons/hicolor/$sz/apps/*.png; do
@@ -298,7 +305,6 @@ package_punktfunk-host() {
   done
   # headless session helpers + env templates + OpenAPI doc
   install -Dm0755 "$R/scripts/headless/run-headless-kde.sh"  "$pkgdir/usr/share/punktfunk/headless/run-headless-kde.sh"
-  install -Dm0755 "$R/scripts/headless/run-headless-sway.sh" "$pkgdir/usr/share/punktfunk/headless/run-headless-sway.sh"
   install -Dm0644 "$R/scripts/headless/kde-authorized"       "$pkgdir/usr/share/punktfunk/headless/kde-authorized"
   install -Dm0644 "$R/scripts/headless/punktfunk-sink.conf"  "$pkgdir/usr/share/punktfunk/headless/punktfunk-sink.conf"
   install -Dm0644 "$R/scripts/host.env.example"              "$pkgdir/usr/share/punktfunk/host.env.example"
@@ -449,6 +455,7 @@ package_punktfunk-seats() {
   install -Dm0644 "$R/packaging/linux/65-punktfunk-seats.rules" "$pkgdir/usr/lib/udev/rules.d/65-punktfunk-seats.rules"
   # The door: the box's host as a system service, and the root helper the console turns it on with.
   install -Dm0755 "$R/packaging/linux/door-helper" "$pkgdir/usr/libexec/punktfunk/door-helper"
+  install -Dm0755 "$R/packaging/linux/door-remove.sh" "$pkgdir/usr/libexec/punktfunk/door-remove"
   for f in punktfunk-door.service punktfunk-web-door.service punktfunk-door-on@.service punktfunk-door-off@.service; do
     install -Dm0644 "$R/packaging/linux/$f" "$pkgdir/usr/lib/systemd/system/$f"
   done
@@ -498,9 +505,10 @@ package_punktfunk-web() {
 
 package_punktfunk-scripting() {
   pkgdesc="punktfunk plugin/script runner (Effect SDK on bun) — supervises host automation scripts + punktfunk-plugin-* packages"
-  # bubblewrap builds each plugin's sandbox; the runner starts no plugin without it. The runtime is
-  # punktfunk-bun's private bun (it import()s the operator's .ts plugins), pinned to this build.
-  depends=('bubblewrap' "punktfunk-bun=${pkgver}-${pkgrel}")
+  # bubblewrap builds each plugin's sandbox; the runner starts no plugin without it. A network
+  # plugin's namespace comes from util-linux's unshare, and passt's pasta connects it. The runtime
+  # is punktfunk-bun's private bun (it import()s the operator's .ts plugins), pinned to this build.
+  depends=('bubblewrap' 'passt' 'util-linux' "punktfunk-bun=${pkgver}-${pkgrel}")
   install=punktfunk-scripting.install
   backup=('etc/apparmor.d/punktfunk-scripting')
   local R; R="$(_repo)"
@@ -511,14 +519,22 @@ package_punktfunk-scripting() {
   printf '%s\n' '#!/bin/sh' 'exec /usr/lib/punktfunk-bun/bun /usr/share/punktfunk-scripting/runner-cli.js "$@"' \
     > "$pkgdir/usr/bin/punktfunk-scripting"
   chmod 0755 "$pkgdir/usr/bin/punktfunk-scripting"
-  # systemd USER unit — installed but NOT auto-enabled (opt-in). Enable once you have automation:
-  #   systemctl --user enable --now punktfunk-scripting
+  # systemd USER unit. The .install scriptlet enables it for every user on a first install;
+  # opt out with `systemctl --user mask punktfunk-scripting`.
   install -Dm0644 "$R/scripts/punktfunk-scripting.service" "$pkgdir/usr/lib/systemd/user/punktfunk-scripting.service"
+  install -Dm0644 "$R/scripts/punktfunk-scripting-seat@.service" \
+    "$pkgdir/usr/lib/systemd/user/punktfunk-scripting-seat@.service"
   # Where AppArmor restricts unprivileged user namespaces, the generator trades the unit's namespace
   # sandbox for this profile.
   install -Dm0644 "$R/packaging/linux/apparmor/punktfunk-scripting" "$pkgdir/etc/apparmor.d/punktfunk-scripting"
   install -Dm0755 "$R/packaging/linux/punktfunk-scripting-apparmor.generator" \
     "$pkgdir/usr/lib/systemd/user-generators/punktfunk-scripting-apparmor"
+  # The generator starts each runner through one of these. A profile attaches by path, so each
+  # profile has a file of its own.
+  install -Dm0755 "$R/packaging/linux/punktfunk-scripting-apparmor-confined" \
+    "$pkgdir/usr/lib/punktfunk-scripting/apparmor-confined"
+  install -Dm0755 "$R/packaging/linux/punktfunk-scripting-apparmor-confined" \
+    "$pkgdir/usr/lib/punktfunk-scripting/apparmor-confined-seat"
   install -Dm0644 "$R/LICENSE-MIT"    "$pkgdir/usr/share/licenses/punktfunk-scripting/LICENSE-MIT"
   install -Dm0644 "$R/LICENSE-APACHE" "$pkgdir/usr/share/licenses/punktfunk-scripting/LICENSE-APACHE"
 }

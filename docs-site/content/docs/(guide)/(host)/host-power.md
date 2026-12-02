@@ -9,13 +9,8 @@ Sleep the host from the couch when you're done, and [wake it](/docs/wake-on-lan)
 - **Web console:** **Host** → the **⋯** beside the host's name. Each action asks for your console
   password.
 - **Paired client:** the host's menu, where **Wake host** appears when it sleeps. The rows appear
-  only for a device with the **Host power** grant. Restart and shut down ask before they run.
-
-## Who may do it
-
-- The **web console** always can.
-- A **paired device** needs the **Host power** grant ([access levels](/docs/access-levels)). Full
-  control includes it; Controller only and View only don't.
+  only for a device with the **Host power** grant, which Full control includes
+  ([access levels](/docs/access-levels)). Restart and shut down ask before they run.
 
 ## What happens
 
@@ -52,5 +47,6 @@ Moonlight clients have no power actions.
 same way and the service comes straight back. The console offers it when a
 [setting](/docs/configuration#settings-in-the-web-console) applies only after a restart.
 
-It needs a service to start the host again: `punktfunk-host` as a user service on Linux, the
-Punktfunk Host service on Windows. A host started by hand in a terminal shows it as unavailable.
+It needs something to start the host again: `punktfunk-host` as a user service on Linux, the
+Punktfunk Host service on Windows, the Punktfunk Host app on a Mac. A host started by hand in a
+terminal shows it as unavailable.

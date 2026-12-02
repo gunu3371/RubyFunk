@@ -12,10 +12,81 @@ use crate::{CursorChannelSender, CursorForwardSender, EncodeCtlSender, SetEncode
 #[cfg(target_os = "linux")]
 use anyhow::Result;
 
+/// What [`open_display`] captures and how. Named fields, as [`VirtualOutputOpts`].
+#[cfg(target_os = "macos")]
+pub struct DisplayCaptureOpts {
+    /// The `CGDirectDisplayID` to capture.
+    pub display_id: u32,
+    /// The size frames arrive at. The display's own pixel size captures it unscaled; any
+    /// other size scales the whole display into it, with bars where the shape differs.
+    pub width: u32,
+    pub height: u32,
+    /// The wire rate. The capture delivers no faster.
+    pub stream_hz: u32,
+    /// The session's negotiated format: `hdr`, `ten_bit_sdr`, `chroma_444`, `full_range`.
+    pub output: pf_frame::OutputFormat,
+    /// The session forwards the pointer: [`crate::CursorSource`] reports it, and frames leave
+    /// it out while the client draws it.
+    pub metadata_cursor: bool,
+    /// Held for the capture's life: the display's lease.
+    pub keepalive: Box<dyn Send>,
+}
+
+/// ScreenCaptureKit capture of one display. Frames are [`pf_frame::FramePayload::PixelBuffer`].
+#[cfg(target_os = "macos")]
+pub fn open_display(opts: DisplayCaptureOpts) -> anyhow::Result<Box<dyn crate::Capturer>> {
+    crate::macos::open(opts)
+}
+
+/// Whether the system reports the pointer's image now, so a capture can leave the pointer out
+/// of its frames for the client to draw.
+#[cfg(target_os = "macos")]
+pub fn pointer_image_readable() -> bool {
+    crate::macos::pointer_image_readable()
+}
+
+/// Whether this process holds the Screen Recording grant. Never prompts.
+#[cfg(target_os = "macos")]
+pub fn screen_capture_access() -> bool {
+    objc2_core_graphics::CGPreflightScreenCaptureAccess()
+}
+
+/// [`open_display`] without the Screen Recording grant. A grant takes effect only after the host
+/// restarts, so a retry can't help.
+#[cfg(target_os = "macos")]
+#[derive(Debug)]
+pub struct NoScreenRecording;
+
+#[cfg(target_os = "macos")]
+impl std::fmt::Display for NoScreenRecording {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("this process has no Screen Recording grant")
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl std::error::Error for NoScreenRecording {}
+
+#[cfg(target_os = "macos")]
+impl NoScreenRecording {
+    /// The sentence the client shows.
+    pub fn user_message(&self) -> &'static str {
+        "The host isn't allowed to record its screen. Its owner can allow it in the host's System \
+         Settings; the web console shows how."
+    }
+}
+
+/// Ask for the Screen Recording grant. The system prompts at most once per process identity;
+/// `true` only when the grant is already in place.
+#[cfg(target_os = "macos")]
+pub fn request_screen_capture_access() -> bool {
+    objc2_core_graphics::CGRequestScreenCaptureAccess()
+}
+
 /// Least zero-copy pool depth asked of a compositor. 2 is what every producer already
 /// serves; the negotiated depth minus the hold reserve is the deferred-requeue budget.
 pub const POOL_MIN: i32 = 2;
-/// KWin ≥ 6.2 offers `Range(3, 2, 4)` as a driver stream, so its default 3 wins any
+/// KWin ≥ 6.0.3 offers `Range(3, 2, 4)` as a driver stream, so its default 3 wins any
 /// intersection that contains it, and a pool of 3 spares one hold while the encoder keeps
 /// two frames in flight. A minimum of 4 is the only ask that moves it.
 pub const KWIN_POOL_MIN: i32 = 4;
@@ -26,28 +97,28 @@ pub const KWIN_POOL_MAX: i32 = 4;
 /// Encode-backend facts the Linux zero-copy negotiation needs, resolved once
 /// by the host facade and passed in so capture never calls back into encode.
 #[cfg(target_os = "linux")]
-#[derive(Clone, Default)]
+#[derive(Clone, Default, PartialEq)]
 pub struct ZeroCopyPolicy {
     /// VAAPI (AMD/Intel): hand raw dmabufs through instead of the EGL→CUDA
-    /// import (`encode::linux_zero_copy_is_vaapi`).
+    /// import (`pf_encode` `Resolved::zero_copy_is_vaapi`).
     pub backend_is_vaapi: bool,
     /// GPU-resident frames (everything but software). Phrases the CPU-fallback
-    /// warning (`encode::resolved_backend_is_gpu`).
+    /// warning (`pf_encode` `Resolved::is_gpu`).
     pub backend_is_gpu: bool,
     /// This session encodes PyroWave: the wavelet encoder's Vulkan device
     /// imports raw dmabufs on any vendor, so take raw-dmabuf passthrough.
     /// Per-session, unlike `backend_is_vaapi`.
     pub pyrowave_session: bool,
-    /// Encoder can ingest producer-native NV12 (`pf_encode::linux_native_nv12_ok`:
+    /// Encoder can ingest producer-native NV12 (`pf_encode` `Resolved::native_nv12_ok`:
     /// the AMD/Intel passthrough or NVENC's raw lane). Every other arm takes
     /// packed RGB; PyroWave must never see NV12.
     pub native_nv12_session: bool,
-    /// Encoder can ingest packed 10-bit PQ CUDA (`pf_encode::linux_hdr_cuda_ok`,
+    /// Encoder can ingest packed 10-bit PQ CUDA (`pf_encode` `Resolved::hdr_cuda_ok`,
     /// direct-SDK NVENC only). No other arm reads those 2:10:10:10 words as
     /// anything but garbage, so do not produce them unless this holds.
     pub hdr_cuda_ok: bool,
     /// The NVENC encoder takes held dmabufs and lets its zero-copy worker convert them
-    /// straight into its input slots (`pf_encode::linux_nvenc_raw_dmabuf_ok`). The capture
+    /// straight into its input slots (`pf_encode` `Resolved::nvenc_raw_dmabuf_ok`). The capture
     /// then imports nothing; a producer that cannot be held keeps the import path.
     pub nvenc_raw_dmabuf: bool,
     /// The gamescope producer fixates a tiled modifier (`pf_vdisplay::gamescope_tiled_capture`).
@@ -55,6 +126,10 @@ pub struct ZeroCopyPolicy {
     pub gamescope_tiled: bool,
     /// Per-fourcc modifiers the session's direct encoder import proved. Empty keeps LINEAR.
     pub encoder_modifiers: Vec<(u32, Vec<u64>)>,
+    /// The whole offer for a producer's own NV12/P010, LINEAR (0) included, as the session's
+    /// encoder reads them (`pf_encode` `Resolved::planar_capture_modifiers`). `None` keeps
+    /// LINEAR; an empty list offers no planar format.
+    pub planar_modifiers: Option<Vec<u64>>,
 }
 
 #[cfg(target_os = "linux")]
@@ -79,7 +154,13 @@ pub fn capturer_supports_hdr() -> bool {
 pub fn capturer_supports_hdr() -> bool {
     true
 }
-#[cfg(not(any(target_os = "linux", target_os = "windows")))]
+/// macOS: ScreenCaptureKit composes 10-bit BT.2100 PQ for a canonical HDR10 display; checked on
+/// macOS 27.0.
+#[cfg(target_os = "macos")]
+pub fn capturer_supports_hdr() -> bool {
+    true
+}
+#[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
 pub fn capturer_supports_hdr() -> bool {
     false
 }
@@ -103,7 +184,12 @@ pub fn capturer_supports_444(encoder_ingests_rgb_444: bool) -> bool {
     // full-chroma, so Welcome chroma is real regardless of HDR.
     encoder_ingests_rgb_444
 }
-#[cfg(not(any(target_os = "linux", target_os = "windows")))]
+/// macOS: ScreenCaptureKit delivers `BGRA` for 4:4:4, so the encoder converts RGB itself.
+#[cfg(target_os = "macos")]
+pub fn capturer_supports_444(encoder_ingests_rgb_444: bool) -> bool {
+    encoder_ingests_rgb_444
+}
+#[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
 pub fn capturer_supports_444(_encoder_ingests_rgb_444: bool) -> bool {
     false
 }
@@ -193,6 +279,9 @@ pub struct VirtualOutputOpts {
     /// Read the pointer from gamescope's nested Xwaylands: its node carries no
     /// `SPA_META_Cursor`. `None` everywhere else.
     pub gamescope_cursor: Option<crate::GamescopeCursorTargets>,
+    /// Sessions may share this node's screen: an open takes its frames from the stream
+    /// already on the node, since a reliable producer feeds one PipeWire link only.
+    pub share: bool,
     /// Capture this output directly first. Skipped without zero-copy (it delivers dmabufs
     /// only) or under `PUNKTFUNK_DIRECT_CAPTURE=0`.
     pub direct: Option<DirectOutput>,
@@ -208,6 +297,19 @@ pub struct NoPipeWireNode;
 impl std::fmt::Display for NoPipeWireNode {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("direct capture refused and the backend has no PipeWire node")
+    }
+}
+
+/// The node's one stream is held in a format this open's encoder does not take, and its own
+/// stream got no frame: a reliable producer feeds one link. Retrying cannot help.
+#[cfg(target_os = "linux")]
+#[derive(Debug)]
+pub struct SharedCaptureTaken;
+
+#[cfg(target_os = "linux")]
+impl std::fmt::Display for SharedCaptureTaken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("shared capture is taken in another format")
     }
 }
 
@@ -229,8 +331,9 @@ pub fn open_virtual_output(
 ) -> Result<Box<dyn Capturer>> {
     let knobs = Knobs::from_env();
     let try_direct = opts.allow_zerocopy && knobs.direct_capture;
-    let mut refused =
-        anyhow::anyhow!("direct capture off (software encoder or PUNKTFUNK_DIRECT_CAPTURE=0)");
+    let mut refused = anyhow::anyhow!(
+        "direct capture off (software encoder, or the direct_capture setting is off)"
+    );
     if let Some(direct) = opts.direct.take().filter(|_| try_direct) {
         let name = direct.output_name;
         let policy = (direct.policy)();

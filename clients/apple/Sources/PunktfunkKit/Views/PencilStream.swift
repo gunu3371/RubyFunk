@@ -3,16 +3,17 @@
 // Every sample carries the COMPLETE pen state (in-range/touching/buttons + all axes) — the
 // host diffs consecutive samples and synthesizes down/up/button transitions itself, so a lost
 // datagram self-heals and this file never sends edge events. Three sources feed one stream:
-// UITouch contacts (with coalesced samples for full 240 Hz fidelity), the hover gesture
-// (zOffset > 0 distinguishes a hovering Pencil from a trackpad pointer), and
+// UITouch contacts (with coalesced samples for full 240 Hz fidelity), the view's
+// Pencil-only hover recognizer, and
 // UIPencilInteraction (squeeze held → barrel 1, double-tap → a momentary barrel 2 —
 // Apple Pencil has no hardware eraser end or barrel buttons, so these mappings are how
 // host-side apps get their stylus button/eraser affordances).
 //
-// HEARTBEAT (wire contract — see `PunktfunkPenSample` in punktfunk_core.h): while the pen is
-// in range or touching, the last sample repeats every ≤100 ms even when nothing changed.
-// UIKit is silent for a stationary Pencil, and the host force-releases the stroke after
-// 200 ms without samples (its dead-client failsafe) — the timer keeps a held stroke alive.
+// HEARTBEAT (wire contract — see `PUNKTFUNK_PEN_TOUCH_TIMEOUT_MS` in punktfunk_core.h): while
+// the pen is in range or touching, the last sample repeats every ≤100 ms even when nothing
+// changed. UIKit is silent for a stationary Pencil, and the host force-releases the stroke after
+// `PUNKTFUNK_PEN_TOUCH_TIMEOUT_MS` without samples (its dead-client failsafe) — the timer keeps a
+// held stroke alive.
 
 #if os(iOS) || os(visionOS)
 import PunktfunkCore
@@ -23,10 +24,6 @@ final class PencilStream: NSObject {
 
     /// One assembled batch (≤ `PUNKTFUNK_PEN_BATCH_MAX` samples) ready for the connection.
     var send: (([PunktfunkPenSample]) -> Void)?
-    /// Proximity transitions (in-range ∪ touching) — drives the panel-rate boost while the
-    /// Pencil is near the glass. Fired from emit(), the choke point every state change exits
-    /// through.
-    var onProximity: ((Bool) -> Void)?
     /// View-space point → normalized [0,1] video coordinates (the letterbox mapping the
     /// touch path already uses). nil until a mode is negotiated — samples are dropped then.
     var videoNorm: ((CGPoint) -> (Float, Float)?)?
@@ -36,18 +33,19 @@ final class PencilStream: NSObject {
     /// Squeeze held (mapped to wire BARREL1).
     private var squeezeHeld = false
     /// Whether this device/Pencil pair has demonstrated hover — decides what a lift means:
-    /// hover-capable hardware keeps proximity (the hover recognizer owns the exit), anything
-    /// else leaves range on lift so the host never parks a phantom hovering pen.
+    /// hover-capable hardware stays in range for `liftGrace`, anything else leaves range on
+    /// lift so the host never parks a phantom hovering pen.
     private var sawHover = false
-    /// A hover gesture is live right now (routes ended-state hover callbacks to us even when
-    /// the recognizer's final zOffset reads 0).
-    private(set) var hoverActive = false
+    /// When a lift kept the pen in range. A hover sample clears it and the recognizer owns the
+    /// exit; otherwise the heartbeat leaves range `liftGrace` later. A Pencil pulled straight
+    /// off the glass starts no hover, so no recognizer `.ended` would ever come.
+    private var liftedAt: TimeInterval?
+    /// Room for the first hover sample after a lift; a Pencil that sends none has gone.
+    private static let liftGrace: TimeInterval = 0.15
     private var last = PencilStream.idleSample()
     private var heartbeat: Timer?
     /// When the last batch (event or keepalive) went out — the heartbeat tick's idle test.
     private var lastSendTs: TimeInterval = 0
-    /// The last proximity state surfaced through `onProximity` (transition detection).
-    private var lastProximity = false
 
     // MARK: - Contact path (UITouch, `.pencil` only)
 
@@ -59,6 +57,7 @@ final class PencilStream: NSObject {
         case .down, .move:
             touching = true
             inRange = true
+            liftedAt = nil
             // Coalesced samples restore the Pencil's full capture rate (UIKit delivers at
             // display cadence); oldest first, `dt_us` preserving their spacing. The whole run
             // is kept — emit() splits anything over the wire's batch cap.
@@ -73,9 +72,10 @@ final class PencilStream: NSObject {
             emit(batch)
         case .up:
             touching = false
-            // Hover-capable hardware: lift back to hover, the recognizer exits range later.
+            // Hover-capable hardware: lift back to hover until `liftGrace` runs out unclaimed.
             // Otherwise a lift IS the range exit (mirror of the host's GameStream heuristic).
             inRange = sawHover
+            liftedAt = sawHover ? CACurrentMediaTime() : nil
             var s = last
             s.pressure = 0
             s.state = stateBits()
@@ -89,19 +89,18 @@ final class PencilStream: NSObject {
         }
     }
 
-    // MARK: - Hover path (forwarded from the view's hover recognizer)
+    // MARK: - Hover path (the view's Pencil-only hover recognizer)
 
-    /// Returns whether the event was consumed as Pencil hover; `false` hands it back to the
-    /// pointer path. A hovering Pencil reports `zOffset > 0`; trackpad/mouse hover is 0.
-    func maybeHover(_ r: UIHoverGestureRecognizer, in view: UIView) -> Bool {
+    /// The recognizer admits `.pencil` only, so every event is the Pencil. `zOffset` is just
+    /// the distance: it never decides whose hover this is.
+    func hover(_ r: UIHoverGestureRecognizer, in view: UIView) {
         switch r.state {
         case .began, .changed:
-            guard r.zOffset > 0 || hoverActive else { return false }
-            hoverActive = true
             sawHover = true
             inRange = true
             touching = false
-            guard let (x, y) = videoNorm?(r.location(in: view)) else { return true }
+            liftedAt = nil
+            guard let (x, y) = videoNorm?(r.location(in: view)) else { return }
             var s = PencilStream.idleSample()
             s.state = stateBits()
             s.x = x
@@ -111,14 +110,11 @@ final class PencilStream: NSObject {
             s.azimuth_deg = Self.azimuthDeg(r.azimuthAngle(in: view))
             if #available(iOS 17.5, *) { s.roll_deg = Self.rollDeg(r.rollAngle) }
             emit([s])
-            return true
         case .ended, .cancelled, .failed:
-            guard hoverActive else { return false }
-            hoverActive = false
-            if !touching { release() }
-            return true
+            // A hover that ends on contact leaves the stroke alone.
+            if inRange, !touching { release() }
         default:
-            return hoverActive
+            break
         }
     }
 
@@ -128,13 +124,13 @@ final class PencilStream: NSObject {
     func reset() {
         if inRange || touching { release() }
         sawHover = false
-        hoverActive = false
         squeezeHeld = false
     }
 
     private func release() {
         touching = false
         inRange = false
+        liftedAt = nil
         var s = last
         s.pressure = 0
         s.state = 0
@@ -192,19 +188,14 @@ final class PencilStream: NSObject {
         }
         lastSendTs = CACurrentMediaTime()
         syncHeartbeat()
-        let near = inRange || touching
-        if near != lastProximity {
-            lastProximity = near
-            onProximity?(near)
-        }
     }
 
     /// The ≤100 ms keepalive while in range (see the file header): ONE long-lived 50 ms timer
     /// in `.common` run-loop mode, armed on range entry and torn down on exit. `.default`-mode
     /// scheduling pauses during run-loop tracking, where a stationary pen would silently cross
-    /// the host's 200 ms force-release mid-stroke; the old per-emit re-arm also churned the run
-    /// loop once per event during a stroke. The tick resends only after ≥50 ms of send silence,
-    /// so an active stroke costs nothing and the worst-case gap stays ≈100 ms — the wire bound.
+    /// the host's `PUNKTFUNK_PEN_TOUCH_TIMEOUT_MS` force-release mid-stroke. The tick resends
+    /// only after ≥50 ms of send silence, so an active stroke costs nothing and the worst-case
+    /// gap stays ≈100 ms — the wire bound. The tick also ends a lift no hover claimed.
     private func syncHeartbeat() {
         guard inRange || touching else {
             heartbeat?.invalidate()
@@ -216,6 +207,10 @@ final class PencilStream: NSObject {
             guard let self, self.inRange || self.touching else {
                 t.invalidate()
                 self?.heartbeat = nil
+                return
+            }
+            if let lifted = self.liftedAt, CACurrentMediaTime() - lifted >= Self.liftGrace {
+                self.release()
                 return
             }
             if CACurrentMediaTime() - self.lastSendTs >= 0.05 {
@@ -263,7 +258,8 @@ final class PencilStream: NSObject {
 }
 
 #if os(iOS)
-// Squeeze → barrel 1 held, tap → barrel 2 click. visionOS has no Apple Pencil interaction.
+// Squeeze → barrel 1 held, tap → barrel 2 click. iOS only: the visionOS 27 SDK marks
+// UIPencilInteraction visionOS 26.2+, above the visionOS 26 deployment target.
 extension PencilStream: UIPencilInteractionDelegate {
     @available(iOS 17.5, *)
     func pencilInteraction(

@@ -6,8 +6,8 @@ import XCTest
 /// Pins the macOS flagsChanged → modifier-VK resolution (InputCapture.resolveModifier).
 /// Modifier keys arrive only as flagsChanged, which carries no down-vs-up: the changed key
 /// is the event's keyCode, and the direction is recovered from the flag bits — with a
-/// held-state fallback for keyboards that omit the device-dependent L/R bits (the gap that
-/// used to silently drop Control when the transition was diffed from those bits alone).
+/// held-state fallback for keyboards that omit the device-dependent L/R bits (diffing those
+/// bits alone would silently drop Control).
 final class ModifierResolveTests: XCTestCase {
     /// Resolve with a fixed already-held answer for the fallback path.
     private func resolve(
@@ -82,6 +82,20 @@ final class ModifierResolveTests: XCTestCase {
     func testFnAndCapsLockResolveToNothing() {
         XCTAssertNil(resolve(keyCode: 63, rawFlags: 0x80_0000)) // Fn / Globe
         XCTAssertNil(resolve(keyCode: 57, rawFlags: 0x1_0000)) // Caps Lock
+    }
+
+    // MARK: Caps Lock, a lock state sent as a tap
+
+    func testCapsLockTapsOnEveryChangeOfState() {
+        let tap = InputCapture.capsLockTap
+        // The first state always goes out; the host's lock is unknown until then.
+        XCTAssertEqual(tap(57, 0x1_0100, nil).map { [$0.on, $0.tap] }, [true, true])
+        XCTAssertEqual(tap(57, 0x100, true).map { [$0.on, $0.tap] }, [false, true])
+        XCTAssertEqual(tap(57, 0x1_0100, false).map { [$0.on, $0.tap] }, [true, true])
+        // A repeat of the state the host already has toggles nothing.
+        XCTAssertEqual(tap(57, 0x1_0100, true).map { [$0.on, $0.tap] }, [true, false])
+        // Shift with Caps Lock on is Shift's.
+        XCTAssertNil(tap(56, 0x1_0102, true))
     }
 }
 #endif

@@ -12,9 +12,10 @@ import {
 } from "@/api/gen/native/native";
 import { useApprovePendingDevice } from "@/api/pairing";
 import { usePasswordFailure } from "@/components/password-confirm";
-import { ROW } from "@/components/stagger";
+import { ROW, ROW_EXIT } from "@/components/stagger";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { deviceCode } from "@/lib/format";
 import { fmtAge } from "@/lib/utils";
 import { m } from "@/paraglide/messages";
 import { ApproveDialog } from "./ApproveDialog";
@@ -81,7 +82,11 @@ export const WaitingRow: FC<{
 	details?: ReactNode;
 	actions: ReactNode;
 }> = ({ lead, title, details, actions }) => (
-	<motion.li variants={ROW} className="flex items-center gap-3 py-3">
+	<motion.li
+		variants={ROW}
+		exit={ROW_EXIT}
+		className="flex items-center gap-3 py-3"
+	>
 		<div className="flex size-6 shrink-0 items-center justify-center text-muted-foreground">
 			{lead}
 		</div>
@@ -133,7 +138,7 @@ export const PendingRow: FC<{
 				? m.devices_will_play_as({ name: p.profile.display_name })
 				: null,
 			p.origin,
-			`${p.fingerprint.slice(0, 16)}…`,
+			deviceCode(p.fingerprint),
 		]
 			.filter(Boolean)
 			.join(" · ")}

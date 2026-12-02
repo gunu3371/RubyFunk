@@ -1,5 +1,5 @@
-// PunktfunkClient — the macOS client app (also runs unbundled via swift run).
-// Hosts grid → trust-on-first-use → StreamView (AVSampleBufferDisplayLayer HEVC) + input.
+// PunktfunkClient — the Apple client app on macOS, iOS, tvOS and visionOS (the macOS build also
+// runs unbundled via swift run). Hosts grid → trust-on-first-use → StreamView + input.
 
 #if os(macOS)
 import AppKit
@@ -24,6 +24,7 @@ struct PunktfunkClientApp: App {
         // Before anything touches the core, so its first lines (identity load, the first connect's
         // transport setup) land in the log ring "Send logs to host" uploads.
         CoreLog.install()
+        ConsoleBridge.setLanguages()
         #if os(iOS) || os(visionOS)
         // Put Geist on the navigation titles before any bar is built.
         BrandTheme.apply()
@@ -32,8 +33,9 @@ struct PunktfunkClientApp: App {
     }
 
     /// The identity's first load is blocking Keychain work, and most of its callers sit on the
-    /// main actor. Loaded here, off it, they find both halves cached. The decoder probes follow:
-    /// each is a one-off decode or shader compile that would otherwise sit on the first connect.
+    /// main actor. Loaded here, off it, they find both halves cached. The decoder probes and the
+    /// presenter's pipelines follow: each is a one-off decode or shader compile that would
+    /// otherwise sit on the first connect.
     private static func warmAtLaunch() {
         #if DEBUG
         if ScreenshotMode.isActive { return }
@@ -46,6 +48,7 @@ struct PunktfunkClientApp: App {
             _ = AV1.hardwareDecodeSupported
             _ = Stage444Probe.hwDecode444_8bit
             _ = Stage444Probe.hwDecode444_10bit
+            MetalVideoPresenter.warm()
         }
     }
 
@@ -76,8 +79,8 @@ struct PunktfunkClientApp: App {
             .tint(.brand)
             #endif
             // Geist Sans at each platform's own body size: the default for unstyled text, form
-            // rows and fields. The phone's 17 pt shrank every tvOS control (29 pt there) and
-            // bloated every Mac one (13 pt); views with an explicit size use `.geist(…)`.
+            // rows and fields. The phone's 17 pt would shrink every tvOS control (29 pt there) and
+            // bloat every Mac one (13 pt); views with an explicit size use `.geist(…)`.
             #if os(tvOS)
             .font(.geist(29, relativeTo: .body))
             #elseif os(macOS)
@@ -86,9 +89,8 @@ struct PunktfunkClientApp: App {
             .font(.geist(17, relativeTo: .body))
             #endif
         }
-        // The Stream menu (Release Mouse ⌃⌥⇧Q, Disconnect ⌃⌥⇧D, Show/Hide Statistics ⌃⌥⇧S —
-        // the cross-client Ctrl+Alt+Shift set) — a real menu bar on macOS, hardware-keyboard
-        // shortcuts on iPad. tvOS has neither.
+        // The Stream menu: the menu bar on macOS, the app menu on iPad and Vision Pro. tvOS has
+        // neither.
         #if os(macOS)
         .commands {
             StreamCommands()
@@ -121,10 +123,11 @@ struct PunktfunkClientApp: App {
         }
         .defaultSize(width: 720, height: 540)
         Settings {
-            // A separate scene — `.tint` does not cross scene boundaries, so re-apply the brand
-            // tint here or the Preferences window falls back to the (unreliable) asset accent.
+            // A separate scene: tint and font do not cross scene boundaries, so both are applied
+            // again here. Without them the window falls back to the asset accent and system type.
             SettingsView()
                 .tint(.brand)
+                .font(.geist(13, relativeTo: .body))
         }
         #endif
     }

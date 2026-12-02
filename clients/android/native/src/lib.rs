@@ -8,18 +8,15 @@
 //! languages meet.
 //!
 //! Why Rust-heavy: Kotlin cannot `import` the cbindgen C header the way Swift can, so a native
-//! bridge is unavoidable. Writing it in Rust lets the Android client reuse the Linux client's
-//! orchestration verbatim — audio jitter ring, the VK keymap inverse, latency/skew math, the
-//! input capture state machine, trust/pairing logic, **mDNS discovery** ([`discovery`], the same
-//! `mdns-sd` browse the Linux/Windows clients use) — instead of re-porting it into Kotlin. Kotlin
-//! keeps only the Android-framework surface it must (Compose UI, `SurfaceView`, input capture, the
-//! Wi-Fi `MulticastLock` + permission UX, Keystore identity).
+//! bridge is unavoidable. Writing it in Rust lets the Android client reuse the shared client code
+//! instead of re-porting it into Kotlin: the audio jitter policy, the trust store, pairing and
+//! **mDNS discovery** ([`discovery`], the same `mdns-sd` browse the Linux/Windows clients use).
 //!
 //! JNI symbols map to `io.unom.punktfunk.kit.NativeBridge` in the `:kit` Gradle module
-//! (`clients/android`). The surface: mDNS host discovery ([`discovery`]) and the session lifecycle
-//! in [`session`] — connect/pair + the trust surface, the per-plane pumps (video → AMediaCodec,
-//! audio ↔ AAudio, mic uplink), input, and rumble/HID feedback ([`feedback`]), and mid-session
-//! mode renegotiation.
+//! (`clients/android`). The surface includes: mDNS host discovery ([`discovery`]) and the session
+//! lifecycle in [`session`] — connect/pair + the trust surface, the per-plane pumps (video →
+//! AMediaCodec, audio ↔ AAudio, mic uplink), input, and rumble/HID feedback ([`feedback`]), and
+//! mid-session mode renegotiation.
 
 use jni::objects::JObject;
 use jni::EnvUnowned;
@@ -36,10 +33,19 @@ mod audio_track;
 // `decode`'s AU intake rules, `test`-gated like `input_stall` so their table runs off-device.
 #[cfg(any(target_os = "android", test))]
 mod au_intake;
+// `decode`'s codec and picture rules, `test`-gated like `au_intake` so their tables run off-device.
+#[cfg(any(target_os = "android", test))]
+mod codec_format;
+// `decode`'s colour tags, `test`-gated like `au_intake` so their tables run off-device.
+#[cfg(any(target_os = "android", test))]
+mod colour;
 // The Skia console UI host (design/android-skia-console-port.md): the shared `pf-console-ui`
 // shell over EGL/GLES, on every ABI (the armv7 Skia archive is self-hosted — see Cargo.toml).
 #[cfg(target_os = "android")]
 mod console;
+// `console`'s surface lifecycle, `test`-gated like `run_end` so its table runs off-device.
+#[cfg(any(target_os = "android", test))]
+mod console_lifecycle;
 // "Send logs to host" and the log file behind it, `test`-gated on top of Android like
 // `audio_format`. `crash` turns the previous run's exit record into log lines.
 #[cfg(any(target_os = "android", test))]
@@ -49,6 +55,14 @@ mod logs;
 // AAudio callback arithmetic, `test`-gated on top of Android so its proof runs off-device.
 #[cfg(any(target_os = "android", test))]
 mod audio_format;
+// `audio`'s open and recovery rules, `test`-gated like `audio_format` so their tables run
+// off-device.
+#[cfg(any(target_os = "android", test))]
+mod audio_policy;
+// `decode`'s bring-up ladder and decoder pick, `test`-gated like `run_end` so their tests run
+// off-device.
+#[cfg(any(target_os = "android", test))]
+mod bring_up;
 #[cfg(target_os = "android")]
 mod decode;
 // Gated like `pf_client_core::discovery`, the browse it folds: the Linux and Windows host builds
@@ -58,11 +72,18 @@ mod discovery;
 // `decode`'s per-piece feed rules, `test`-gated like `au_intake` so their table runs off-device.
 #[cfg(any(target_os = "android", test))]
 mod feed_rules;
+// `decode`'s feed step, `test`-gated like `feed_rules` so its table runs off-device.
+#[cfg(any(target_os = "android", test))]
+mod feed_step;
 mod feedback;
+// `decode`'s AU tail trial, `test`-gated like `audio_format` so its proof runs off-device.
+#[cfg(any(target_os = "android", test))]
+mod hold;
 // `decode`'s hung-decoder checks, `test`-gated like `audio_format` so their proof runs off-device.
 #[cfg(any(target_os = "android", test))]
 mod input_stall;
-#[cfg(target_os = "android")]
+// The mic uplink; its open ladder is `test`-gated like `audio_format` so its walk runs off-device.
+#[cfg(any(target_os = "android", test))]
 mod mic;
 /// Tier-A DualSense pad audio: the 0xD1 plane rendered on the pad's own USB endpoint.
 mod pad_audio;
@@ -71,8 +92,11 @@ mod pad_audio;
 pub(crate) mod present;
 // The PyroWave lane: Vulkan compute decode + swapchain present, beside `decode`'s MediaCodec
 // path (design/pyrowave-codec-plan.md). Ungated so the host build compiles the dispatch; the
-// implementation inside is 64-bit-Android-only, like `pyrowave-sys`.
+// implementation inside is Android-only.
 mod pyro;
+// `pyro`'s present rules, `test`-gated like `run_end` so their tables run off-device.
+#[cfg(any(target_os = "android", test))]
+mod pyro_ring;
 // `decode`'s rung memory, `test`-gated like `input_stall` so its rules run off-device.
 #[cfg(any(target_os = "android", test))]
 mod rung_memory;
@@ -83,11 +107,16 @@ mod run_end;
 mod session;
 mod stats;
 mod sys;
+// `decode`'s vsync clock arithmetic, `test`-gated like `au_intake` so its table runs off-device.
+#[cfg(any(target_os = "android", test))]
+mod vsync_grid;
 // Ungated: pure `jni` + `punktfunk_core::wol` (no Android framework), so it links
 // into the host workspace build too. Kotlin only ever calls it on device.
 mod wol;
 // Ungated like `wol`: pure `jni` + `punktfunk_core::client::mgmt`.
 mod mgmt;
+// Ungated like `wol`: pure `jni` + `punktfunk_core::client::library_watch`.
+mod library_watch;
 // Ungated like `wol`: pure `jni` + `punktfunk_core::client` (the reachability probe). Kotlin calls
 // it off the main thread to light saved-host "online" pips independently of mDNS.
 mod probe;
@@ -96,7 +125,7 @@ mod pyrowave_quality;
 
 /// Every `log` record, teed: to logcat (via [`android_logger::AndroidLogger`]), into
 /// `pf_client_core::logring` and into the log file ([`logs::append`]) — the sources for "Send
-/// logs to host" ([`logs`]). The line mirrors the desktop `ring_layer`'s shape (wallclock,
+/// logs to host" ([`logs`]). The line mirrors the desktop `logring::RingLayer`'s shape (wallclock,
 /// level, target, message) so a bundle reads the same on the host's Logs page whichever client
 /// sent it. All three sinks share the crate's Info ceiling — the bundle gets exactly what
 /// logcat gets, which also keeps per-frame DEBUG chatter out of it by construction.
@@ -174,14 +203,37 @@ pub extern "system" fn JNI_OnLoad(
 
 /// `NativeBridge.nativeConsoleAvailable(): Boolean` — whether this `.so` carries the Skia
 /// console host ([`console`]). Kotlin asks before it calls any `nativeConsole*` symbol, so a
-/// build that ever drops the host on some ABI again degrades to the touch UI rather than an
-/// `UnsatisfiedLinkError`. Today: every Android ABI.
+/// build that drops the host on some ABI degrades to the touch UI rather than an
+/// `UnsatisfiedLinkError`. The `console` module's `cfg` decides it: every Android ABI carries it.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_io_unom_punktfunk_kit_NativeBridge_nativeConsoleAvailable(
     _env: EnvUnowned,
     _this: JObject,
 ) -> jni::sys::jboolean {
     cfg!(target_os = "android")
+}
+
+/// `NativeBridge.nativeSetLanguages(tags: String)` — word the Rust side's text in the first of
+/// `tags` that Punktfunk ships: a JSON array of BCP-47 tags, most preferred first. The console
+/// does this from its `languages`; call it first when the PyroWave row or the stats overlay's
+/// warnings are read with no console. Bad JSON leaves the language as it was.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_unom_punktfunk_kit_NativeBridge_nativeSetLanguages<'local>(
+    mut env: EnvUnowned<'local>,
+    _this: JObject<'local>,
+    tags: jni::objects::JString<'local>,
+) {
+    env.with_env(|env| -> jni::errors::Result<()> {
+        let tags = tags.try_to_string(env)?;
+        match serde_json::from_str::<Vec<String>>(&tags) {
+            Ok(tags) => {
+                pf_l10n::set_languages(&tags);
+            }
+            Err(e) => log::warn!("nativeSetLanguages: not a JSON array of tags: {e}"),
+        }
+        Ok(())
+    })
+    .resolve::<jni::errors::LogErrorAndDefault>()
 }
 
 /// The symbol `name` in the `dlopen` handle `lib`, as the fn-pointer type `F`; `None` when absent.

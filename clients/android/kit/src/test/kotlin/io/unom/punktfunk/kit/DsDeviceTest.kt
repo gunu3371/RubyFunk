@@ -225,8 +225,8 @@ class DsDeviceTest {
         assertEquals(32767, cal.gyroToWire(0, 30000))
         assertEquals(-32768, cal.gyroToWire(0, -30000))
         assertEquals(32767, cal.accelToWire(0, 30000))
-        // The capture logs this, and it is the discriminator the owed on-glass check reads: a pad
-        // whose blob was read declares its own resolution, the fallback declares the wire's.
+        // The capture logs this: a pad whose blob was read declares its own resolution, the
+        // fallback declares the wire's.
         assertTrue(cal.toString().startsWith("gyro 16/16/16 LSB/°·s"))
         assertTrue(DsDevice.MotionCal.NOMINAL.toString().startsWith("gyro 20/20/20 LSB/°·s"))
     }
@@ -258,9 +258,9 @@ class DsDeviceTest {
     }
 
     /**
-     * Anything unusable keeps the pre-calibration behaviour — accel on the nominal 8192 LSB/g,
-     * gyro straight through. A pad with no readable calibration is better off slightly mis-scaled
-     * than silent, so nothing here may zero motion.
+     * Anything unusable scales as [DsDevice.MotionCal.NOMINAL] does — accel on the nominal 8192
+     * LSB/g, gyro straight through. A pad with no readable calibration is better off slightly
+     * mis-scaled than silent, so nothing here may zero motion.
      */
     @Test
     fun unusableCalibrationFallsBackInsteadOfZeroing() {
@@ -345,6 +345,22 @@ class DsDeviceTest {
         assertEquals(1, DsDevice.ds5RumbleReport(DsDevice.Model.DUALSENSE, 0x00FF, 0)[4].toInt())
         // The Edge's output report is the 64-byte variant.
         assertEquals(64, DsDevice.ds5RumbleReport(DsDevice.Model.DUALSENSE_EDGE, 0, 0).size)
+    }
+
+    /** The USB report of `Ds5Feedback::speaker_enable_packet(0x64, 0x20)`: payload offset + 1. */
+    @Test
+    fun ds5SpeakerRouteReportSelectsTheSpeaker() {
+        val r = DsDevice.ds5SpeakerRouteReport(DsDevice.Model.DUALSENSE)
+        val want = ByteArray(48).also {
+            it[0] = 0x02
+            it[1] = 0xA0.toByte()
+            it[2] = 0x80.toByte()
+            it[6] = 0x64
+            it[8] = 0x20
+            it[38] = 0x02
+        }
+        assertEquals(want.toList(), r.toList())
+        assertEquals(64, DsDevice.ds5SpeakerRouteReport(DsDevice.Model.DUALSENSE_EDGE).size)
     }
 
     @Test

@@ -6,10 +6,13 @@ use super::rows::{Caption, Row, Tile};
 use super::{LibraryMsg, View};
 use crate::hosts::os_icon_name;
 use adw::prelude::*;
+use pf_l10n::client;
 use std::rc::Rc;
 
-/// The space between posters, across and down.
+/// The space between posters across a row, where the grid's columns are a natural poster wide.
 pub const GAP: i32 = 16;
+/// The space between posters across a phone's three columns.
+pub const COMPACT_GAP: i32 = 12;
 
 /// Show `row` in `holder`, keeping what the holder shows when it is the same kind of row.
 pub fn bind(holder: &gtk::Box, view: &Rc<View>, row: &Row) {
@@ -40,8 +43,8 @@ pub fn bind(holder: &gtk::Box, view: &Rc<View>, row: &Row) {
 }
 
 /// The holder's widget named `name`, shown and the others hidden; made by `make` the first
-/// time. A holder keeps one widget per kind of row, so a list item bound to a heading and then
-/// to a grid row builds each once.
+/// time. A holder keeps one widget per kind of row, so a holder bound to a heading and then to
+/// a grid row builds each once.
 fn reuse<W: IsA<gtk::Widget>>(holder: &gtk::Box, name: &str, make: impl FnOnce() -> W) -> W {
     let mut kept = None;
     let mut child = holder.first_child();
@@ -64,11 +67,11 @@ fn reuse<W: IsA<gtk::Widget>>(holder: &gtk::Box, name: &str, make: impl FnOnce()
 
 fn show(poster: &Poster, view: &View, tile: Tile, caption: Caption) {
     match tile {
-        Tile::Game(i) => match view.games.borrow().get(i) {
+        Tile::Game(i) => view.with_titles(|games| match games.get(i) {
             Some(g) => poster.show_game(view, g, caption),
             None => poster.show_nothing(),
-        },
-        Tile::Desktop => poster.show_desktop(),
+        }),
+        Tile::Desktop => poster.show_desktop(view),
     }
 }
 
@@ -77,8 +80,9 @@ fn show(poster: &Poster, view: &View, tile: Tile, caption: Caption) {
 /// hidden, for when the window widens again.
 fn posters(holder: &gtk::Box, view: &Rc<View>, tiles: &[Tile], caption: Caption) {
     let row = reuse(holder, "posters", || {
-        gtk::Box::builder().homogeneous(true).spacing(GAP).build()
+        gtk::Box::builder().homogeneous(true).build()
     });
+    row.set_spacing(view.column.get().1);
     let slots = view.columns.get().max(tiles.len()).max(1);
     let mut kids: Vec<gtk::Widget> =
         std::iter::successors(row.first_child(), |w| w.next_sibling()).collect();
@@ -100,9 +104,9 @@ fn posters(holder: &gtk::Box, view: &Rc<View>, tiles: &[Tile], caption: Caption)
     }
 }
 
-/// A band of posters that scrolls sideways, each at its natural width. Its tiles are kept and
-/// shown again like a grid row's, and it measures the same every time, so a band's height is
-/// known before it is drawn.
+/// A band of posters that scrolls sideways, each a grid column wide with the grid's gap, so
+/// the band stands on the grid's columns. Its tiles are kept and shown again like a grid
+/// row's, and it measures the same every time, so a band's height is known before it is drawn.
 fn band(holder: &gtk::Box, view: &Rc<View>, tiles: &[Tile], caption: Caption) {
     let scroller = reuse(holder, "band", || {
         gtk::ScrolledWindow::builder()
@@ -120,17 +124,19 @@ fn band(holder: &gtk::Box, view: &Rc<View>, tiles: &[Tile], caption: Caption) {
     else {
         return;
     };
+    let (width, gap) = view.column.get();
+    row.set_spacing(gap);
     let mut kids: Vec<gtk::Widget> =
         std::iter::successors(row.first_child(), |w| w.next_sibling()).collect();
     while kids.len() < tiles.len() {
         let p = Poster::new(view);
-        p.set_fixed();
         row.append(p.widget());
         kids.push(p.widget().clone().upcast());
     }
     for (i, w) in kids.iter().enumerate() {
         w.set_visible(i < tiles.len());
         if let (Some(tile), Some(p)) = (tiles.get(i), Poster::of(w)) {
+            p.set_fixed(width);
             show(&p, view, *tile, caption);
         }
     }
@@ -156,9 +162,9 @@ fn desktops(view: &Rc<View>) -> gtk::Widget {
                 .build(),
         );
         let what = if d.playing.is_empty() {
-            "Desktop".to_string()
+            client::lib_desktop().to_string()
         } else {
-            format!("Resume {}", d.playing)
+            client::lib_resume_title(&d.playing)
         };
         text.append(
             &gtk::Label::builder()
@@ -174,7 +180,7 @@ fn desktops(view: &Rc<View>) -> gtk::Widget {
         let button = gtk::Button::builder()
             .child(&inner)
             .css_classes(["card", "pf-desktop-tile"])
-            .tooltip_text(format!("Stream {}'s desktop", d.name))
+            .tooltip_text(client::lib_desktop_stream_host(&d.name))
             .build();
         button.set_size_request(240, -1);
         let sender = view.sender.clone();

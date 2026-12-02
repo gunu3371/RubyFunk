@@ -22,7 +22,7 @@
 use super::audio_control;
 use super::devnode_api::{
     bind_driver, create_media_devnode, devnode_inf_path, devnode_multi_sz_prop, instance_id,
-    media_class_devs, pv_bytes, pv_guid, pv_string, read_devparam_dword, wide,
+    media_class_devs, name_devnode, pv_bytes, pv_guid, pv_string, read_devparam_dword, wide,
     write_devparam_dword, BorrowedVariant, DevInfoSet,
 };
 use anyhow::{anyhow, bail, Context, Result};
@@ -45,6 +45,8 @@ use windows::Win32::UI::Shell::PropertiesSystem::IPropertyStore;
 pub const PFDS_TAG: u32 = 0x5046_4453;
 /// Creation DeviceDesc. The INF overwrites it; [`PAD_INDEX_VALUE`] is the durable marker.
 const DEVNODE_DESC: &str = "Punktfunk Pad Audio";
+/// Adapter half of the endpoint's name, and the devnode FriendlyName it is rebuilt from.
+const DEVICE_NAME: &str = "DualSense Wireless Controller";
 const SSS_HWID: &str = "ROOT\\SteamStreamingSpeakers";
 /// Devnode `Device Parameters` slot (REG_DWORD). The uninstall sweep matches on it.
 pub const PAD_INDEX_VALUE: &str = "PunktfunkPadIndex";
@@ -65,13 +67,13 @@ const STAMP_ATTEMPTS: usize = 5;
 const STAMP_SETTLE: Duration = Duration::from_millis(1200);
 
 /// One provisioned pad-audio endpoint. Persistent across host restarts;
-/// [`remove`] is tests and the `pad-endpoint remove` hatch only.
+/// [`remove`] runs only for a re-mint and the `pad-endpoint remove` hatch.
 #[derive(Debug, Clone)]
 pub struct PadEndpoint {
     /// WASAPI id. Empty from [`find`] when the devnode exists but the endpoint never registered.
     pub endpoint_id: String,
     pub device_instance: String,
-    /// Byte 23 of the stamped container GUID.
+    /// Last byte of the stamped container GUID (byte 23 of its registry blob).
     pub pad_index: u8,
     /// Stamp stored but not served: AudioEndpointBuilder + Audiosrv must restart.
     /// Startup may do one restart; nobody else acts on this mid-flight.
@@ -165,7 +167,7 @@ fn stamps_for(pad_index: u8) -> [Stamp; 7] {
         Stamp {
             label: "device-name",
             key: PKEY_ENDPOINT_DEVICE_NAME,
-            value: StampValue::Str("DualSense Wireless Controller"),
+            value: StampValue::Str(DEVICE_NAME),
         },
         Stamp {
             label: "container-id",
@@ -685,8 +687,7 @@ fn registry_stamp(endpoint_id: &str, stamps: &[&Stamp]) -> Result<()> {
     use winreg::enums::HKEY_LOCAL_MACHINE;
     use winreg::RegKey;
     let guid = endpoint_guid_part(endpoint_id)?;
-    // Hive follows direction. Hardcoding Render made the minted mic's capture
-    // fallback stamp a non-existent `…\Render\{capture-guid}\Properties`.
+    // Hive follows direction: a capture id has no `…\Render\{capture-guid}\Properties`.
     let path = format!(r"{}\{guid}\Properties", mmdev_path_for(endpoint_id));
     grant_system_full_control(&path)
         .with_context(|| format!("make {path} writable (registry stamp route)"))?;
@@ -730,8 +731,9 @@ pub fn served_blob(endpoint_id: &str, key: &PROPERTYKEY) -> Option<Vec<u8>> {
 }
 
 /// Idempotent pad-audio provision for one slot: reuse or create the devnode,
-/// bind SSS, wait, stamp DualSense identity, undo a default-playback flip.
-/// Host startup, not per session. COM thread; WASAPI objects never leave it.
+/// bind SSS, wait, name the devnode, stamp DualSense identity, undo a
+/// default-playback flip. Host startup, not per session. COM thread; WASAPI
+/// objects never leave it.
 pub fn ensure(pad_index: u8) -> Result<PadEndpoint> {
     anyhow::ensure!(pad_index < 8, "pad index out of range (0..=7): {pad_index}");
     wasapi::initialize_mta()
@@ -749,6 +751,7 @@ pub fn ensure(pad_index: u8) -> Result<PadEndpoint> {
             wait_for_endpoint(&device_instance, wasapi::Direction::Render, ENDPOINT_WAIT)?
         }
     };
+    name_devnode(&device_instance, DEVICE_NAME);
     // Stamp until it stays. On a fresh endpoint the write lands, an immediate
     // check reports served, then AEB reverts the three format keys. Check after
     // STAMP_SETTLE. A false `needs_aeb_kick` restarts the machine audio stack
@@ -794,7 +797,7 @@ pub fn ensure(pad_index: u8) -> Result<PadEndpoint> {
     })
 }
 
-/// Best-effort teardown (`pnputil /remove-device`). Tests and the
+/// Best-effort teardown (`pnputil /remove-device`). A re-mint and the
 /// `pad-endpoint remove` hatch only; endpoints are persistent.
 pub fn remove(pe: &PadEndpoint) {
     match pf_paths::remove_device(&pe.device_instance) {
@@ -1103,7 +1106,7 @@ pub fn validate(mut pe: PadEndpoint, may_remint: bool) -> PadEndpoint {
 }
 
 /// The in-session half of [`validate`], on an endpoint the streamer has already shown: no
-/// re-mint, since the streamer holds this endpoint id for its life.
+/// re-mint, since the streamer holds this endpoint id for its life. Tells the health listener.
 pub fn repair_shown(pad_index: u8, endpoint_id: &str) {
     let Some(pe) = endpoint_for(pad_index).filter(|pe| pe.endpoint_id == endpoint_id) else {
         return;
@@ -1113,6 +1116,7 @@ pub fn repair_shown(pad_index: u8, endpoint_id: &str) {
         outcome = reshape_and_probe(&pe);
     }
     record_verdict(&pe, &outcome);
+    health_changed();
 }
 
 /// Re-mint the devnode by hand and run the ladder on the fresh endpoint: the `pad-endpoint
@@ -1134,6 +1138,8 @@ pub fn remint(pe: &PadEndpoint) -> Result<PadEndpoint> {
 /// What the `pad_audio` diagnostics row reports.
 pub enum PadAudioHealth {
     Off,
+    /// The provisioning worker is still running; no verdict yet.
+    Provisioning,
     NotProvisioned,
     Ok {
         slots: usize,
@@ -1149,6 +1155,9 @@ pub fn health() -> PadAudioHealth {
         return PadAudioHealth::Off;
     }
     let Some(eps) = PROVISIONED.get() else {
+        if PROVISIONING.load(std::sync::atomic::Ordering::SeqCst) {
+            return PadAudioHealth::Provisioning;
+        }
         return PadAudioHealth::NotProvisioned;
     };
     match eps
@@ -1160,17 +1169,34 @@ pub fn health() -> PadAudioHealth {
     }
 }
 
+/// Runs each time [`health`] may have changed: provisioning settled, or a pad's verdict moved.
+static ON_HEALTH_CHANGE: OnceLock<fn()> = OnceLock::new();
+
+/// Register the [`health`] listener, and call it now if no provisioning is in flight: a worker
+/// that settled before this call found no listener to tell.
+pub fn on_health_change(f: fn()) {
+    if ON_HEALTH_CHANGE.set(f).is_ok() && !PROVISIONING.load(std::sync::atomic::Ordering::SeqCst) {
+        f();
+    }
+}
+
+fn health_changed() {
+    if let Some(f) = ON_HEALTH_CHANGE.get() {
+        f();
+    }
+}
+
 /// Host-startup pre-provision: COM worker `ensure()`s slots `0..N`, at most
 /// one AEB+Audiosrv restart if a stamp is stored-but-not-served, then
-/// publishes for [`endpoint_for`]. Failure logs once and leaves the feature
-/// off — the pad still works, without audio.
+/// publishes for [`endpoint_for`] and tells the [`on_health_change`] listener.
+/// Failure logs once and leaves the feature off — the pad still works, without audio.
 ///
 /// `startup` gates that restart. It bounces Audiosrv and AudioEndpointBuilder,
 /// which cuts every stream on the box, so only the pre-session call may do it —
 /// [`ensure_provisioned`] re-enters this from a live session.
 pub fn provision_at_startup(startup: bool) {
     if !pad_audio_enabled() {
-        tracing::info!("pad audio disabled (PUNKTFUNK_PAD_AUDIO=0)");
+        tracing::info!("pad audio is off (the pad_audio setting)");
         // Previous-run endpoints persist and stay visible; idle libScePad
         // titles stall on them. Turning the feature off must park leftovers.
         hide_leftover_endpoints();
@@ -1227,8 +1253,8 @@ pub fn provision_at_startup(startup: bool) {
             // comes back hidden: a visible idle DualSense-named speaker makes libScePad
             // titles stall on an unserviced endpoint.
             let eps: Vec<PadEndpoint> = eps.into_iter().map(|pe| validate(pe, true)).collect();
-            // Latch only if something provisioned. Storing an empty vec on the
-            // first error made OnceLock disable pad audio for the process life.
+            // Latch only if something provisioned: an empty vec in the OnceLock would
+            // disable pad audio for the process life.
             if eps.is_empty() {
                 tracing::warn!(
                     "pad-audio provisioning produced no endpoints — leaving it unlatched so the \
@@ -1238,6 +1264,7 @@ pub fn provision_at_startup(startup: bool) {
                 let _ = PROVISIONED.set(Arc::new(eps));
             }
             PROVISIONING.store(false, std::sync::atomic::Ordering::SeqCst);
+            health_changed();
         });
     if let Err(e) = spawned {
         PROVISIONING.store(false, std::sync::atomic::Ordering::SeqCst);
@@ -1375,6 +1402,16 @@ mod tests {
     use super::*;
     // The blobs below encode the pad layout the capturer reads back.
     use super::super::pad_capture::PAD_CHANNEL_MASK;
+
+    /// The startup diagnostics reading lands while the worker runs; it must not say "not set up".
+    #[test]
+    fn an_in_flight_worker_is_not_reported_missing() {
+        use std::sync::atomic::Ordering::SeqCst;
+        PROVISIONING.store(true, SeqCst);
+        let health = health();
+        PROVISIONING.store(false, SeqCst);
+        assert!(!matches!(health, PadAudioHealth::NotProvisioned));
+    }
 
     #[test]
     fn registry_stamp_hive_follows_the_endpoint_direction() {

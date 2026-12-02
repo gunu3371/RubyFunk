@@ -2,7 +2,7 @@ import PunktfunkKit
 import SwiftUI
 
 /// Open-source acknowledgements: Punktfunk's own license (MIT OR Apache-2.0) followed by the
-/// third-party software notices. Used as a pushed view on iOS/tvOS and a preferences tab on macOS.
+/// third-party software notices. Opened from `AboutView`: pushed on tvOS, a sheet elsewhere.
 struct AcknowledgementsView: View {
     private var version: String? {
         Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String
@@ -22,22 +22,22 @@ struct AcknowledgementsView: View {
 
     var body: some View {
         ScrollView {
-            // Top-level LazyVStack so the third-party-notices chunks (Licenses.thirdPartyNoticesChunks,
-            // ~885 KB total) load lazily as they scroll into view — a single Text that large overshoots
-            // the text-rendering height limit (blank below the limit + very slow). spacing 0 keeps the
-            // notice chunks visually continuous; the header block carries its own spacing + bottom pad.
+            // Top-level LazyVStack: the notice chunks (Licenses.thirdPartyNoticesChunks) load
+            // lazily as they scroll into view — a single Text that large overshoots the
+            // text-rendering height limit (blank below the limit + very slow). spacing 0 keeps
+            // the chunks visually continuous; the header block carries its own spacing + pad.
             LazyVStack(alignment: .leading, spacing: 0) {
                 VStack(alignment: .leading, spacing: 18) {
                     // The top's own focus stop: moving up from the first license chunk scrolls
                     // back here instead of leaving the title off screen under the tab bar.
                     VStack(alignment: .leading, spacing: 18) {
                         #if os(tvOS)
-                        TVScreenTitle("Acknowledgements")
+                        TVScreenTitle(String(localized: L10n.aboutLicensesTitle))
                         #endif
                         Text("Punktfunk")
                             .font(.geist(Self.titleFont, .bold, relativeTo: .title2))
                         if let version {
-                            Text("Version \(version)")
+                            Text(L10n.aboutVersionLine(version: version))
                                 .font(.geist(Self.captionFont, relativeTo: .caption))
                                 .foregroundStyle(.secondary)
                         }
@@ -49,11 +49,9 @@ struct AcknowledgementsView: View {
 
                     Divider()
 
-                    Text("Bundled font")
+                    Text(L10n.aboutBundledFont)
                         .font(.geist(Self.headlineFont, .semibold, relativeTo: .headline))
-                    Text("Punktfunk ships the Geist typeface (Geist Sans), "
-                        + "© The Geist Project Authors / Vercel, used under the SIL Open Font "
-                        + "License 1.1.")
+                    Text(L10n.aboutGeistLicense)
                         .font(.geist(Self.captionFont, relativeTo: .caption))
                         .foregroundStyle(.secondary)
                     if !Licenses.fontLicense.isEmpty {
@@ -63,7 +61,7 @@ struct AcknowledgementsView: View {
 
                     Divider()
 
-                    Text("Swift packages")
+                    Text(L10n.appleAboutSwiftPackages)
                         .font(.geist(Self.headlineFont, .semibold, relativeTo: .headline))
                     Text(Licenses.swiftPackages)
                         .font(.geist(Self.captionFont, relativeTo: .caption))
@@ -71,7 +69,7 @@ struct AcknowledgementsView: View {
 
                     Divider()
 
-                    Text("Third-party software")
+                    Text(L10n.aboutThirdPartyHeading)
                         .font(.geist(Self.headlineFont, .semibold, relativeTo: .headline))
                     Text(Licenses.thirdPartyIntro)
                     .font(.geist(Self.captionFont, relativeTo: .caption))
@@ -96,12 +94,14 @@ struct AcknowledgementsView: View {
             #endif
         }
         #if !os(tvOS)
-        .navigationTitle("Acknowledgements")
+        .navigationTitle(L10n.aboutLicensesTitle)
+        .toolbarTitleDisplayMode(.inline)
         #endif
     }
 }
 
-/// `textSelection(.enabled)` is unavailable on tvOS, so apply it only where it exists.
+/// `textSelection(.enabled)` is unavailable on tvOS (tvOS 27.0 SDK), so apply it only where it
+/// exists.
 private struct SelectableText: ViewModifier {
     func body(content: Content) -> some View {
         #if os(tvOS)

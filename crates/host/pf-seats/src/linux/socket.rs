@@ -1,24 +1,30 @@
-//! The supervisor's Unix socket, open to root and the `punktfunk` user, and to the box owner for
-//! box-wide Flatpaks.
+//! The supervisor's Unix socket. It is open to root, to the `punktfunk` user, and to the box
+//! owner for box-wide Flatpaks.
 //!
-//! One request per connection, framed as on the Windows pipe ([`crate::ipc::answer`]). The
-//! socket file is `0660 root:punktfunk-door`, the door user's own group, plus an ACL entry for
-//! the box owner's uid, but the gate is the kernel's record of who connected (`SO_PEERCRED`): a
-//! peer [`command_allowed`] refuses is closed unanswered. A leftover socket from a crashed
-//! supervisor is replaced; a live one makes [`bind`] fail.
+//! Each connection carries one request, framed as on the Windows pipe ([`crate::ipc::answer`]).
+//!
+//! The socket file is `0660 root:punktfunk-door`, where `punktfunk-door` is the door user's own
+//! group, plus an ACL entry for the box owner's uid. The file mode is not the check, though. The
+//! check is the kernel's record of who connected (`SO_PEERCRED`): a peer that
+//! [`command_allowed`] refuses is closed with no answer.
+//!
+//! A socket file left by a crashed supervisor is replaced. One that a live supervisor holds
+//! makes [`bind`] fail.
 
-use super::shared::{
+use super::acl::{
     acl_bytes, ACL_ACCESS, ACL_GROUP_OBJ, ACL_MASK, ACL_NO_ID, ACL_OTHER, ACL_USER, ACL_USER_OBJ,
 };
 use super::{accounts, LinuxBackend};
+use crate::backend::PlatformBackend as _;
 use crate::ipc::{ApiError, Command, CommandResult, ErrorCode, Request, Response};
 use crate::service::SeatService;
+use std::io::{Read, Write};
 use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Where the daemon listens and the box host connects.
 pub const SOCKET_PATH: &str = "/run/punktfunk/seats.sock";
@@ -29,12 +35,15 @@ pub const DOOR_GROUP: &str = "punktfunk-door";
 
 /// Requests served at once. A connection past it is closed unanswered.
 const MAX_CONNECTIONS: usize = 8;
-/// A client sends its frame at once; one that doesn't is not a client.
+/// A client sends its whole frame at once; one that doesn't within this is not a client.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
-/// A start takes up to 90 s on the server, so a client waits longer than that.
+/// A start waits up to `START_TIMEOUT` (`linux/mod.rs`) on the server, so a client waits longer.
 const ANSWER_TIMEOUT: Duration = Duration::from_secs(180);
-/// A Flatpak install downloads hundreds of megabytes.
+/// A Flatpak or emulator install downloads hundreds of megabytes.
 const FLATPAK_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+/// The supervisor syncs the box's library copy on its own every two seconds (`linux/sync.rs`), so
+/// a request to sync it now is not worth a longer wait.
+const SYNC_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Root, or the `punktfunk` user when it exists. With no such user only root is let in.
 pub fn peer_allowed(peer_uid: u32, punktfunk_uid: Option<u32>) -> bool {
@@ -42,7 +51,7 @@ pub fn peer_allowed(peer_uid: u32, punktfunk_uid: Option<u32>) -> bool {
 }
 
 /// Whether `peer_uid` may send `command`: anything as a peer [`peer_allowed`] lets in, a
-/// box-wide Flatpak change as the box owner `owner_uid`, nothing otherwise.
+/// box-wide Flatpak or emulator change as the box owner `owner_uid`, nothing otherwise.
 pub fn command_allowed(
     peer_uid: u32,
     punktfunk_uid: Option<u32>,
@@ -53,7 +62,10 @@ pub fn command_allowed(
         || (owner_uid == Some(peer_uid)
             && matches!(
                 command,
-                Command::InstallFlatpak { .. } | Command::RemoveFlatpak { .. }
+                Command::InstallFlatpak { .. }
+                    | Command::RemoveFlatpak { .. }
+                    | Command::InstallEmulator { .. }
+                    | Command::RemoveEmulator { .. }
             ))
 }
 
@@ -91,8 +103,8 @@ pub fn make_way(path: &Path) -> std::io::Result<()> {
     }
 }
 
-/// Makes the door's group when no package has yet. A package restarts this daemon before the one
-/// that creates the group, and a socket bound without it stays closed to the door.
+/// Makes the door's group when it is missing: the packages' `systemd-sysusers` step is
+/// best-effort, and a socket bound without the group stays closed to the door.
 pub fn ensure_door_group() {
     if let Err(error) = accounts::ensure_group(DOOR_GROUP) {
         tracing::warn!(%error, "door group not created");
@@ -171,7 +183,6 @@ fn handle(service: &SeatService<LinuxBackend>, mut stream: UnixStream) {
             return;
         }
     };
-    let _ = stream.set_read_timeout(Some(REQUEST_TIMEOUT));
     let _ = stream.set_write_timeout(Some(REQUEST_TIMEOUT));
     let admit = |command: &Command| {
         let allowed = command_allowed(uid, punktfunk, owner, command);
@@ -180,8 +191,40 @@ fn handle(service: &SeatService<LinuxBackend>, mut stream: UnixStream) {
         }
         allowed
     };
-    if let Err(error) = crate::ipc::answer_if(service, &mut stream, admit) {
+    let mut request = Deadline {
+        stream: &mut stream,
+        until: Instant::now() + REQUEST_TIMEOUT,
+    };
+    if let Err(error) = crate::ipc::answer_if(service, &mut request, admit) {
         tracing::debug!(%error, "seats socket request");
+    }
+}
+
+/// A connection whose reads share one deadline: a peer that trickles its frame a byte at a time
+/// keeps its slot no longer than one that sends nothing.
+struct Deadline<'a> {
+    stream: &'a mut UnixStream,
+    until: Instant,
+}
+
+impl Read for Deadline<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let left = self.until.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(std::io::ErrorKind::TimedOut.into());
+        }
+        self.stream.set_read_timeout(Some(left))?;
+        self.stream.read(buf)
+    }
+}
+
+impl Write for Deadline<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.stream.write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.stream.flush()
     }
 }
 
@@ -241,8 +284,12 @@ fn socket_acl(group: u16, owner: Option<u32>) -> Vec<u8> {
 /// the start it may make.
 fn answer_within(command: &Command) -> Duration {
     match command {
-        Command::InstallFlatpak { .. } | Command::RemoveFlatpak { .. } => FLATPAK_TIMEOUT,
+        Command::InstallFlatpak { .. }
+        | Command::RemoveFlatpak { .. }
+        | Command::InstallEmulator { .. }
+        | Command::RemoveEmulator { .. } => FLATPAK_TIMEOUT,
         Command::Unlock { .. } => super::pam::CHECK_TIMEOUT + ANSWER_TIMEOUT,
+        Command::SyncLibrary => SYNC_TIMEOUT,
         _ => ANSWER_TIMEOUT,
     }
 }
@@ -280,10 +327,11 @@ mod tests {
         assert!(!peer_allowed(975, Some(972)), "a seat user is not the door");
     }
 
-    /// The box owner may ask for box-wide Flatpaks and nothing else; root and the door may ask
-    /// for anything; a seat user, or an owner while no owner row is prepared, for nothing.
+    /// The box owner may ask for box-wide Flatpaks and emulators and nothing else; root and the
+    /// door may ask for anything; a seat user, or an owner while no owner row is prepared, for
+    /// nothing.
     #[test]
-    fn the_box_owner_may_change_flatpaks_and_nothing_else() {
+    fn the_box_owner_may_change_box_wide_software_and_nothing_else() {
         let install = Command::InstallFlatpak {
             id: "net.pcsx2.PCSX2".into(),
         };
@@ -301,8 +349,10 @@ mod tests {
                 id: crate::model::SeatId::parse("01".repeat(16)).unwrap(),
             },
         ];
+        let emulator = Command::InstallEmulator { id: "rpcs3".into() };
+        let unemulator = Command::RemoveEmulator { id: "rpcs3".into() };
         let (door, owner) = (Some(972), Some(1000));
-        for command in [&install, &remove] {
+        for command in [&install, &remove, &emulator, &unemulator] {
             assert!(command_allowed(1000, door, owner, command));
             assert!(command_allowed(0, door, owner, command));
             assert!(command_allowed(972, door, owner, command));
@@ -381,6 +431,30 @@ mod tests {
         assert_eq!(after, mode);
     }
 
+    /// A peer that sends a byte every 50 ms never trips a per-read timeout, but loses the
+    /// request at its one deadline.
+    #[test]
+    fn a_trickling_peer_is_cut_off_at_the_deadline() {
+        let (mut peer, mut served) = UnixStream::pair().unwrap();
+        let trickle = std::thread::spawn(move || {
+            let _ = peer.write_all(&100_u32.to_be_bytes());
+            for _ in 0..100 {
+                std::thread::sleep(Duration::from_millis(50));
+                if peer.write_all(b"x").is_err() {
+                    break;
+                }
+            }
+        });
+        let mut request = Deadline {
+            stream: &mut served,
+            until: Instant::now() + Duration::from_millis(300),
+        };
+        let read = crate::ipc::read_frame_bytes(&mut request);
+        drop(served);
+        trickle.join().unwrap();
+        assert!(read.is_err(), "the trickled frame was read whole");
+    }
+
     /// A Flatpak change waits longest; an unlock waits for its password check and a start.
     #[test]
     fn a_flatpak_change_is_waited_on_longer_than_a_start() {
@@ -399,9 +473,7 @@ mod tests {
         assert!(waited >= Duration::from_secs(30 + 90), "{waited:?}");
     }
 
-    /// A list over a real socket answers with the empty ledger, and a second bind on a live
-    /// socket is refused. Peer credentials need Linux, so the exchange runs on the client side
-    /// of `answer` only.
+    /// A second bind on a live socket is refused.
     #[test]
     fn a_second_supervisor_cannot_take_a_live_socket() {
         let temp = tempfile::tempdir().unwrap();

@@ -1,6 +1,10 @@
 package io.unom.punktfunk
 
+import android.content.Context
 import io.unom.punktfunk.kit.Gamepad
+import io.unom.punktfunk.kit.R
+import io.unom.punktfunk.kit.SlotId
+import io.unom.punktfunk.kit.keyVk
 import org.json.JSONArray
 import org.json.JSONException
 import org.json.JSONObject
@@ -9,96 +13,14 @@ import org.json.JSONObject
  * The in-stream quick-action ring's configuration — the `overlay_actions` setting, one JSON blob
  * (schema v2, design/touch-client-overlay.md §3.2). The Kotlin twin of pf-client-core's
  * `overlay_actions.rs`; `OverlayActionsTest` replays the shared contract,
- * `clients/shared/overlay-actions-vectors.json`.
+ * `clients/shared/overlay-actions-vectors.json`. The slot ids and key names are the kit's
+ * ([SlotId], [keyVk]), which the shortcuts share.
  *
  * Parsing never fails: fewer than six slots pad with empty, more are truncated, an unknown id or a
- * dangling `shortcut:` reference is an empty slot, an absent field takes its default, and an
- * unparseable blob is the platform default — presets sync between client versions.
+ * dangling `shortcut:` reference is an empty slot and leaves the keyboard row, an absent field
+ * takes its default, and an unparseable blob is the platform default — presets sync between
+ * client versions.
  */
-
-/** What a ring slot does. [Host] carries a host-advertised action id; [Shortcut] refers into
- *  [OverlayConfig.shortcuts] by id. */
-sealed class SlotId {
-    object EndStream : SlotId()
-
-    /** End the game this device launched, then the stream. */
-    object EndGame : SlotId()
-    object DisconnectLinger : SlotId()
-    object TouchMode : SlotId()
-    object Keyboard : SlotId()
-    object Stats : SlotId()
-    object Mic : SlotId()
-    object Pad : SlotId()
-    object SendText : SlotId()
-
-    /** The host's guide button (Xbox / PS / Steam), as a synthetic pad tap. */
-    object Guide : SlotId()
-
-    /** The host's Quick Access: the Deck's `…` where the pad has it, Steam's chord elsewhere. */
-    object Qam : SlotId()
-
-    /** Controller mouse: the pad drives the host pointer instead of its virtual pad. */
-    object PadMouse : SlotId()
-
-    /** Step the controller type the host emulates, live ([nextPadType]). */
-    object PadType : SlotId()
-
-    /** Silence this device's speakers. Local: the host keeps playing for anyone joined to it. */
-    object StreamMute : SlotId()
-
-    /** A dual-screen handheld's two screens trade the picture and the companion panel. */
-    object SwapScreens : SlotId()
-    data class Host(val actionId: String) : SlotId()
-    data class Shortcut(val shortcutId: String) : SlotId()
-
-    /** The wire id, the inverse of [parse]. */
-    val id: String
-        get() = when (this) {
-            EndStream -> "end_stream"
-            EndGame -> "end_game"
-            DisconnectLinger -> "disconnect_linger"
-            TouchMode -> "touch_mode"
-            Keyboard -> "keyboard"
-            Stats -> "stats"
-            Mic -> "mic"
-            Pad -> "pad"
-            SendText -> "send_text"
-            Guide -> "guide"
-            Qam -> "qam"
-            PadMouse -> "pad_mouse"
-            PadType -> "pad_type"
-            StreamMute -> "stream_mute"
-            SwapScreens -> "swap_screens"
-            is Host -> "host:$actionId"
-            is Shortcut -> "shortcut:$shortcutId"
-        }
-
-    companion object {
-        /** An id from the blob; `null` for one this build does not know (an empty slot). */
-        fun parse(s: String): SlotId? = when (s) {
-            "end_stream" -> EndStream
-            "end_game" -> EndGame
-            "disconnect_linger" -> DisconnectLinger
-            "touch_mode" -> TouchMode
-            "keyboard" -> Keyboard
-            "stats" -> Stats
-            "mic" -> Mic
-            "pad" -> Pad
-            "send_text" -> SendText
-            "guide" -> Guide
-            "qam" -> Qam
-            "pad_mouse" -> PadMouse
-            "pad_type" -> PadType
-            "stream_mute" -> StreamMute
-            "swap_screens" -> SwapScreens
-            else -> when {
-                s.startsWith("host:") && s.length > 5 -> Host(s.substring(5))
-                s.startsWith("shortcut:") && s.length > 9 -> Shortcut(s.substring(9))
-                else -> null
-            }
-        }
-    }
-}
 
 /** What the Controller type slot steps through, as GamepadPref wire bytes: Automatic, then the
  *  pads every host builds. Twin of the Rust `PAD_TYPE_CYCLE`. */
@@ -113,87 +35,59 @@ fun nextPadType(current: Int): Int {
     return if (at < 0) Gamepad.PREF_AUTO else PAD_TYPE_CYCLE[(at + 1) % PAD_TYPE_CYCLE.size]
 }
 
-/** The Controller type slot's state word. */
-fun padTypeLabel(pref: Int): String = when (pref) {
-    Gamepad.PREF_AUTO -> "Automatic"
+/** The Controller type slot's state word: a brand name, or a message for Automatic and the rest. */
+fun padTypeLabel(context: Context, pref: Int): String = when (pref) {
+    Gamepad.PREF_AUTO -> context.getString(R.string.ring_pad_type_automatic)
     Gamepad.PREF_XBOX360 -> "Xbox 360"
     Gamepad.PREF_XBOXONE -> "Xbox One"
     Gamepad.PREF_DUALSENSE -> "DualSense"
     Gamepad.PREF_DUALSHOCK4 -> "DualShock 4"
     Gamepad.PREF_STEAMDECK -> "Steam Deck"
-    else -> "Other"
+    else -> context.getString(R.string.ring_pad_type_other)
 }
 
-/** A custom key chord. [keys] are names from the shared keymap tables, never raw key codes. */
+/** The message naming a statistics tier, for the ring and the companion panel. */
+internal fun statsVerbosityLabel(tier: StatsVerbosity): Int = when (tier) {
+    StatsVerbosity.OFF -> R.string.player_stats_verbosity_off
+    StatsVerbosity.COMPACT -> R.string.player_stats_verbosity_compact
+    StatsVerbosity.NORMAL -> R.string.player_stats_verbosity_normal
+    StatsVerbosity.DETAILED -> R.string.player_stats_verbosity_detailed
+}
+
+/** A key combination (`shortcut:<id>`). [keys] are [keyVk] names, never raw key codes; a
+ *  modifier alone is one (`["win"]` opens the Start menu). */
 data class Shortcut(val id: String, val label: String = "", val keys: List<String> = emptyList())
 
 /**
- * The Windows virtual-key code a shortcut key name stands for (the wire speaks VKs); `null` for
- * a name this build does not know. Twin of the Rust `key_vk`: `OverlayActionsTest` replays
- * `crates/core/punktfunk-core/testdata/key-vk-vectors.json`, so a new name lands there first.
+ * One button of the keyboard row ([KeyRow]): a single key by its [keyVk] name, kept as written,
+ * or a quick action. A key's id is `key:<name>`, which only the row reads.
  */
-fun keyVk(name: String): Int? {
-    val n = name.trim().lowercase()
-    return when (n) {
-        "ctrl", "control" -> 0x11
-        "shift" -> 0x10
-        "alt", "option" -> 0x12
-        "win", "cmd", "super", "meta" -> 0x5B
-        "escape", "esc" -> 0x1B
-        "tab" -> 0x09
-        "enter", "return" -> 0x0D
-        "space" -> 0x20
-        "backspace" -> 0x08
-        "delete", "del" -> 0x2E
-        "insert" -> 0x2D
-        "home" -> 0x24
-        "end" -> 0x23
-        "pageup" -> 0x21
-        "pagedown" -> 0x22
-        "up" -> 0x26
-        "down" -> 0x28
-        "left" -> 0x25
-        "right" -> 0x27
-        "printscreen" -> 0x2C
-        "pause" -> 0x13
-        "capslock" -> 0x14
-        else -> when {
-            n.length == 1 && n[0] in 'a'..'z' -> 0x41 + (n[0] - 'a')
-            n.length == 1 && n[0] in '0'..'9' -> 0x30 + (n[0] - '0')
-            n.length >= 2 && n[0] == 'f' ->
-                n.substring(1).toIntOrNull()?.takeIf { it in 1..24 }?.let { 0x70 + it - 1 }
-            else -> null
+sealed class RowSlot {
+    data class Key(val name: String) : RowSlot()
+    data class Action(val slot: SlotId) : RowSlot()
+
+    /** The stored id, the inverse of [parse]. */
+    val id: String
+        get() = when (this) {
+            is Key -> "key:$name"
+            is Action -> slot.id
         }
+
+    companion object {
+        /** An id from a blob; `null` for an id or a key name this build does not know. */
+        fun parse(s: String): RowSlot? =
+            if (s.startsWith("key:")) s.substring(4).takeIf { keyVk(it) != null }?.let(::Key)
+            else SlotId.parse(s)?.let(::Action)
     }
 }
 
-/** A chord as a legend reads it: `Ctrl+Shift+Esc`. */
-fun chordChip(keys: List<String>): String = keys.joinToString("+", transform = ::keyLegend)
-
-/**
- * One key's legend: the word a keyboard prints on it (`Ctrl`, `Esc`, `PgUp`), arrows as arrows.
- * Symbols like ❖ or ⇧ read as nothing to most people, so none are used here.
- */
-fun keyLegend(k: String): String = when (k.trim().lowercase()) {
-    "ctrl", "control" -> "Ctrl"
-    "shift" -> "Shift"
-    "alt", "option" -> "Alt"
-    "win", "cmd", "super", "meta" -> "Win"
-    "escape", "esc" -> "Esc"
-    "enter", "return" -> "Enter"
-    "backspace" -> "Backspace"
-    "delete", "del" -> "Del"
-    "insert" -> "Ins"
-    "pageup" -> "PgUp"
-    "pagedown" -> "PgDn"
-    "printscreen" -> "PrtSc"
-    "capslock" -> "Caps"
-    "up" -> "↑"
-    "down" -> "↓"
-    "left" -> "←"
-    "right" -> "→"
-    else -> k.trim().lowercase().replaceFirstChar { it.uppercase() }
-}
+/** The row a player has not edited: the keys a phone's keyboard lacks. The shared vectors' `default_row`. */
+val DEFAULT_ROW: List<RowSlot> = (
+    listOf(
+        "escape", "tab", "ctrl", "alt", "shift", "win", "left", "down", "up", "right",
+        "delete", "home", "end", "pageup", "pagedown",
+    ) + (1..12).map { "f$it" }
+    ).map(RowSlot::Key)
 
 /**
  * One control's layout override: [x] and [y] place its centre as fractions of the layer's width
@@ -225,8 +119,14 @@ data class OverlayConfig(
     val ring: List<SlotId?>,
     val shortcuts: List<Shortcut> = emptyList(),
     val pad: PadConfig = PadConfig(),
+    /** The keyboard row in order. `null` is a row the player never edited, which follows
+     *  [DEFAULT_ROW]; an empty list is no row. */
+    val row: List<RowSlot>? = null,
 ) {
     fun shortcut(id: String): Shortcut? = shortcuts.firstOrNull { it.id == id }
+
+    /** The row the stream shows. */
+    val rowButtons: List<RowSlot> get() = row ?: DEFAULT_ROW
 
     /** The blob to store — always the current schema version. */
     fun toJson(): String {
@@ -263,6 +163,7 @@ data class OverlayConfig(
         if (pad.controls.isNotEmpty()) padOut.put("controls", tweaks(pad.controls))
         if (pad.controlsNarrow.isNotEmpty()) padOut.put("controls_narrow", tweaks(pad.controlsNarrow))
         j.put("pad", padOut)
+        row?.let { buttons -> j.put("row", JSONArray(buttons.map(RowSlot::id))) }
         return j.toString()
     }
 
@@ -303,11 +204,16 @@ data class OverlayConfig(
                     add(Shortcut(id, s.optString("label", ""), keys))
                 }
             }
+            fun known(slot: SlotId) = slot !is SlotId.Shortcut || shortcuts.any { it.id == slot.shortcutId }
             val ringIn = j.optJSONArray("ring") ?: JSONArray()
             val ring = (0 until RING_SLOTS).map { i ->
                 if (i >= ringIn.length() || ringIn.isNull(i)) return@map null
-                SlotId.parse(ringIn.optString(i))?.takeIf { slot ->
-                    slot !is SlotId.Shortcut || shortcuts.any { it.id == slot.shortcutId }
+                SlotId.parse(ringIn.optString(i))?.takeIf(::known)
+            }
+            val row = j.optJSONArray("row")?.let { rowIn ->
+                (0 until rowIn.length()).mapNotNull { i ->
+                    if (rowIn.isNull(i)) return@mapNotNull null
+                    RowSlot.parse(rowIn.optString(i))?.takeIf { it !is RowSlot.Action || known(it.slot) }
                 }
             }
             val padIn = j.optJSONObject("pad")
@@ -335,7 +241,7 @@ data class OverlayConfig(
                 controls = tweaks("controls"),
                 controlsNarrow = tweaks("controls_narrow"),
             )
-            return OverlayConfig(ring, shortcuts, pad)
+            return OverlayConfig(ring, shortcuts, pad, row)
         }
     }
 }

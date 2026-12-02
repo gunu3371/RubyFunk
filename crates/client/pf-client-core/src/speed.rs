@@ -1,15 +1,15 @@
 //! Network speed test: one decode-less connect, then the core's measurement.
 //!
 //! Shared by every shell that offers "Test network speed…" — the Windows client's speed
-//! page and its `--headless --speed-test`, and the console shell's host menu through the
-//! session binary. The measurement runs over the REAL data plane, which is why it is a
-//! connect and not a synthetic socket: a path that carries QUIC video is the path worth
-//! measuring. What it measures is [`punktfunk_core::client::health::speed_test`]'s: the
-//! ceiling the bring-up ramp proved, then one clean round under it.
+//! page and its `--headless --speed-test`, the Linux client's speed page, and the console
+//! shell's host menu through the session binary. The measurement runs over the REAL data
+//! plane, which is why it is a connect and not a synthetic socket: a path that carries QUIC
+//! video is the path worth measuring. What it measures is
+//! [`punktfunk_core::client::health::speed_test`]'s: the ceiling the bring-up ramp proved,
+//! then one clean round under it.
 //!
-//! Where the answer goes is the caller's decision, not this module's — a measured bitrate
-//! belongs in the layer the tested host resolves bitrate from
-//! (`design/client-settings-profiles.md` §5.3).
+//! Where the answer goes is [`crate::settings::bitrate_layer`]'s: the layer the tested host
+//! reads bitrate from (`design/client-settings-profiles.md` §5.3).
 
 use punktfunk_core::client::health::{self, SpeedError};
 use punktfunk_core::client::{ConnectParams, NativeClient};
@@ -77,6 +77,7 @@ fn connect_for_probe(
         width: 1280,
         height: 720,
         refresh_hz: 60,
+        refresh_mhz: 0,
     };
     NativeClient::connect(ConnectParams {
         // The DEVICE-FREE answer, not `decodable_codecs_for`: this connect creates no
@@ -92,15 +93,15 @@ fn connect_for_probe(
     })
     .map_err(|e| {
         tracing::warn!(error = ?e, "speed test connect");
-        "Couldn't start the speed test".to_string()
+        pf_l10n::client::speedtest_start_failed().to_string()
     })
 }
 
 fn speed_error(e: SpeedError) -> String {
     tracing::warn!(error = ?e, "speed test");
     match e {
-        SpeedError::Request(_) => "The host didn't start the speed test".to_string(),
-        SpeedError::Declined => "The host declined the speed test".to_string(),
-        SpeedError::Timeout => "The speed test didn't finish in time".to_string(),
+        SpeedError::Request(_) => pf_l10n::client::speedtest_not_started_body().to_string(),
+        SpeedError::Declined => pf_l10n::client::speedtest_declined_body().to_string(),
+        SpeedError::Timeout => pf_l10n::client::speedtest_timeout_body().to_string(),
     }
 }

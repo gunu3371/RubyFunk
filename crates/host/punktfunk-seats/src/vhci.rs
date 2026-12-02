@@ -1,22 +1,33 @@
-//! A seat's USB/IP pads (`design/seat-pad-broker.md` §1.2). A pad server the supervisor starts
-//! serves the device; the supervisor attaches its connected socket to a vhci port, records
-//! whose the port is, and udev's fence ([`fence`]) maps every node under it to that seat.
+//! A seat's USB/IP pads (`design/seat-pad-broker.md` §1.2): controllers that reach the box as
+//! USB devices on a port of the kernel's virtual host controller, vhci.
 //!
-//! [`MAP`] holds one file per seat's port: `<account> <sockfd>`, the socket number `attach`
-//! took, as vhci's `status` shows it. A row whose port is free or holds another socket is
-//! stale. While the supervisor runs, a new vhci interface starts unauthorized: the fence
-//! authorizes a seat's only when [`interface_allowed`] takes what the kernel parsed.
+//! The supervisor starts a pad server, which serves the device. The supervisor attaches the pad
+//! server's connected socket to a vhci port and records which seat the port belongs to. The udev
+//! helper ([`node_owner`]) then gives every device node under that port to that seat.
+//!
+//! [`MAP`] holds one file per port a seat has, with the content `<account> <sockfd>`. The socket
+//! number is the one `attach` took, as vhci's `status` file shows it. A record whose port is
+//! free, or holds another socket, is stale.
+//!
+//! While the supervisor runs with the udev rule for seat pads installed, a new vhci interface
+//! starts unauthorized. The udev helper authorizes a seat's interface only when
+//! [`interface_allowed`] accepts what the kernel parsed from it.
 
 use anyhow::{Context, Result};
 use pf_inject::usbip;
+use pf_seats::linux::lent;
 use rustix::event::{poll, PollFd, PollFlags};
 use std::os::fd::{AsRawFd, BorrowedFd, OwnedFd, RawFd};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
 pub const MAP: &str = "/run/punktfunk/pads/vhci";
-/// Ports one seat may hold: four of a 16-port controller leaves the box and the others theirs.
+/// Ports one seat may hold: four players' pads.
 pub const MAX_PER_SEAT: usize = 4;
+/// Free ports a seat's attach leaves for the owner's own pads and the other seats. `vhci_hcd`
+/// has eight high-speed ports, and every emulated pad takes one of them.
+const RESERVE: usize = 2;
 
 /// Port choice and the map change together.
 static LOCK: Mutex<()> = Mutex::new(());
@@ -25,8 +36,10 @@ fn lock() -> MutexGuard<'static, ()> {
     LOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// At the supervisor's start: makes the map, drops stale rows (attachments outlive a restart,
-/// the kernel holds their sockets) and starts every new vhci interface unauthorized.
+/// Runs at the supervisor's start. It makes the map directory and drops stale records. Other
+/// records stay: an attachment outlives a restart, because the kernel holds its socket. When
+/// the udev rule for seat pads is installed, it also makes every new vhci interface start
+/// unauthorized.
 pub fn prepare() {
     let _held = lock();
     let dir = Path::new(MAP);
@@ -34,18 +47,18 @@ pub fn prepare() {
         tracing::warn!(%error, dir = MAP, "vhci port map not made");
     }
     prune(dir, &usbip::vhci_used_rows());
-    // The fence rule is the only thing that authorizes a gated interface; without it the gate
+    // The udev rule for seat pads is the only thing that authorizes a gated interface; without it the gate
     // stays open, or the owner's own virtual Deck never binds.
-    let ruled = pf_seats::linux::fence::rule_installed();
+    let ruled = pf_seats::linux::node_owner::rule_installed();
     if !ruled {
-        tracing::warn!("seat USB interfaces are not gated: the udev fence rule is missing");
+        tracing::warn!("seat USB interfaces are not gated: the udev rule for seat pads is missing");
     }
     set_gate(ruled);
 }
 
 /// Opens the gate again at the supervisor's stop (`ExecStopPost=`): no seat attaches while it
 /// is down. A seat that still holds a port keeps it shut, or its device could re-configure into
-/// an interface the kernel binds before the fence runs.
+/// an interface the kernel binds before the udev helper runs.
 pub fn ungate() {
     let dir = Path::new(MAP);
     prune(dir, &usbip::vhci_used_rows());
@@ -73,13 +86,15 @@ fn set_gate(gated: bool) {
     }
 }
 
-/// Attach `sock` as `devid` at `speed` for `account`: the port it took, `None` once the seat
-/// holds [`MAX_PER_SEAT`]. The row is written before `attach`, so the fence always finds it.
+/// Attach `sock` as `devid` at `speed` for `account`: the port it took, `None` when [`grants`]
+/// refuses. The row is written before `attach`, so the udev helper always finds it.
 pub fn attach(account: &str, sock: BorrowedFd<'_>, devid: u32, speed: u32) -> Result<Option<u16>> {
     let _held = lock();
     let dir = Path::new(MAP);
     prune(dir, &usbip::vhci_used_rows());
-    if held_in(dir, account) >= MAX_PER_SEAT {
+    let (held, free) = (held_in(dir, account), usbip::vhci_free_ports(speed)?);
+    if !grants(held, free) {
+        tracing::warn!(account, held, free, "seat refused a vhci port");
         return Ok(None);
     }
     let port = usbip::vhci_find_free_port(speed)?;
@@ -92,10 +107,9 @@ pub fn attach(account: &str, sock: BorrowedFd<'_>, devid: u32, speed: u32) -> Re
     Ok(Some(port))
 }
 
-/// Holds `sock` until its connection ends, then takes it out of systemd's fd store. `recorded`
-/// is the number `attach` took; after a restart `sock` has another. The port's row stays for
-/// [`prune`], which drops it once the kernel has freed the port: until then a udev event from
-/// the device's teardown still reads it as the seat's.
+/// Holds `sock` until its connection ends, then takes it out of systemd's fd store and drops the
+/// port's row ([`release_row`]). `recorded` is the number `attach` took; after a restart `sock`
+/// has another.
 pub fn watch(port: u16, recorded: RawFd, sock: OwnedFd) {
     loop {
         let mut fds = [PollFd::new(&sock, PollFlags::RDHUP)];
@@ -107,6 +121,30 @@ pub fn watch(port: u16, recorded: RawFd, sock: OwnedFd) {
     }
     // Before `sock` closes: its number, once free, can name a new attach on this port.
     pf_inject::pad_broker::forget_usb(port, recorded);
+    release_row(Path::new(MAP), port, recorded, || {
+        usbip::vhci_port_holds(port, recorded)
+    });
+}
+
+/// How long the kernel may take to let go of an ended connection's socket.
+const RELEASE_WAIT: Duration = Duration::from_secs(5);
+
+/// Drops `port`'s row once `holds` says the kernel let go of socket `recorded`, so a later
+/// attach that reuses the number never reads as the seat's. Until then an event on the port
+/// still does. A row the port took for another socket stays; past [`RELEASE_WAIT`], [`prune`]'s.
+fn release_row(dir: &Path, port: u16, recorded: RawFd, holds: impl Fn() -> bool) {
+    let deadline = Instant::now() + RELEASE_WAIT;
+    while holds() {
+        if Instant::now() >= deadline {
+            tracing::debug!(port, "vhci port still held: row left for the next prune");
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let _held = lock();
+    if read_row(dir, port).is_some_and(|(_, fd)| fd == recorded) && !holds() {
+        let _ = std::fs::remove_file(dir.join(port.to_string()));
+    }
 }
 
 /// The seat whose row names `port`.
@@ -114,29 +152,18 @@ pub fn account_at(port: u16) -> Option<String> {
     read_row(Path::new(MAP), port).map(|(account, _)| account)
 }
 
-/// Detaches `port` while it still holds socket `recorded`: a device an older supervisor
-/// attached for a seat that served it itself. Its row goes at the next prune.
-pub fn drop_unserved(port: u16, recorded: RawFd) {
-    let _held = lock();
-    if usbip::vhci_port_holds(port, recorded)
-        && let Err(error) = usbip::vhci_detach(port)
-    {
-        tracing::warn!(error = %format!("{error:#}"), port, "seat USB device not detached");
-    }
-}
-
 /// udev's program for a device under a vhci hub; `false` when `devpath` is not one. Prints the
 /// seat's lines when the port is a seat's, on every event. On an interface's `add` only, it
 /// authorizes and probes its device's interfaces ([`authorize`]): a seat's only as
 /// [`seat_may_bind`] says. A later event can come after the seat's row is gone, mid-teardown,
 /// and must not read the device as nobody's.
-pub fn fence(devpath: &str) -> bool {
+pub fn node_owner(devpath: &str) -> bool {
     let Some(busid) = busid_of(devpath) else {
         return false;
     };
     let account = seat_of(&busid);
     if let Some(account) = &account {
-        pf_seats::linux::fence::print_for(account);
+        pf_seats::linux::node_owner::print_for(account);
     }
     let added = std::env::var("ACTION").as_deref() == Ok("add");
     if added && std::env::var("DEVTYPE").as_deref() == Ok("usb_interface") {
@@ -148,9 +175,10 @@ pub fn fence(devpath: &str) -> bool {
     true
 }
 
-/// Authorizes each of `device`'s interfaces that may bind, then probes those still unbound:
-/// the kernel probes none it made unauthorized, and a driver that claims a sibling at probe
-/// (`cdc_acm`, `snd-usb-audio`) is refused an unauthorized one.
+/// Authorizes each interface of `device` that may bind, then probes the interfaces that are
+/// still unbound. The probe is needed because the kernel probes no interface that it made
+/// unauthorized. All are authorized before any is probed because a driver that claims a sibling
+/// interface at probe (`cdc_acm`, `snd-usb-audio`) is refused an unauthorized one.
 fn authorize(device: &Path, seat: bool) {
     let Some(prefix) = device
         .file_name()
@@ -204,15 +232,11 @@ fn seat_may_bind(device: &Path, interface: &Path) -> Option<bool> {
     ))
 }
 
-/// Whether a seat's interface may bind: its device is one [`usbip::EMULATED`] lists, and it is
-/// HID, audio, CDC-ACM, CDC data or vendor-specific. A vendor interface binds by VID:PID alone,
-/// so the list keeps a NIC's driver off it; ACM stops at protocol 6, short of RNDIS's `ff`.
+/// Whether a seat's interface may bind: its device is one [`usbip::EMULATED`] lists, and its
+/// class is one a pad's may be ([`lent::interface_allowed`]). A vendor interface binds by
+/// VID:PID alone, so the list keeps a NIC's driver off it.
 fn interface_allowed(vid: u16, pid: u16, class: u8, subclass: u8, protocol: u8) -> bool {
-    usbip::EMULATED.contains(&(vid, pid))
-        && matches!(
-            (class, subclass, protocol),
-            (0x01 | 0x03 | 0x0a | 0xff, _, _) | (0x02, 0x02, 0x00..=0x06)
-        )
+    usbip::EMULATED.contains(&(vid, pid)) && lent::interface_allowed(class, subclass, protocol)
 }
 
 /// The seat whose port holds device `busid`: the port's row, when its socket is the one
@@ -274,6 +298,12 @@ fn prune(dir: &Path, used: &[(u16, RawFd, String)]) {
     }
 }
 
+/// Whether a seat holding `held` ports may take one of the `free` its device could: within
+/// [`MAX_PER_SEAT`], and [`RESERVE`] still free after.
+fn grants(held: usize, free: usize) -> bool {
+    held < MAX_PER_SEAT && free > RESERVE
+}
+
 fn held_in(dir: &Path, account: &str) -> usize {
     std::fs::read_dir(dir).map_or(0, |entries| {
         entries
@@ -298,7 +328,9 @@ mod tests {
                 kind,
                 index: 0,
                 slot: 0,
+                seat: 0,
                 identity: Vec::new(),
+                gamepad_only: false,
             };
             let dev = served(&hello, Outputs::new(&relay).unwrap())
                 .unwrap()
@@ -341,7 +373,7 @@ mod tests {
         }
     }
 
-    /// The fence finds the port's device under the vhci hub, hub-attached or not.
+    /// The udev helper finds the port's device under the vhci hub, hub-attached or not.
     #[test]
     fn a_vhci_devpath_names_its_device() {
         assert_eq!(
@@ -386,6 +418,43 @@ mod tests {
         write_row(&dir, 1, "pf-seat-1", 9).unwrap();
         write_row(&dir, 2, "pf-seat-2", 9).unwrap();
         assert_eq!(held_in(&dir, "pf-seat-1"), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Of the eight high-speed ports, a seat alone gets its four and a second seat leaves the
+    /// reserve for the owner's own pads and a third seat.
+    #[test]
+    fn a_seat_leaves_the_others_their_ports() {
+        let fill = |held: &mut usize, free: &mut usize| {
+            while grants(*held, *free) {
+                *held += 1;
+                *free -= 1;
+            }
+        };
+        let (mut a, mut b, mut free) = (0, 0, 8);
+        fill(&mut a, &mut free);
+        assert_eq!((a, free), (MAX_PER_SEAT, 4), "a seat alone");
+        fill(&mut b, &mut free);
+        assert_eq!((b, free), (2, RESERVE), "a second seat");
+    }
+
+    /// An ended connection's row goes once the kernel lets go of its socket, so the next attach
+    /// on the port with the same number is nobody's. Another socket's row stays.
+    #[test]
+    fn an_ended_connection_drops_its_row() {
+        use std::cell::Cell;
+        let dir = std::env::temp_dir().join(format!("pf-vhci-release-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        write_row(&dir, 2, "pf-seat-1", 23).unwrap();
+        let polls = Cell::new(0);
+        release_row(&dir, 2, 23, || {
+            polls.set(polls.get() + 1);
+            polls.get() <= 2
+        });
+        assert_eq!(read_row(&dir, 2), None, "the kernel let go after two polls");
+        write_row(&dir, 2, "pf-seat-2", 24).unwrap();
+        release_row(&dir, 2, 23, || false);
+        assert_eq!(read_row(&dir, 2), Some(("pf-seat-2".into(), 24)));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

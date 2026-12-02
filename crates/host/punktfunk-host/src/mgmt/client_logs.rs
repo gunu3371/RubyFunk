@@ -1,10 +1,10 @@
 //! Client log bundles: paired devices POST uploads; the console lists, fetches, and deletes.
 //! See `crate::client_logs` for why this is a file store.
 //!
-//! Upload is the one write a paired streaming cert may perform — write-only (the device
-//! cannot read anything back, not even its own bundle), size-capped, quota-bounded per
-//! device. List/fetch/delete stay on the loopback bearer: bundles can hold addresses and
-//! host names, same lane as the host's own logs.
+//! Upload is write-only for a paired streaming cert (the device cannot read anything back,
+//! not even its own bundle), size-capped, quota-bounded per device. List/fetch/delete stay
+//! on the loopback bearer: bundles can hold addresses and host names, same lane as the host's
+//! own logs.
 
 use super::auth::PairedDevice;
 use super::shared::*;
@@ -58,9 +58,8 @@ pub(crate) async fn client_logs_upload(
             "log bundle exceeds the 1 MiB cap — send the tail",
         );
     }
-    // The gate's `is_paired` is expiry-blind (right for roster GETs). This WRITE uses
-    // `effective`: a lapsed guest must not keep writing to disk. No grant bit — a view-only
-    // guest mid-session is who a debug bundle is wanted from.
+    // `effective`, as the gate's cert check: a lapsed guest must not keep writing to disk. No
+    // grant bit — a view-only guest mid-session is who a debug bundle is wanted from.
     let now_unix = crate::clock::unix_secs();
     if st
         .native
@@ -68,9 +67,10 @@ pub(crate) async fn client_logs_upload(
         .and_then(|n| n.effective(&fp, now_unix))
         .is_none()
     {
-        return api_error(
+        return api_error_coded(
             StatusCode::FORBIDDEN,
-            "this device's access has expired — ask the host's operator to approve it again",
+            "device_access_expired",
+            "This device's access to the host has expired.",
         );
     }
     // Auth already proved membership; a race with unpair between the gate and here falls
@@ -95,9 +95,11 @@ pub(crate) async fn client_logs_upload(
             );
             (StatusCode::CREATED, Json(ClientLogUploaded { id })).into_response()
         }
-        Err(e) => api_error(
+        Err(e) => api_error_logged(
             StatusCode::INTERNAL_SERVER_ERROR,
-            &format!("Couldn't store the log bundle — {e}"),
+            "log_bundle_not_stored",
+            "Couldn't store the log bundle",
+            &e,
         ),
     }
 }
@@ -147,9 +149,11 @@ pub(crate) async fn client_logs_get(
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             api_error(StatusCode::NOT_FOUND, "no bundle with that id")
         }
-        Err(e) => api_error(
+        Err(e) => api_error_logged(
             StatusCode::INTERNAL_SERVER_ERROR,
-            &format!("Couldn't read the log bundle — {e}"),
+            "log_bundle_not_read",
+            "Couldn't read the log bundle",
+            &e,
         ),
     }
 }
@@ -182,9 +186,11 @@ pub(crate) async fn client_logs_delete(
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             api_error(StatusCode::NOT_FOUND, "no bundle with that id")
         }
-        Err(e) => api_error(
+        Err(e) => api_error_logged(
             StatusCode::INTERNAL_SERVER_ERROR,
-            &format!("Couldn't delete the log bundle — {e}"),
+            "log_bundle_not_deleted",
+            "Couldn't delete the log bundle",
+            &e,
         ),
     }
 }
