@@ -15,6 +15,7 @@ import {
 } from "../src/plugins.js";
 
 const ROOT = path.join(import.meta.dir, "..", `.plugins-fixtures-${process.pid}`);
+const expectedRegistry = process.env.RUBYFUNK_NPM_REGISTRY?.trim() || REGISTRY;
 fs.mkdirSync(ROOT, { recursive: true });
 afterAll(() => fs.rmSync(ROOT, { recursive: true, force: true }));
 
@@ -100,7 +101,24 @@ describe("ensureBunfig", () => {
 		ensureBunfig(dir);
 		const toml = fs.readFileSync(path.join(dir, "bunfig.toml"), "utf8");
 		expect(toml).toContain("[install.scopes]");
-		expect(toml).toContain(`"@rubyfunk" = "${REGISTRY}"`);
+		expect(toml).toContain(`"@rubyfunk" = "${expectedRegistry}"`);
+	});
+
+	test("replaces a stale RubyFunk registry with the host override", () => {
+		const dir = tmp("bunfig-override");
+		const file = path.join(dir, "bunfig.toml");
+		fs.writeFileSync(file, '[install.scopes]\n"@rubyfunk" = "https://old.example/"\n');
+		const original = process.env.RUBYFUNK_NPM_REGISTRY;
+		process.env.RUBYFUNK_NPM_REGISTRY = "https://packages.example/npm/";
+		try {
+			ensureBunfig(dir);
+			expect(fs.readFileSync(file, "utf8")).toBe(
+				'[install.scopes]\n"@rubyfunk" = "https://packages.example/npm/"\n',
+			);
+		} finally {
+			if (original === undefined) delete process.env.RUBYFUNK_NPM_REGISTRY;
+			else process.env.RUBYFUNK_NPM_REGISTRY = original;
+		}
 	});
 
 	test("is idempotent — a second call doesn't duplicate the scope", () => {
@@ -120,7 +138,7 @@ describe("ensureBunfig", () => {
 		ensureBunfig(dir);
 		const toml = fs.readFileSync(path.join(dir, "bunfig.toml"), "utf8");
 		expect(toml).toContain('"@other" = "https://example.test/npm/"');
-		expect(toml).toContain(`"@rubyfunk" = "${REGISTRY}"`);
+		expect(toml).toContain(`"@rubyfunk" = "${expectedRegistry}"`);
 		expect(toml.match(/\[install\.scopes\]/g)?.length).toBe(1);
 	});
 
@@ -131,7 +149,7 @@ describe("ensureBunfig", () => {
 		const toml = fs.readFileSync(path.join(dir, "bunfig.toml"), "utf8");
 		expect(toml).toContain("telemetry = false");
 		expect(toml).toContain("[install.scopes]");
-		expect(toml).toContain(`"@rubyfunk" = "${REGISTRY}"`);
+		expect(toml).toContain(`"@rubyfunk" = "${expectedRegistry}"`);
 	});
 });
 
@@ -182,7 +200,7 @@ describe("ensureBunfig with extra scopes", () => {
 		const dir = tmp("bunfig-extra");
 		ensureBunfig(dir, { "@retro-hub": "https://retro.example/npm/" });
 		const out = read(dir);
-		expect(out).toContain(`"@rubyfunk" = "${REGISTRY}"`);
+		expect(out).toContain(`"@rubyfunk" = "${expectedRegistry}"`);
 		expect(out).toContain('"@retro-hub" = "https://retro.example/npm/"');
 	});
 
@@ -197,7 +215,7 @@ describe("ensureBunfig with extra scopes", () => {
 		expect(out).toContain('"@retro-hub" = "https://new.example/npm/"');
 		expect(out).not.toContain("old.example");
 		// the first-party mapping survives an unrelated scope edit
-		expect(out).toContain(`"@rubyfunk" = "${REGISTRY}"`);
+		expect(out).toContain(`"@rubyfunk" = "${expectedRegistry}"`);
 	});
 
 	test("preserves unrelated scopes already in the file", () => {
@@ -210,7 +228,7 @@ describe("ensureBunfig with extra scopes", () => {
 		const out = read(dir);
 		expect(out).toContain('"@acme" = "https://acme.example/"');
 		expect(out).toContain('"@retro-hub" = "https://retro.example/npm/"');
-		expect(out).toContain(`"@rubyfunk" = "${REGISTRY}"`);
+		expect(out).toContain(`"@rubyfunk" = "${expectedRegistry}"`);
 	});
 });
 

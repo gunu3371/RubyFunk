@@ -1,5 +1,0 @@
-# Resolve the `@rubyfunk` scope from the Gitea npm registry. During local development the
-# SDK is consumed via the `file:../sdk` devDependency; this matters once the kit is depended
-# on from outside the repo.
-[install.scopes]
-"@rubyfunk" = "https://git.unom.io/api/packages/unom/npm/"

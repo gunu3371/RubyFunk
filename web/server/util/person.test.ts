@@ -444,7 +444,7 @@ describe("two kinds of session in one browser", () => {
 
 	test("a person's cookie decides its requests: the operator's is never read for them", async () => {
 		const both = await signIn(await logIn());
-		expect(both).toContain("pf_session=");
+		expect(both).toContain("rf_session=");
 		boxCalls.length = 0;
 		const res = await send("/api/v1/profiles", { cookie: both });
 		expect(res.status).toBe(403);
@@ -461,7 +461,7 @@ describe("two kinds of session in one browser", () => {
 		const after = jar(out, both);
 		expect(after).not.toContain("pf_person");
 		expect(after).not.toContain("pf_mode");
-		expect(after).toContain("pf_session=");
+		expect(after).toContain("rf_session=");
 		expect(seatCalls.at(-1)).toMatchObject({
 			method: "DELETE",
 			path: "/api/v1/auth/person/session",

@@ -363,13 +363,13 @@ fn quote_arg(arg: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    /// The value `DeriveCapabilitySidsFromName("rubyfunk.plugin.steam")` returns on Windows 11.
+    /// Pin the capability SID for the RubyFunk Steam profile name.
     #[test]
     fn files_capability_matches_windows_derivation() {
         assert_eq!(
             super::files_capability_sid("steam"),
-            "S-1-15-3-1024-42683659-3768873154-1845156914-1956267154-3147658828-1401593325-\
-             3221848847-3511828927"
+            "S-1-15-3-1024-2379875402-3115632071-2630125300-2487354669-274046676-3948402082-\
+             4135760623-2754083431"
         );
         assert_ne!(
             super::files_capability_sid("steam"),

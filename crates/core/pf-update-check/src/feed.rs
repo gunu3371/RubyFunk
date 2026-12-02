@@ -55,7 +55,8 @@ pub fn feed_base() -> String {
         .unwrap_or_else(|| DEFAULT_FEED_BASE.to_string())
 }
 
-/// Fetch and verify the channel manifest. An empty `keys` list is refused, not treated as skip-verify.
+/// Fetch and verify the channel manifest against the pinned keys.
+/// A custom HTTPS feed may also serve installer assets on its origin.
 pub fn fetch_manifest_blocking(
     base: &str,
     channel: &str,
@@ -76,7 +77,7 @@ pub fn fetch_manifest_blocking(
     let url = format!("{base}/{channel}/manifest.json");
     let sig_url = format!("{url}.sig");
 
-    // Only the manifest GET may become [`FeedError::NotPublished`].
+    // A 404 for the signature means the release is incomplete.
     let capped = |resp: &mut ureq::http::Response<ureq::Body>| {
         read_capped(resp, MAX_MANIFEST_BYTES as u64)
             .map_err(|e| FeedError::Failed(format!("read the response body: {e}")))
@@ -86,7 +87,8 @@ pub fn fetch_manifest_blocking(
     let sig_text = String::from_utf8(sig)
         .map_err(|_| FeedError::Failed("signature file is not text".into()))?;
 
-    manifest::verify_and_parse(&body, &sig_text, keys, channel)
+    let custom_feed = (base != DEFAULT_FEED_BASE).then_some(base);
+    manifest::verify_for_feed(&body, &sig_text, keys, channel, custom_feed)
         .map_err(|e| FeedError::Failed(format!("{e:#}")))
 }
 

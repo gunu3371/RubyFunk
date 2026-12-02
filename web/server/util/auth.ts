@@ -76,7 +76,7 @@ import {
 import { mgmtToken } from "./mgmt";
 import { browserScheme } from "./pluginOrigin";
 
-export const SESSION_NAME = "pf_session";
+export const SESSION_NAME = "rf_session";
 
 /** Set by the Bun entry (nitro-entry/bun-https.mjs) to the real socket peer, after deleting any
  * inbound copy. Keep the name in sync with that file. */

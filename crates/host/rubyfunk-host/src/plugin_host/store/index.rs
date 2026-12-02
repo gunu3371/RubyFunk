@@ -458,8 +458,8 @@ mod tests {
     }
 
     const GOOD: &str = r#"{"id":"rom-manager","pkg":"@rubyfunk/plugin-rom-manager",
-        "registry":"https://git.unom.io/api/packages/unom/npm/","title":"ROM Manager",
-        "description":"d","author":"unom","version":"0.2.1","integrity":"sha512-AAAA",
+        "registry":"https://packages.example.org/npm/","title":"ROM Manager",
+        "description":"d","author":"Example","version":"0.2.1","integrity":"sha512-AAAA",
         "verification":{"reviewedAt":"2026-07-19"},"platforms":["linux","windows"]}"#;
 
     #[test]
@@ -614,9 +614,10 @@ mod tests {
         .unwrap()
         .plugins
         .is_empty());
-        assert!(Index::parse(&doc(
-            &GOOD.replace("https://git.unom.io", "http://git.unom.io")
-        ))
+        assert!(Index::parse(&doc(&GOOD.replace(
+            "https://packages.example.org",
+            "http://packages.example.org"
+        )))
         .unwrap()
         .plugins
         .is_empty());
@@ -690,12 +691,11 @@ mod tests {
         assert!(!valid_integrity("sha512"));
     }
 
-    /// Snapshot of the published `v1/index.json`. The index repo's TypeScript validator
-    /// reimplements these rules; drift here silently drops entries from every operator's store.
+    /// Keep the catalog parser compatible with the schema used by external sources.
     #[test]
-    fn the_published_seed_index_parses() {
+    fn the_sample_index_parses() {
         let bytes = include_bytes!("testdata/seed-index.json");
-        let idx = Index::parse(bytes).expect("the published index must parse");
+        let idx = Index::parse(bytes).expect("parse the sample index");
         assert_eq!(idx.plugins.len(), 2, "no entry may be silently dropped");
 
         let rom = idx

@@ -7,11 +7,7 @@ Your plugin is its domain logic. Built on [`@rubyfunk/host`](../sdk) and
 
 ## Install
 
-The package is on the unom npm registry. Point the `@rubyfunk` scope at it once, in `.npmrc`:
-
-```ini
-@rubyfunk:registry=https://git.unom.io/api/packages/unom/npm/
-```
+For a custom registry, set the `@rubyfunk:registry` entry in `.npmrc` to its URL.
 
 ```sh
 bun add @rubyfunk/plugin-kit @rubyfunk/host effect

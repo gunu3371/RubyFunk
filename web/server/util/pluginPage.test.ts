@@ -207,7 +207,7 @@ test("one plugin's page path does not reach another plugin", async () => {
 test("a page path reaches its plugin with the segment stripped and the prefix kept", async () => {
 	const a = mintPluginPagePath("a");
 	const res = await send(`${a}__config?x=1`, {
-		headers: { cookie: "pf_session=nope" },
+		headers: { cookie: "rf_session=nope" },
 	});
 	expect(res.status).toBe(200);
 	expect(res.headers.get("access-control-allow-origin")).toBe("*");

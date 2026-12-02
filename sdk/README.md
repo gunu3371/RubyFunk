@@ -6,11 +6,8 @@ management-API endpoint typed, plus the host's event stream with reconnect and r
 
 ## Install
 
-The package is on the unom npm registry. Point the `@rubyfunk` scope at it once, in `.npmrc`:
-
-```ini
-@rubyfunk:registry=https://git.unom.io/api/packages/unom/npm/
-```
+For a custom registry, set the `@rubyfunk:registry` entry in `.npmrc` to its URL.
+For host plugin installs, set `RUBYFUNK_NPM_REGISTRY` in the host environment.
 
 ```sh
 bun add @rubyfunk/host effect     # or: npm i @rubyfunk/host effect

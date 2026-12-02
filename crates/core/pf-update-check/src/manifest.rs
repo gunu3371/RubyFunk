@@ -8,11 +8,12 @@
 //! Fail closed: signature over the exact bytes, then strict JSON — HTML stubs
 //! never parse. `channel` must match the URL we fetched (canary cannot replay
 //! onto stable). `serial` is the anti-downgrade floor the consumer persists.
-//! `notes_url` must start with [`NOTES_ORIGIN`].
+//! Release notes point to the RubyFunk repository. Windows installers may also use a custom feed origin.
 
 use crate::sig::{verify_signature, PublicKey};
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
+use ureq::http::Uri;
 
 /// Bump on a breaking change. Unknown values fail closed; this build does not guess.
 pub const SCHEMA: u32 = 1;
@@ -20,8 +21,7 @@ pub const SCHEMA: u32 = 1;
 /// Cap on fetched bytes. The real document is <1 KB; 64 KiB is a DoS floor.
 pub const MAX_MANIFEST_BYTES: usize = 64 * 1024;
 
-/// `notes_url` must start with this origin or parse fails.
-const NOTES_ORIGIN: &str = "https://github.com/gunu3371/RubyFunk/";
+const RELEASE_REPOSITORY: &str = "https://github.com/gunu3371/RubyFunk/";
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct Manifest {
@@ -86,12 +86,30 @@ pub fn verify_and_parse(
     keys: &[PublicKey],
     expected_channel: &str,
 ) -> Result<Manifest> {
-    verify_signature(bytes, sig_text, keys).context("update manifest signature")?;
-    parse_verified(bytes, expected_channel)
+    verify_for_feed(bytes, sig_text, keys, expected_channel, None)
 }
 
-/// Validate a document already signature-checked. Tests call this without minting keys.
+pub(crate) fn verify_for_feed(
+    bytes: &[u8],
+    sig_text: &str,
+    keys: &[PublicKey],
+    expected_channel: &str,
+    feed_base: Option<&str>,
+) -> Result<Manifest> {
+    verify_signature(bytes, sig_text, keys).context("update manifest signature")?;
+    parse_for_feed(bytes, expected_channel, feed_base)
+}
+
+/// Validate the schema, channel and asset metadata of a signature-checked manifest.
 pub fn parse_verified(bytes: &[u8], expected_channel: &str) -> Result<Manifest> {
+    parse_for_feed(bytes, expected_channel, None)
+}
+
+fn parse_for_feed(
+    bytes: &[u8],
+    expected_channel: &str,
+    feed_base: Option<&str>,
+) -> Result<Manifest> {
     if bytes.len() > MAX_MANIFEST_BYTES {
         bail!("manifest is larger than the {MAX_MANIFEST_BYTES}-byte cap");
     }
@@ -114,15 +132,15 @@ pub fn parse_verified(bytes: &[u8], expected_channel: &str) -> Result<Manifest> 
     if m.serial == 0 {
         bail!("manifest serial is zero");
     }
-    if !m.notes_url.is_empty() && !m.notes_url.starts_with(NOTES_ORIGIN) {
-        bail!("manifest notes_url is not on {NOTES_ORIGIN}");
+    if !m.notes_url.is_empty() && !m.notes_url.starts_with(RELEASE_REPOSITORY) {
+        bail!("manifest notes_url is not on {RELEASE_REPOSITORY}");
     }
     for (key, asset) in [
         ("windows_host", &m.windows_host),
         ("windows_host_arm64", &m.windows_host_arm64),
     ] {
         if let Some(w) = asset {
-            validate_asset(key, w, expected_channel)?;
+            validate_asset(key, w, expected_channel, feed_base)?;
         }
     }
     if let Some(mac) = &m.macos_host_arm64 {
@@ -142,9 +160,31 @@ fn validate_download(key: &str, url: &str, sha256: &str) -> Result<()> {
     Ok(())
 }
 
-/// The per-asset rules; `key` names the leg in the error.
-fn validate_asset(key: &str, w: &WindowsHostAsset, expected_channel: &str) -> Result<()> {
+/// Bind Windows installers to a trusted origin and require publisher pins on stable.
+fn validate_asset(
+    key: &str,
+    w: &WindowsHostAsset,
+    expected_channel: &str,
+    feed_base: Option<&str>,
+) -> Result<()> {
     validate_download(key, &w.url, &w.sha256)?;
+    let release_path = w
+        .url
+        .strip_prefix(RELEASE_REPOSITORY)
+        .and_then(|path| path.strip_prefix("releases/download/"))
+        .and_then(|path| path.split_once('/'));
+    // Accept one literal tag and file name so URL normalization cannot change the target.
+    let valid_segment = |s: &str| {
+        !s.is_empty()
+            && !matches!(s, "." | "..")
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-._~+".contains(&b))
+    };
+    let github_release =
+        release_path.is_some_and(|(tag, file)| valid_segment(tag) && valid_segment(file));
+    if !github_release && !feed_base.is_some_and(|base| same_https_origin(base, &w.url)) {
+        bail!("{key}.url must use RubyFunk GitHub releases or the configured feed origin");
+    }
     if w.authenticode_sha256
         .iter()
         .any(|pin| pin.len() != 64 || !pin.bytes().all(|b| b.is_ascii_hexdigit()))
@@ -160,6 +200,25 @@ fn validate_asset(key: &str, w: &WindowsHostAsset, expected_channel: &str) -> Re
         bail!("stable {key} requires an Authenticode leaf pin and subject");
     }
     Ok(())
+}
+
+/// Compare the configured origin before either request follows redirects.
+fn same_https_origin(feed_base: &str, asset_url: &str) -> bool {
+    let (Ok(base), Ok(asset)) = (feed_base.parse::<Uri>(), asset_url.parse::<Uri>()) else {
+        return false;
+    };
+    let (Some(base_authority), Some(asset_authority)) = (base.authority(), asset.authority())
+    else {
+        return false;
+    };
+    base.scheme_str() == Some("https")
+        && asset.scheme_str() == Some("https")
+        && !base_authority.as_str().contains('@')
+        && !asset_authority.as_str().contains('@')
+        && base_authority
+            .host()
+            .eq_ignore_ascii_case(asset_authority.host())
+        && base_authority.port_u16().unwrap_or(443) == asset_authority.port_u16().unwrap_or(443)
 }
 
 #[cfg(test)]
@@ -178,7 +237,7 @@ mod tests {
                 "url": "https://github.com/gunu3371/RubyFunk/releases/download/v0.23.0/rubyfunk-host-setup-0.23.0.exe",
                 "sha256": "aa".repeat(32),
                 "authenticode_sha256": ["bb".repeat(32)],
-                "authenticode_subject": "unom UG",
+                "authenticode_subject": "RubyFunk Test Publisher",
                 "min_os": "10.0.22621"
             }
         })
@@ -206,7 +265,7 @@ mod tests {
         );
         assert_eq!(
             m.windows_host.as_ref().unwrap().authenticode_subject,
-            "unom UG"
+            "RubyFunk Test Publisher"
         );
 
         let mut tampered = body.clone();
@@ -214,6 +273,21 @@ mod tests {
         assert!(verify_and_parse(&tampered, &sig, &keys, "stable").is_err());
 
         assert!(verify_and_parse(&body, &sig, &keys, "canary").is_err());
+    }
+
+    #[test]
+    fn default_keys_reject_a_signed_manifest() {
+        use base64::Engine as _;
+        let (_, kp) = crate::sig::tests::keypair();
+        let body = bytes(&doc());
+        let sig = base64::engine::general_purpose::STANDARD.encode(kp.sign(&body));
+        let keys = crate::pinned_keys();
+        assert!(keys.is_empty());
+        let err = verify_and_parse(&body, &sig, &keys, "stable").unwrap_err();
+        assert_eq!(
+            err.root_cause().to_string(),
+            "no public key pinned for this source"
+        );
     }
 
     #[test]
@@ -255,9 +329,6 @@ mod tests {
         v["windows_host"]["sha256"] = serde_json::json!("nothex");
         assert!(parse_verified(&bytes(&v), "stable").is_err());
         let mut v = doc();
-        v["windows_host"]["url"] = serde_json::json!("http://git.unom.io/x.exe");
-        assert!(parse_verified(&bytes(&v), "stable").is_err());
-        let mut v = doc();
         v["windows_host"]["authenticode_sha256"] = serde_json::json!(["nothex"]);
         assert!(parse_verified(&bytes(&v), "stable").is_err());
         let mut v = doc();
@@ -267,6 +338,43 @@ mod tests {
         let mut v = doc();
         v.as_object_mut().unwrap().remove("windows_host");
         assert!(parse_verified(&bytes(&v), "stable").is_ok());
+    }
+
+    #[test]
+    fn windows_assets_must_use_rubyfunk_release_urls() {
+        for url in [
+            "http://github.com/gunu3371/RubyFunk/releases/download/v0.23.0/setup.exe",
+            "https://github.com.example/gunu3371/RubyFunk/releases/download/v0.23.0/setup.exe",
+            "https://github.com/another-owner/RubyFunk/releases/download/v0.23.0/setup.exe",
+            "https://github.com/gunu3371/RubyFunk/releases/download/../setup.exe",
+            "https://github.com/gunu3371/RubyFunk/releases/download/%2e%2e/setup.exe",
+        ] {
+            let mut v = doc();
+            v["windows_host"]["url"] = serde_json::json!(url);
+            assert!(parse_verified(&bytes(&v), "stable").is_err(), "{url}");
+        }
+    }
+
+    #[test]
+    fn windows_assets_can_use_the_configured_https_feed_origin() {
+        let mut v = doc();
+        v["windows_host"]["url"] =
+            serde_json::json!("https://packages.example:8443/build/setup.exe");
+        let body = bytes(&v);
+        assert!(parse_verified(&body, "stable").is_err());
+        for base in [
+            "https://packages.example/feed",
+            "http://packages.example:8443/feed",
+            "https://other.example:8443/feed",
+        ] {
+            assert!(
+                parse_for_feed(&body, "stable", Some(base)).is_err(),
+                "{base}"
+            );
+        }
+        assert!(
+            parse_for_feed(&body, "stable", Some("https://packages.example:8443/feed")).is_ok()
+        );
     }
 
     /// The arm64 leg is optional and validated by the same rules as the x64 one.
@@ -302,7 +410,7 @@ mod tests {
         });
         let m = parse_verified(&bytes(&v), "stable").unwrap();
         assert!(m.macos_host_arm64.unwrap().url.ends_with("-arm64.dmg"));
-        v["macos_host_arm64"]["url"] = serde_json::json!("http://git.unom.io/x.dmg");
+        v["macos_host_arm64"]["url"] = serde_json::json!("http://example.test/x.dmg");
         let err = parse_verified(&bytes(&v), "stable")
             .unwrap_err()
             .to_string();

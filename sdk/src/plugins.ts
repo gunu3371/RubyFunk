@@ -1,27 +1,22 @@
-// `rubyfunk-host plugins …` package operations, run on the vendored bun. The host CLI forwards
-// add/remove/list here (crates/host/rubyfunk-host/src/plugin_host/plugins.rs) and the runner-cli
-// exposes them as subcommands. Everything a plugin needs to be installed — the plugins dir, the
-// `@rubyfunk` registry scope in bunfig.toml, and the right bun — is handled here, so the operator
-// types one line.
+// Package operations for `rubyfunk-host plugins …`, using the runner's Bun and plugins directory.
 import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { configDir } from "./config.js";
 import { SDK_VERSION } from "./version.js";
 
-/** The `@rubyfunk` package registry (Gitea's npm registry for the `unom` org). */
-export const REGISTRY = "https://git.unom.io/api/packages/unom/npm/";
+/** Default registry for the `@rubyfunk` scope. */
+export const REGISTRY = "https://registry.npmjs.org/";
+
+const registryUrl = (): string => process.env.RUBYFUNK_NPM_REGISTRY?.trim() || REGISTRY;
 
 /** Where plugin packages install: `<config_dir>/plugins` (matches discover.ts discovery). */
 export const pluginsDirDefault = (): string => path.join(configDir(), "plugins");
 
 export interface ResolveOptions {
 	/**
-	 * Allow names that resolve on the PUBLIC npm registry (unscoped `rubyfunk-plugin-*`, foreign
-	 * scopes, arbitrary paths). Off by default: only the `@rubyfunk` scope — pinned to the Gitea
-	 * registry by [`ensureBunfig`] — installs without it, so a typo or a squatted look-alike
-	 * package can't silently pull operator-privileged code from npmjs.org (the CLI flag is
-	 * `--allow-public-registry`).
+	 * Allow package names outside the `@rubyfunk` scope. The CLI uses
+	 * `--allow-public-registry` to require an explicit choice for these packages.
 	 */
 	allowPublicRegistry?: boolean;
 }
@@ -30,8 +25,8 @@ export interface ResolveOptions {
  * Resolve a friendly plugin name to its npm package. A bare first-party name maps into the
  * `@rubyfunk` scope (`playnite` → `@rubyfunk/plugin-playnite`, `rom-manager` →
  * `@rubyfunk/plugin-rom-manager`); an `@rubyfunk/…` name is used verbatim. Anything else —
- * the unscoped `rubyfunk-plugin-…` convention, foreign scopes, registry paths — resolves on
- * the public registry and is refused unless [`ResolveOptions.allowPublicRegistry`] is set.
+ * unscoped plugins, foreign scopes, registry paths — requires
+ * [`ResolveOptions.allowPublicRegistry`].
  */
 export const resolvePackage = (
 	name: string,
@@ -42,18 +37,17 @@ export const resolvePackage = (
 	if (!n.startsWith("@") && !n.includes("/") && !n.startsWith("rubyfunk-plugin-")) {
 		return `@rubyfunk/plugin-${n}`; // bare first-party name
 	}
-	if (n.startsWith("@rubyfunk/")) return n; // first-party scope, pinned to our registry
+	if (n.startsWith("@rubyfunk/")) return n;
 	if (!opts.allowPublicRegistry) {
 		throw new Error(
-			`'${n}' would install from the PUBLIC npm registry, not RubyFunk's. Plugins run ` +
-				"with operator privileges - install only code you trust. If you mean it, re-run " +
+			`'${n}' is outside the @rubyfunk scope. If you trust this plugin, run the command again ` +
 				"with --allow-public-registry.",
 		);
 	}
 	return n;
 };
 
-/** Does this resolved package name install from RubyFunk's own (Gitea) registry? */
+/** Match the scope used for RubyFunk packages. */
 const isFirstParty = (pkg: string): boolean => pkg.startsWith("@rubyfunk/");
 
 /**
@@ -80,20 +74,15 @@ export const ensurePluginsDir = (dir = pluginsDirDefault()): string => {
 };
 
 /**
- * Ensure `<dir>/bunfig.toml` maps every scope we need to its registry, so `bun add` resolves
- * plugins from the right place. `@rubyfunk` → RubyFunk's own registry is always mapped;
- * `extraScopes` adds others — a plugin-store catalog entry carries its own registry, and the scope
- * is what binds a package name to it (design D8, which is why catalog entries must be scoped).
- *
- * Idempotent and non-destructive: a scope already mapped to the same URL is left alone, a scope
- * mapped to a *different* URL is rewritten, and any unrelated bunfig content is preserved.
+ * Bind each requested package scope to its registry in `<dir>/bunfig.toml`.
+ * Use `RUBYFUNK_NPM_REGISTRY` for `@rubyfunk` when set. Preserve unrelated configuration.
  */
 export const ensureBunfig = (
 	dir = pluginsDirDefault(),
 	extraScopes: Record<string, string> = {},
 ): void => {
 	const file = path.join(dir, "bunfig.toml");
-	const wanted: Record<string, string> = { "@rubyfunk": REGISTRY, ...extraScopes };
+	const wanted: Record<string, string> = { "@rubyfunk": registryUrl(), ...extraScopes };
 	let existing = "";
 	try {
 		existing = fs.readFileSync(file, "utf8");
@@ -105,12 +94,13 @@ export const ensureBunfig = (
 	const missing: string[] = [];
 	for (const [scope, url] of Object.entries(wanted)) {
 		// Match `"@scope" = "…"` (quoted or bare key) anywhere in the file.
-		const line = new RegExp(`^\\s*"?${escapeRe(scope)}"?\\s*=\\s*".*"\\s*$`, "m");
-		const replacement = `"${scope}" = "${url}"`;
+		const line = new RegExp(`^[ \t]*"?${escapeRe(scope)}"?[ \t]*=[ \t]*".*"[ \t]*$`, "m");
+		const quotedUrl = JSON.stringify(url);
+		const replacement = `"${scope}" = ${quotedUrl}`;
 		if (line.test(out)) {
 			const current = out.match(line)?.[0] ?? "";
-			if (current.includes(`"${url}"`)) continue; // already correct
-			out = out.replace(line, replacement);
+			if (current.includes(quotedUrl)) continue;
+			out = out.replace(line, () => replacement);
 		} else {
 			missing.push(replacement);
 		}
@@ -240,13 +230,16 @@ export const installedSdkVersion = (
 
 const REFRESH_FAILED = ".pf-sdk-refresh-failed";
 
-/** What a failed refresh is remembered by: the versions, and the plugin set that pinned them. */
+/** Retry a failed refresh when the SDK, registry or plugin dependencies change. */
 const refreshKey = (dir: string, have: string): string => {
 	let manifest = "";
 	try {
 		manifest = fs.readFileSync(path.join(dir, "package.json"), "utf8");
 	} catch {}
-	const hash = createHash("sha256").update(manifest).digest("hex").slice(0, 16);
+	const hash = createHash("sha256")
+		.update(JSON.stringify([registryUrl(), manifest]))
+		.digest("hex")
+		.slice(0, 16);
 	return `${have}->${SDK_VERSION} ${hash}`;
 };
 
@@ -300,8 +293,7 @@ export const movedPins = (dir: string, before: string, after: string): string[] 
  * too: the same version under another integrity is not the package the store checked, and
  * fails the refresh. Every other dependency floats within its declared range. A failed refresh
  * puts the lockfile and `node_modules` back from copies taken first, is logged and swallowed,
- * so working plugins still load, and is not retried until the SDK or the installed plugin set
- * changes.
+ * so working plugins still load. A change to the SDK, plugin set or registry permits a retry.
  */
 export const reconcileSharedSdk = (
 	dir = pluginsDirDefault(),
@@ -310,8 +302,7 @@ export const reconcileSharedSdk = (
 	const have = installedSdkVersion(dir);
 	// Nothing installed = no plugins yet; the first `bun add` resolves the current SDK on its own.
 	if (have === undefined || have === SDK_VERSION) return;
-	// A refresh that could not deliver this SDK is not repeated on every start: it runs a
-	// lockless network install while every plugin waits. A new SDK or a changed plugin set retries.
+	// The failure marker avoids a lockless network install on every runner start.
 	const marker = path.join(dir, REFRESH_FAILED);
 	const key = refreshKey(dir, have);
 	try {
@@ -328,6 +319,7 @@ export const reconcileSharedSdk = (
 	let restore = false;
 	let keptModules = false;
 	try {
+		ensureBunfig(dir);
 		// The packages as they run now: a refused refresh goes back to exactly these.
 		fs.rmSync(kept, { recursive: true, force: true });
 		fs.cpSync(modules, kept, { recursive: true, verbatimSymlinks: true });
@@ -395,14 +387,13 @@ export const reconcileSharedSdk = (
 	}
 };
 
-/** Install one or more plugins by friendly name or package. */
+/** Install by friendly name or package. Names outside the RubyFunk scope require opt-in. */
 export const addPlugins = (names: string[], opts: PkgOpts = {}): void => {
 	const pkgs = names.map((n) => resolvePackage(n, opts));
 	const log = opts.log ?? ((l: string) => console.log(l));
 	for (const pkg of pkgs.filter((p) => !isFirstParty(p))) {
 		log(
-			`[plugins] WARNING: ${pkg} installs from the public npm registry - it is not ` +
-				"published by RubyFunk. It will run with operator privileges.",
+			`[plugins] WARNING: ${pkg} is outside the @rubyfunk scope and will run with operator privileges.`,
 		);
 	}
 	runBun("add", pkgs, opts);

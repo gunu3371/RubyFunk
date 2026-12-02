@@ -157,9 +157,8 @@ fn system_copy_behind() -> Option<u64> {
     copy_behind(&built, &tip)
 }
 
-/// Deck source rebuild in a transient user unit, so the script's host restart cannot kill it.
-/// The wrapper writes the script's exit status beside the log. Status 0 means the script queued
-/// our restart: the intent stays and boot reconcile records the outcome. Anything else fails.
+/// Run the Deck rebuild in a transient user unit that survives a host restart.
+/// When the script queues a restart, the intent stays for startup to record the outcome.
 pub(super) fn run_apply_steamos(
     target_version: &str,
     serial: u64,
@@ -199,7 +198,7 @@ pub(super) fn run_apply_steamos(
     )
     .map_err(|e| ("applying", format!("write intent record: {e}")))?;
 
-    const UNIT: &str = "pf-source-update";
+    const UNIT: &str = "rf-source-update";
     // `--collect` reaps the transient unit even on failure, so a retry can reuse the name.
     let launched = pf_host_config::session::export_to(
         Command::new("systemd-run")

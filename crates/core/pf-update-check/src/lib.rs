@@ -17,19 +17,10 @@
 // Signed network bytes. A bounds bug in the parser would void the signature check.
 #![forbid(unsafe_code)]
 
-/// Pinned Ed25519 keys for update manifests. Two slots: sign with the new key,
-/// ship builds that trust both, then retire the old. Private half is the
-/// `UPDATE_MANIFEST_KEY` CI secret plus the operator's offline backup.
-///
-/// Lives here, not in either binary: host and client consume the same manifest,
-/// so one pin list. `scripts/ci/publish-update-manifest.sh` checks the signing
-/// key against this file before it signs.
-pub const OFFICIAL_UPDATE_KEYS: [&str; 2] = [
-    "ed25519:6rmlLg1aQ55cgB6icpC5BEpbMJxwPKdGaDQtDcJ0yLI=",
-    "", // rotation slot
-];
+/// Provision RubyFunk release signing keys here before enabling signed updates.
+pub const OFFICIAL_UPDATE_KEYS: &[&str] = &[];
 
-/// [`OFFICIAL_UPDATE_KEYS`] parsed, the empty rotation slot skipped.
+/// Parse provisioned manifest keys. Verification rejects manifests when the list is empty.
 #[cfg(feature = "verify")]
 pub fn pinned_keys() -> Vec<PublicKey> {
     OFFICIAL_UPDATE_KEYS
@@ -57,15 +48,3 @@ pub use manifest::{Manifest, MAX_MANIFEST_BYTES, SCHEMA};
 #[cfg(feature = "verify")]
 pub use sig::{verify_signature, PublicKey};
 pub use version::{canary_run, is_newer, triple, Channel};
-
-#[cfg(all(test, feature = "verify"))]
-mod tests {
-    #[test]
-    fn pinned_keys_skip_the_empty_rotation_slot() {
-        assert_eq!(
-            super::pinned_keys().len(),
-            1,
-            "one live key, one empty slot"
-        );
-    }
-}

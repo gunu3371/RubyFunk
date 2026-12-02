@@ -5,7 +5,7 @@
 //! index is the verification gate: each entry pins one version and its tarball
 //! hash. Nothing here tracks "latest".
 //!
-//! Three tiers: **verified** (built-in `unom` index, badged), **external**
+//! Three tiers: **verified** (built-in index, badged when provisioned), **external**
 //! (operator-added index, attributed, no badge), **unverified** (raw spec in
 //! the console danger dialog — install only, never listed).
 //!
@@ -508,7 +508,11 @@ mod tests {
     #[test]
     fn a_failed_refresh_holds_off_the_next_one_for_minutes() {
         let now = crate::clock::unix_secs_u64();
-        let mut s = SourceState::empty(Source::official());
+        let mut s = SourceState::empty(Source {
+            name: "test".into(),
+            url: "https://example.test/index.json".into(),
+            public_key: None,
+        });
         assert!(!s.is_fresh(), "a source never fetched is due");
         s.failed_at = Some(now - 60);
         assert!(s.is_fresh(), "a minute after a failure it waits");
@@ -619,12 +623,7 @@ mod tests {
         ensure_bunfig_scope(dir.path(), "@retro-hub", "https://retro.example/npm/").unwrap();
         assert_eq!(read().matches("@retro-hub").count(), 1);
 
-        ensure_bunfig_scope(
-            dir.path(),
-            "@rubyfunk",
-            "https://git.unom.io/api/packages/unom/npm/",
-        )
-        .unwrap();
+        ensure_bunfig_scope(dir.path(), "@rubyfunk", "https://registry.npmjs.org/").unwrap();
         assert!(read().contains("@rubyfunk"));
         assert!(read().contains("@retro-hub"));
 
@@ -672,7 +671,7 @@ mod tests {
             );
         }
         for good in [
-            "https://git.unom.io/api/packages/unom/npm/",
+            "https://registry.npmjs.org/",
             "https://registry.example.com:8443/npm/",
             "https://example.com/npm/?token=abc%20def",
         ] {

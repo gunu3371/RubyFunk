@@ -913,11 +913,12 @@ mod tests {
     fn plan_from_entry_pins_version_registry_and_integrity() {
         let idx = super::super::index::Index::parse(
             br#"{"schema":1,"plugins":[{"id":"rom-manager","pkg":"@rubyfunk/plugin-rom-manager",
-                "registry":"https://git.unom.io/api/packages/unom/npm/","title":"ROM",
+                "registry":"https://registry.npmjs.org/","title":"ROM",
                 "version":"0.3.0","integrity":"sha512-AAAA"}]}"#,
         )
         .unwrap();
-        let plan = Plan::from_entry(&idx.plugins[0], "unom", true).unwrap();
+        let plan =
+            Plan::from_entry(&idx.plugins[0], super::super::sources::OFFICIAL_NAME, true).unwrap();
         assert_eq!(plan.spec, "@rubyfunk/plugin-rom-manager@0.3.0");
         assert_eq!(plan.version.as_deref(), Some("0.3.0"));
         assert_eq!(plan.tier, Tier::Verified);
