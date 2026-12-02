@@ -14,11 +14,10 @@ import RubyFunkKit
 import SwiftUI
 
 struct AboutView: View {
-    /// Where the product actually lives. Kept here rather than scattered through the view so the
-    /// three of them can be checked against the README in one glance.
+    /// Links to the fork’s documentation, support and source.
     private enum Destination {
-        static let docs = URL(string: "https://docs.punktfunk.unom.io")!
-        static let community = URL(string: "https://discord.gg/wzEGg9y45z")!
+        static let docs = URL(string: "https://github.com/gunu3371/RubyFunk/tree/main/docs-site/content/docs")!
+        static let community = URL(string: "https://github.com/gunu3371/RubyFunk/issues")!
         static let source = URL(string: "https://github.com/gunu3371/RubyFunk")!
     }
 

@@ -78,7 +78,7 @@ const post = (p, body) =>
 {
   // An unsupported field must never accidentally match — we told the client we don't serve it.
   const res = await post("manifestSearch", {
-    Filters: [{ PackageMatchField: "NormalizedPackageNameAndPublisher", RequestMatch: { KeyWord: "rubyfunkhostunom", MatchType: "Exact" } }],
+    Filters: [{ PackageMatchField: "NormalizedPackageNameAndPublisher", RequestMatch: { KeyWord: "rubyfunkhostgunu3371", MatchType: "Exact" } }],
   });
   check("unsupported match field yields no match", res.status === 204, `got ${res.status}`);
 }
@@ -118,7 +118,7 @@ const post = (p, body) =>
   );
 }
 {
-  const res = await get("packageManifests/UNOM.RUBYFUNKHOST");
+  const res = await get("packageManifests/GUNU3371.RUBYFUNKHOST");
   check("manifest: PackageIdentifier is case-insensitive", res.status === 200, `got ${res.status}`);
 }
 {

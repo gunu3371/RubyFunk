@@ -117,23 +117,11 @@ Note the host needs a real GPU and installs drivers, so a Sandbox run exercises 
 
 ## Publishing
 
-Through **our own REST source** on unom-1 — see [`server/`](server/README.md). It sits alongside the
-docs (3220) and flatpak (3230) services, behind the same edge Caddy; `windows-host.yml` rebuilds and
-ships its catalogue on every stable tag, so releasing is one pipeline with no manual step.
+The Windows workflows upload their installers and manifests to [RubyFunk releases](https://github.com/gunu3371/RubyFunk/releases).
+The host workflow deploys the [REST source catalogue](server/README.md) after both sets of manifests
+are available. With a configured source, run this command once from an elevated shell.
 
 ```powershell
-winget source add -n rubyfunk https://winget.punktfunk.unom.io -t Microsoft.Rest   # elevated, once
-winget install gunu3371.RubyFunkHost
+winget source add -n rubyfunk $env:RUBYFUNK_WINGET_URL -t Microsoft.Rest
+winget install --id gunu3371.RubyFunkHost --source rubyfunk
 ```
-
-These manifests stay in winget-pkgs' own format rather than a bespoke one, so submitting upstream
-later is a copy, not a rewrite. Two things would need attention on that path: the signing note
-below, and `Agreements` being verified-developers-only in the community repo.
-
-> **Signing.** The installer is signed with **Azure Artifact Signing** (account `unomsigning`,
-> profile `unom-io`) — a publicly trusted CA, so there is no `.cer` for users to import. This
-> removed the blocker on submitting to the community repo (`microsoft/winget-pkgs`), whose
-> `Binary-Validation-Error` / `Validation-Defender-Error` checks require a publicly trusted cert;
-> the remaining upstream obstacle is `Agreements` being verified-developers-only. Note that a
-> trusted cert is not an instant SmartScreen bypass: reputation still accrues per publisher over
-> downloads, it just now accrues to a named identity instead of being permanently unknown.

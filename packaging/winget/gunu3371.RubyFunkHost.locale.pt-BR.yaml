@@ -5,10 +5,10 @@ PackageLocale: pt-BR
 
 Publisher: gunu3371
 PublisherUrl: https://github.com/gunu3371/RubyFunk
-PublisherSupportUrl: https://punktfunk.unom.io/community
-PrivacyUrl: https://unom.io/en/legal/privacy#punktfunk-apps
+PublisherSupportUrl: https://github.com/gunu3371/RubyFunk/issues
+PrivacyUrl: https://github.com/gunu3371/RubyFunk/blob/main/clients/apple/store/privacy-app-addendum.md#text-to-append--english
 PackageName: RubyFunk Host
-PackageUrl: https://docs.punktfunk.unom.io/docs/windows-host
+PackageUrl: https://github.com/gunu3371/RubyFunk/blob/main/docs-site/content/docs/(guide)/(install)/windows-host.mdx
 License: MIT OR Apache-2.0
 LicenseUrl: https://github.com/gunu3371/RubyFunk/blob/main/LICENSE-MIT
 Copyright: Copyright (c) unom
@@ -29,7 +29,7 @@ Tags:
   - gamestream
   - streaming
   - remote-play
-ReleaseNotesUrl: https://github.com/gunu3371/RubyFunk/blob/main/docs/releases/v0.19.2.md
+ReleaseNotesUrl: https://github.com/gunu3371/RubyFunk/releases/tag/v0.19.2
 InstallationNotes: |-
   Console web de gerenciamento:  https://<este-PC>:47992
     Esta instalação gerou uma senha de login e não a exibiu. Exiba-a em um
@@ -45,7 +45,7 @@ InstallationNotes: |-
   `rubyfunk-host service status` em um prompt como administrador para verificar.
 Documentations:
   - DocumentLabel: Windows Host Setup
-    DocumentUrl: https://docs.punktfunk.unom.io/docs/windows-host
+    DocumentUrl: https://github.com/gunu3371/RubyFunk/blob/main/docs-site/content/docs/(guide)/(install)/windows-host.mdx
 
 ManifestType: locale
 ManifestVersion: 1.6.0

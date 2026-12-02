@@ -1,26 +1,14 @@
 // Build data.json — the catalogue server.mjs serves — from published winget manifests.
 //
-// Source of truth is the Gitea RELEASES, not local files: windows-host.yml and windows-client.yml
-// attach the manifests to each stable tag, so walking releases yields every version the source
-// should offer, for each package. That matters because winget resolves `--version` and `upgrade`
-// against the version LIST; a source that only knows the newest release can neither pin an older
-// one nor show an upgrade path from it.
-//
-// Deriving from releases also means this script holds no state. Re-running it reproduces the same
-// data.json, so a lost deployment is one command away and there is no accumulated file to drift.
-//
-//   node build-data.mjs --out data/data.json  # from Gitea releases (what CI runs)
-//   node build-data.mjs --local ../           # from a local manifest dir (dev, single version)
-//
-// The `yaml` dep is a BUILD-time dependency only — server.mjs reads data.json, never YAML.
+// Release assets supply every version of the host and client manifests.
+// Run with --local ../ to build a catalogue from the checked-in templates.
 import { readFileSync, writeFileSync, readdirSync, mkdirSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parse as parseYaml } from "yaml";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
-const API = process.env.PF_GITEA_API ?? "https://git.unom.io/api/v1";
-const REPO = process.env.PF_GITEA_REPO ?? "unom/rubyfunk";
+const RELEASES = "https://api.github.com/repos/gunu3371/RubyFunk/releases";
 // A package none of the releases carries manifests for is left out, so the source can ship before
 // a package's first stable tag.
 const PACKAGE_IDS = ["gunu3371.RubyFunkHost", "gunu3371.RubyFunkClient"];
@@ -65,10 +53,18 @@ function toVersionEntry(installer, locale, extraLocales = [], productCodeFallbac
   };
 }
 
-async function fetchJson(url) {
-  const res = await fetch(url, { headers: { accept: "application/json" } });
-  if (!res.ok) throw new Error(`GET ${url} -> ${res.status} ${res.statusText}`);
-  return res.json();
+async function fetchReleases() {
+  const headers = { accept: "application/vnd.github+json" };
+  if (process.env.GH_TOKEN) headers.authorization = `Bearer ${process.env.GH_TOKEN}`;
+  const releases = [];
+  for (let page = 1; ; page++) {
+    const url = `${RELEASES}?per_page=100&page=${page}`;
+    const res = await fetch(url, { headers });
+    if (!res.ok) throw new Error(`GET ${url} -> ${res.status} ${res.statusText}`);
+    const batch = await res.json();
+    releases.push(...batch);
+    if (batch.length < 100) return releases;
+  }
 }
 
 async function fetchText(url) {
@@ -131,8 +127,8 @@ function compareVersionsDesc(a, b) {
   return 0;
 }
 
-console.log(localDir ? `building from local dir ${localDir}` : `building from ${API}/repos/${REPO} releases`);
-const releases = localDir ? [] : await fetchJson(`${API}/repos/${REPO}/releases?limit=100`);
+console.log(localDir ? `building from local dir ${localDir}` : `building from ${RELEASES}`);
+const releases = localDir ? [] : await fetchReleases();
 
 const packages = [];
 for (const id of PACKAGE_IDS) {

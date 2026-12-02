@@ -5,10 +5,10 @@ PackageLocale: fr-FR
 
 Publisher: gunu3371
 PublisherUrl: https://github.com/gunu3371/RubyFunk
-PublisherSupportUrl: https://punktfunk.unom.io/community
-PrivacyUrl: https://unom.io/en/legal/privacy#punktfunk-apps
+PublisherSupportUrl: https://github.com/gunu3371/RubyFunk/issues
+PrivacyUrl: https://github.com/gunu3371/RubyFunk/blob/main/clients/apple/store/privacy-app-addendum.md#text-to-append--english
 PackageName: RubyFunk Client
-PackageUrl: https://docs.punktfunk.unom.io/docs/install-client
+PackageUrl: https://github.com/gunu3371/RubyFunk/blob/main/docs-site/content/docs/(guide)/(clients)/install-client.md
 License: MIT OR Apache-2.0
 LicenseUrl: https://github.com/gunu3371/RubyFunk/blob/main/LICENSE-MIT
 Copyright: Copyright (c) unom
@@ -27,10 +27,10 @@ Tags:
   - remote-desktop
   - streaming
   - remote-play
-ReleaseNotesUrl: https://github.com/gunu3371/RubyFunk/blob/main/docs/releases/v0.47.0.md
+ReleaseNotesUrl: https://github.com/gunu3371/RubyFunk/releases/tag/v0.47.0
 InstallationNotes: |-
   Ouvrez RubyFunk depuis le menu Démarrer, puis associez-le une fois à votre hôte :
-    https://docs.punktfunk.unom.io/docs/pairing
+    https://github.com/gunu3371/RubyFunk/blob/main/docs-site/content/docs/(guide)/(clients)/pairing.md
 
   RubyFunk Console (x64) est l’interface à la manette pour un téléviseur ou un HTPC.
 
@@ -38,7 +38,7 @@ InstallationNotes: |-
   La commande `rubyfunk` est dans le PATH des nouvelles fenêtres de terminal.
 Documentations:
   - DocumentLabel: Client Windows
-    DocumentUrl: https://docs.punktfunk.unom.io/docs/clients#windows-desktop-client
+    DocumentUrl: https://github.com/gunu3371/RubyFunk/blob/main/docs-site/content/docs/(guide)/(clients)/clients.md#windows-desktop-client
 
 ManifestType: locale
 ManifestVersion: 1.6.0

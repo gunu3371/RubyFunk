@@ -50,7 +50,7 @@ wizard delay-load it. Unpackaged on Windows 10, the shell adds the runtime throu
 MSIX requires a strictly 4-part numeric version:
 
 - `vX.Y.Z` tag → `X.Y.Z.0`. Any `-rc` or `+meta` suffix is dropped. Published to the stable `latest/`
-  alias and attached to the Gitea Release.
+  alias and attached to the GitHub release.
 - `main` push or `workflow_dispatch` → `X.<Y+1>.<run_number>.0` — the minor *after* the latest `v*`
   tag, per `scripts/ci/pf-version.ps1`, climbing by run number. `canary/` alias.
 
@@ -59,18 +59,18 @@ MSIX requires a strictly 4-part numeric version:
 `pack-msix.ps1` and `pack-client-installer.ps1` pick a backend through
 `packaging/windows/signing.ps1`, in this order:
 
-1. **Azure Artifact Signing** when `AZURE_CODESIGNING_ENDPOINT` / `_ACCOUNT` / `_PROFILE` are all set
-   (the workflow sets them; they are not secret). Credentials are the `rubyfunk-ci-signing` service
-   principal, which holds only the *Artifact Signing Certificate Profile Signer* role scoped to the
-   `unom-io` profile. Keys are HSM-backed and never leave Azure — no `.pfx`, no `.cer` emitted, and
-   the chain is publicly trusted so there is nothing for a user to import.
-2. **`MSIX_CERT_PFX_B64` / `MSIX_CERT_PASSWORD`** for a configured signing certificate.
-   Supply its subject via `-Publisher` if it differs from `CN=gunu3371`. The checked-in
-   [upstream certificate](rubyfunk-codesign.cer) belongs to the Punktfunk signing identity.
-3. An **ephemeral** self-signed cert, for forks and local builds with no secrets.
+1. **Azure Artifact Signing** uses the fork's endpoint, account and certificate profile.
+   In CI set `RUBYFUNK_SIGN_ENDPOINT`, `RUBYFUNK_SIGN_ACCOUNT` and the `WIN_SIGN_PROFILE`
+   secret. The service principal needs the *Artifact Signing Certificate Profile Signer* role
+   on that profile. The signature chains to a publicly trusted CA.
+2. **A fork-provisioned code-signing PFX** uses `MSIX_CERT_PFX_B64` and `MSIX_CERT_PASSWORD`.
+   For local MSIX builds, give `-PfxPath` or set `RUBYFUNK_MSIX_PFX_PATH` instead of the base64
+   value. Use a certificate with subject `CN=gunu3371`, or set `RUBYFUNK_MSIX_PUBLISHER` or
+   pass `-Publisher` with the exact certificate subject. Import the emitted `.cer` into
+   `Cert:\LocalMachine\TrustedPeople` before installing.
 
-Modes 2 and 3 emit a `.cer` to import into `Cert:\LocalMachine\TrustedPeople` first. On a `v*` tag a
-build with no real signing backend **fails closed** rather than shipping a throwaway.
+MSIX packaging requires a configured signer by default. For a local test, opt in to a temporary
+self-signed certificate with `-RequireSignedCert false`.
 
 Two things about Azure mode are easy to get wrong:
 
@@ -84,7 +84,8 @@ Two things about Azure mode are easy to get wrong:
 
 ## Building locally
 
-On a Windows box with MSVC and the Windows SDK, after a release build:
+Set `RUBYFUNK_MSIX_PFX_PATH` and `MSIX_CERT_PASSWORD` for your local certificate, or configure
+Azure Artifact Signing. Use a Windows box with MSVC and the Windows SDK.
 
 ```powershell
 cargo build --release -p rubyfunk-client-windows --target x86_64-pc-windows-msvc

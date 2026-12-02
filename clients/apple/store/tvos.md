@@ -22,7 +22,7 @@ best Apple TV feature, because it is what removes the trip to the other room.
 
 ## Promotional Text (DE) — max 170 characters
 
-### Primary (161)
+### Primary (160)
 
 ```
 Anschalten, Host wählen, spielen: RubyFunk weckt deinen Gaming-PC per Wake-on-LAN und verbindet sich, sobald er wach ist. In 4K, mit HDR, mit deinem Controller.
@@ -42,7 +42,7 @@ Dein DualSense am Apple TV, vollständig: Rumble, adaptive Trigger, Lightbar, To
 
 ## Promotional Text (EN) — max 170 characters
 
-### Primary (160)
+### Primary (159)
 
 ```
 Turn on, pick a host, play: RubyFunk wakes your gaming PC over Wake-on-LAN and connects as soon as it's up. In 4K, with HDR, with the controller in your hands.
@@ -85,7 +85,7 @@ Die nativen Apps sprechen punktfunk/2: eine QUIC-Steuerebene und eine verschlüs
 
 WAS DU BRAUCHST
 
-Einen RubyFunk-Host auf einem Linux-PC oder auf Windows 11 (22H2 oder neuer) im selben Netzwerk. Für die beste Erfahrung hängt der Apple TV am Kabel oder an einem guten 5-GHz-WLAN. Der Host ist quelloffen (MIT/Apache-2.0) und kostenlos – Anleitungen und Quellcode findest du auf rubyfunk.unom.io.
+Einen RubyFunk-Host auf einem Linux-PC oder auf Windows 11 (22H2 oder neuer) im selben Netzwerk. Für die beste Erfahrung hängt der Apple TV am Kabel oder an einem guten 5-GHz-WLAN. Der Host ist quelloffen (MIT/Apache-2.0) und kostenlos – Anleitungen und Quellcode findest du auf https://github.com/gunu3371/RubyFunk.
 
 Kein Konto. Keine Cloud. Keine Telemetrie. Die App erfasst keine Daten über dich.
 ```
@@ -121,7 +121,7 @@ The native apps speak punktfunk/2: a QUIC control plane and an encrypted data pl
 
 WHAT YOU NEED
 
-A RubyFunk host on a Linux PC or on Windows 11 (22H2 or later) on the same network. For the best experience, put your Apple TV on Ethernet or on good 5 GHz Wi-Fi. The host is open source (MIT/Apache-2.0) and free — guides and source at rubyfunk.unom.io.
+A RubyFunk host on a Linux PC or on Windows 11 (22H2 or later) on the same network. For the best experience, put your Apple TV on Ethernet or on good 5 GHz Wi-Fi. The host is open source (MIT/Apache-2.0) and free — guides and source at https://github.com/gunu3371/RubyFunk.
 
 No account. No cloud. No telemetry. This app collects no data about you.
 ```

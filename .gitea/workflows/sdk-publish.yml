@@ -1,11 +1,9 @@
-# Publish the TypeScript SDK (@rubyfunk/host) to the Gitea npm registry
-# (https://git.unom.io/api/packages/unom/npm/).
+# Publish the TypeScript SDK (@rubyfunk/host) to the RubyFunk npm registry
 #
 # Trigger: push a tag `sdk-vX.Y.Z` (must equal sdk/package.json "version"), or run manually.
 # The SDK versions independently of the app's `v*` tags, so bumping the host doesn't republish it.
 #
-# Auth: REGISTRY_TOKEN — the same repo Actions secret docker.yml uses (a Gitea PAT with
-# write:package scope). No new secret needed.
+# Publishing uses RUBYFUNK_NPM_REGISTRY and RUBYFUNK_NPM_TOKEN.
 name: sdk-publish
 # One pending run per workflow+ref: a newer push supersedes the queued/running one and cancels
 # it (a canary only needs the latest commit; each release tag is its own ref so tag runs never
@@ -61,11 +59,32 @@ jobs:
           PKG="$(node -p "require('./package.json').version")"
           test "$TAG" = "$PKG" || { echo "tag $GITHUB_REF_NAME does not match package version $PKG"; exit 1; }
 
-      - name: Publish to Gitea registry
+      - name: Configure the RubyFunk npm registry
+        working-directory: sdk
         env:
-          NODE_AUTH_TOKEN: ${{ secrets.REGISTRY_TOKEN }}
+          NPM_REGISTRY: ${{ vars.RUBYFUNK_NPM_REGISTRY }}
         run: |
-          test -n "$NODE_AUTH_TOKEN" || { echo "REGISTRY_TOKEN secret is empty"; exit 1; }
-          # .npmrc already maps the @rubyfunk scope to the registry; append the auth line.
-          printf '//git.unom.io/api/packages/unom/npm/:_authToken=%s\n' "$NODE_AUTH_TOKEN" >> .npmrc
+          node <<'JS'
+          const fs = require("node:fs");
+          const registry = new URL(process.env.NPM_REGISTRY);
+          if (registry.protocol !== "https:" || registry.username || registry.password ||
+              registry.search || registry.hash || decodeURIComponent(registry.pathname).toLowerCase()
+                .split("/").includes("unom")) {
+            throw new Error("set RUBYFUNK_NPM_REGISTRY to a fork-owned HTTPS npm registry");
+          }
+          registry.pathname = registry.pathname.replace(/\/+$/, "") + "/";
+          const pkg = JSON.parse(fs.readFileSync("package.json", "utf8"));
+          pkg.publishConfig = { ...pkg.publishConfig, registry: registry.href };
+          fs.writeFileSync("package.json", JSON.stringify(pkg, null, 2) + "\n");
+          const auth = registry.href.slice(registry.protocol.length);
+          fs.writeFileSync(".npmrc",
+            `@rubyfunk:registry=${registry.href}\n${auth}:_authToken=\${NODE_AUTH_TOKEN}\n`);
+          fs.appendFileSync(process.env.GITHUB_ENV, `NPM_REGISTRY=${registry.href}\n`);
+          JS
+
+      - name: Publish to the RubyFunk npm registry
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.RUBYFUNK_NPM_TOKEN }}
+        run: |
+          test -n "$NODE_AUTH_TOKEN" || { echo "RUBYFUNK_NPM_TOKEN secret is empty"; exit 1; }
           bun publish

@@ -14,16 +14,13 @@
 # the installer just lays the exe down and calls it elevated. Packaging internals:
 # packaging/windows/README.md.
 #
-# Registry (public reads, unom org): https://git.unom.io/unom/-/packages  (generic group)
-#
 # Versioning (free-form; not MSIX's 4-part rule) — single project version:
 #   vX.Y.Z tag -> X.Y.Z   (THE release; published + stable `latest/` alias + attached to the
-#                          unified Gitea Release).
+#                          GitHub release).
 #   main push / dispatch -> <major>.<next-minor>.<run_number>  (canary; `canary/` alias; base one
 #                          minor ahead of the latest stable tag via scripts/ci/pf-version.ps1).
 #
-# Signing goes through Azure Artifact Signing (account `unomsigning`, profile `unom-io`) — a publicly
-# trusted CA, so there is no .cer for users to import and no SmartScreen "unknown publisher" prompt.
+# Azure Artifact Signing uses the configured RubyFunk account and profile.
 # It falls back to the old MSIX_CERT_PFX_B64 / MSIX_CERT_PASSWORD self-signed cert, and then to an
 # ephemeral one, for builds without Azure access. Those fallbacks are for canary/CI ONLY — on a v* tag
 # the pack script FAILS CLOSED rather than ship a release signed by a per-build throwaway cert.
@@ -162,8 +159,9 @@ on:
         default: false
 
 env:
-  REGISTRY: git.unom.io
-  OWNER: unom
+  REGISTRY: ${{ vars.RUBYFUNK_PACKAGE_REGISTRY }}
+  OWNER: ${{ vars.RUBYFUNK_PACKAGE_OWNER }}
+  REGISTRY_USER: ${{ vars.RUBYFUNK_PACKAGE_USER }}
   PKG: rubyfunk-host-windows
   RUSTC_WRAPPER: sccache
   SCCACHE_BUCKET: unom-ci-sccache
@@ -557,7 +555,7 @@ jobs:
         if: steps.webconsole.outputs.cache-hit != 'true'
         shell: pwsh
         env:
-          # PAT with read access to the unom org packages — the @unom npm registry needs auth to BUILD.
+          # Read access to the upstream web console dependencies.
           REGISTRY_TOKEN: ${{ secrets.REGISTRY_TOKEN }}
         # The bun fetched above builds the Nitro server AND runs it. noExternals (vite.config) makes the
         # output self-contained, so there's no .output/server install — the installer ships bun + the
@@ -655,15 +653,9 @@ jobs:
       - name: Pack + sign installer
         shell: pwsh
         env:
-          # Azure Artifact Signing (formerly Trusted Signing) — takes precedence over MSIX_CERT_*
-          # when all three of these are set. Not secret: an account/profile name and a regional
-          # endpoint, all inert without the credentials below, so they live here where a reviewer
-          # can see which profile a release was signed by.
-          AZURE_CODESIGNING_ENDPOINT: https://neu.codesigning.azure.net/
-          AZURE_CODESIGNING_ACCOUNT: unomsigning
-          AZURE_CODESIGNING_PROFILE: unom-io
-          # Service principal 'rubyfunk-ci-signing', holding ONLY the Artifact Signing Certificate
-          # Profile Signer role, scoped to the unom-io profile — it can sign and nothing else.
+          AZURE_CODESIGNING_ENDPOINT: ${{ vars.RUBYFUNK_SIGN_ENDPOINT }}
+          AZURE_CODESIGNING_ACCOUNT: ${{ vars.RUBYFUNK_SIGN_ACCOUNT }}
+          AZURE_CODESIGNING_PROFILE: ${{ secrets.WIN_SIGN_PROFILE }}
           AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
           AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
           AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
@@ -683,7 +675,7 @@ jobs:
           # install upgrade onto it unchanged.
           & packaging/windows/pack-host-installer.ps1 `
             -Version $env:HOST_VERSION -TargetDir ${{ matrix.td }}\${{ matrix.target }}\release -OutDir ${{ matrix.td }}\out `
-            -Arch ${{ matrix.arch }} -BunExe $env:BUN_SHIP_EXE
+            -Arch ${{ matrix.arch }} -BunExe $env:BUN_SHIP_EXE -Publisher 'CN=gunu3371'
 
       - name: sccache stats (visibility only)
         if: always()
@@ -759,8 +751,13 @@ jobs:
         if: github.event_name != 'workflow_dispatch' || inputs.publish
         shell: pwsh
         env:
-          REGISTRY_TOKEN: ${{ secrets.REGISTRY_TOKEN }}
+          REGISTRY_TOKEN: ${{ secrets.RUBYFUNK_PACKAGE_TOKEN }}
         run: |
+          if ($env:REGISTRY -notmatch '^[A-Za-z0-9.-]+(:[0-9]+)?$' -or
+              $env:OWNER -notmatch '^[a-z0-9_-]+$' -or $env:OWNER -eq 'unom' -or
+              -not $env:REGISTRY_USER -or -not $env:REGISTRY_TOKEN) {
+            throw "configure the RubyFunk package registry, owner, user and token"
+          }
           # Check curl's exit code ourselves — a best-effort DELETE (404 on first run) must not abort.
           $PSNativeCommandUseErrorActionPreference = $false
           function Publish-File($f, $url) {
@@ -768,7 +765,7 @@ jobs:
             # re-run re-publishing the identical artifact must be tolerated as a no-op. (The channel
             # alias below is delete-then-reuploaded and never 409s.) No curl -f, so we can read the
             # status code instead of aborting on it.
-            $code = [int](curl.exe -sS -o NUL -w "%{http_code}" --user "enricobuehler:$($env:REGISTRY_TOKEN)" --upload-file "$f" "$url")
+            $code = [int](curl.exe -sS -o NUL -w "%{http_code}" --user "$($env:REGISTRY_USER):$($env:REGISTRY_TOKEN)" --upload-file "$f" "$url")
             if ($LASTEXITCODE -ne 0) { throw "upload failed (curl exit $LASTEXITCODE): $url" }
             if ($code -eq 409) { Write-Output "already published (409, immutable): $url"; return }
             if ($code -lt 200 -or $code -ge 300) { throw "upload failed (HTTP $code): $url" }
@@ -790,43 +787,50 @@ jobs:
           if ($env:HOST_CER_PATH -and '${{ matrix.arch }}' -eq 'x64') { $aliasNames[$env:HOST_CER_PATH] = 'rubyfunk-host-windows.cer' }
           foreach ($f in $files) {
             $an = $aliasNames[$f]; if (-not $an) { continue }
-            curl.exe -fsS -o NUL --user "enricobuehler:$($env:REGISTRY_TOKEN)" -X DELETE "$base/$alias/$an" 2>$null
+            curl.exe -fsS -o NUL --user "$($env:REGISTRY_USER):$($env:REGISTRY_TOKEN)" -X DELETE "$base/$alias/$an" 2>$null
             Publish-File $f "$base/$alias/$an"
           }
 
-      # On a real release, also attach the signed installer (+ its .cer) to the unified Gitea Release.
-      - name: Attach host installer to the Gitea release (stable tags only)
+      - name: Attach host installer and winget manifests to the GitHub release
         if: startsWith(gitea.ref, 'refs/tags/v')
         shell: pwsh
         env:
-          GITEA_TOKEN: ${{ secrets.REGISTRY_TOKEN }}
+          GH_REPO: github.com/gunu3371/RubyFunk
+          GH_TOKEN: ${{ secrets.RUBYFUNK_RELEASE_TOKEN }}
         run: |
-          . scripts/ci/gitea-release.ps1
-          $rid = Ensure-GiteaRelease -Tag $env:GITHUB_REF_NAME -Name $env:GITHUB_REF_NAME -Prerelease 'auto'
-          $cer = if ('${{ matrix.arch }}' -eq 'x64') { $env:HOST_CER_PATH } else { $null }
-          foreach ($f in @($env:HOST_SETUP_PATH, $cer)) {
-            if ($f -and (Test-Path $f)) { Upsert-GiteaAsset -ReleaseId $rid -File $f }
+          if (-not $env:GH_TOKEN) { throw "set RUBYFUNK_RELEASE_TOKEN" }
+          $tag = $env:GITHUB_REF_NAME
+          gh release view $tag *> $null
+          if ($LASTEXITCODE) {
+            $flags = @('--verify-tag', '--title', $tag)
+            $notes = Join-Path 'docs/releases' "$tag.md"
+            if (Test-Path -LiteralPath $notes) { $flags += @('--notes-file', $notes) }
+            else { $flags += '--generate-notes' }
+            if ($tag -match '-') { $flags += '--prerelease' }
+            gh release create $tag @flags
+            if ($LASTEXITCODE) {
+              gh release view $tag *> $null
+              if ($LASTEXITCODE) { throw "open GitHub release $tag" }
+            }
           }
-
-      # winget manifests for the release just attached above. Runs AFTER the attach step so the
-      # InstallerUrl the manifest pins is already live — winget validates the URL + hash, and a
-      # manifest published ahead of its artifact is a hard 404 for every client that picks it up.
-      # Stable tags only: winget pins one immutable artifact per version, so the rolling `canary/`
-      # alias has nothing it could point at.
-      - name: Emit + attach winget manifests (stable tags only)
-        # x64 only until the arm64 host has run on hardware; a second Installers entry is P4 of #298.
-        if: startsWith(gitea.ref, 'refs/tags/v') && matrix.arch == 'x64'
-        shell: pwsh
-        env:
-          GITEA_TOKEN: ${{ secrets.REGISTRY_TOKEN }}
-        run: |
-          & scripts/ci/winget-manifest.ps1 `
-            -Version $env:HOST_VERSION -InstallerPath $env:HOST_SETUP_PATH -OutDir ${{ matrix.td }}\out\winget
-          . scripts/ci/gitea-release.ps1
-          $rid = Ensure-GiteaRelease -Tag $env:GITHUB_REF_NAME -Name $env:GITHUB_REF_NAME -Prerelease 'auto'
-          foreach ($f in (Get-ChildItem ${{ matrix.td }}\out\winget -Filter *.yaml)) {
-            Upsert-GiteaAsset -ReleaseId $rid -File $f.FullName
+          $files = @($env:HOST_SETUP_PATH)
+          if ('${{ matrix.arch }}' -eq 'x64') {
+            if ($env:HOST_CER_PATH) { $files += $env:HOST_CER_PATH }
+            $out = Join-Path $env:RUNNER_TEMP "winget-host-$([guid]::NewGuid())"
+            & scripts/ci/winget-manifest.ps1 -Version $env:HOST_VERSION -InstallerPath $env:HOST_SETUP_PATH -OutDir $out
+            $files += (Get-ChildItem $out -Filter *.yaml).FullName
           }
+          $checksums = Join-Path $env:RUNNER_TEMP "rubyfunk-sums-$([guid]::NewGuid())"
+          New-Item -ItemType Directory -Path $checksums | Out-Null
+          $sidecars = foreach ($file in $files) {
+            $name = Split-Path $file -Leaf
+            $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $file).Hash.ToLowerInvariant()
+            $path = Join-Path $checksums "$name.sha256"
+            [IO.File]::WriteAllText($path, "$hash  $name`n")
+            $path
+          }
+          gh release upload $tag @files @sidecars --clobber
+          if ($LASTEXITCODE) { throw "upload host files to GitHub release $tag" }
 
   # Publish the SIGNED canary update manifest after the canary installer lands (planning:
   # host-update-from-web-console.md §3.3 — canary rides this workflow because the installer is
@@ -843,80 +847,122 @@ jobs:
 
       - name: Publish the canary update manifest
         env:
-          REGISTRY_TOKEN: ${{ secrets.REGISTRY_TOKEN }}
+          RUBYFUNK_RELEASE_TOKEN: ${{ secrets.RUBYFUNK_RELEASE_TOKEN }}
           UPDATE_MANIFEST_KEY: ${{ secrets.UPDATE_MANIFEST_KEY }}
         run: |
           set -euo pipefail
-          # Same derivation as the package job: canary = <next-minor base>'s major.minor + run#.
+          if [ -z "$UPDATE_MANIFEST_KEY" ]; then
+            echo "::warning::UPDATE_MANIFEST_KEY is unset; skipping the canary update manifest"
+            exit 0
+          fi
+          : "${RUBYFUNK_RELEASE_TOKEN:?set RUBYFUNK_RELEASE_TOKEN}"
+          : "${REGISTRY:?set RUBYFUNK_PACKAGE_REGISTRY}" "${OWNER:?set RUBYFUNK_PACKAGE_OWNER}"
+          printf '%s\n' "$REGISTRY" | grep -Eq '^[A-Za-z0-9.-]+(:[0-9]+)?$'
+          printf '%s\n' "$OWNER" | grep -Eiq '^[a-z0-9_-]+$'
+          if printf '%s\n' "$OWNER" | grep -Eiq '^unom$'; then
+            echo "::error::set a fork-owned package namespace"; exit 1
+          fi
           eval "$(bash scripts/ci/pf-version.sh)"
           VER="${PF_MAJOR}.${PF_MINOR}.${GITHUB_RUN_NUMBER}"
-          URL="https://${REGISTRY}/api/packages/${OWNER}/generic/${PKG}/${VER}/punktfunk-host-setup-${VER}.exe"
-          curl -fsSL "$URL" -o /tmp/installer.exe
-          SHA="$(sha256sum /tmp/installer.exe | awk '{print $1}')"
-          # The arm64 leg is continue-on-error; a missing asset leaves its key out of the manifest.
-          A64_URL="https://${REGISTRY}/api/packages/${OWNER}/generic/${PKG}/${VER}/punktfunk-host-setup-${VER}_arm64.exe"
-          if curl -fsSL "$A64_URL" -o /tmp/installer-arm64.exe; then
-            A64_SHA="$(sha256sum /tmp/installer-arm64.exe | awk '{print $1}')"
-          else
-            echo "no arm64 installer for ${VER} - publishing the x64 leg only"; A64_URL=""; A64_SHA=""
+          WORK=$(mktemp -d)
+          trap 'rm -r "$WORK"' EXIT
+          PACKAGE="https://$REGISTRY/api/packages/$OWNER/generic/$PKG/$VER"
+          REPO=gunu3371/RubyFunk
+          export RUBYFUNK_UPDATE_RELEASE_TAG=update-canary
+          BASE="https://github.com/$REPO/releases/download/$RUBYFUNK_UPDATE_RELEASE_TAG"
+          API="https://api.github.com/repos/$REPO"
+          AUTH=(-H "Authorization: Bearer $RUBYFUNK_RELEASE_TOKEN" -H "Accept: application/vnd.github+json")
+          RELEASE=$(curl -q -fsS "${AUTH[@]}" "$API/releases/tags/$RUBYFUNK_UPDATE_RELEASE_TAG")
+          RID=$(jq -er '.id | numbers' <<< "$RELEASE")
+          upload() {
+            local name="$1"
+            if jq -e --arg name "$name" '.assets | any(.name == $name)' <<< "$RELEASE" >/dev/null; then
+              curl -q -fsSL "$BASE/$name" | cmp -s "$WORK/$name" -
+              return
+            fi
+            curl -q -fsS "${AUTH[@]}" -H 'Content-Type: application/octet-stream' \
+              --data-binary "@$WORK/$name" -o /dev/null \
+              "https://uploads.github.com/repos/$REPO/releases/$RID/assets?name=$name"
+          }
+
+          X64="rubyfunk-host-setup-$VER.exe"
+          curl -q -fsSL "$PACKAGE/$X64" -o "$WORK/$X64"
+          upload "$X64"
+          SHA=$(sha256sum "$WORK/$X64" | awk '{print $1}')
+
+          # The arm64 packaging leg is optional.
+          A64="rubyfunk-host-setup-${VER}_arm64.exe"
+          A64_URL="" A64_SHA=""
+          if curl -q -fsSL "$PACKAGE/$A64" -o "$WORK/$A64"; then
+            upload "$A64"
+            A64_URL="$BASE/$A64"
+            A64_SHA=$(sha256sum "$WORK/$A64" | awk '{print $1}')
           fi
-          CHANNEL=canary VERSION="$VER" CI_RUN="${GITHUB_RUN_NUMBER}" COMMIT="${GITHUB_SHA}" \
-            WINDOWS_URL="$URL" WINDOWS_SHA256="$SHA" \
+          CHANNEL=canary VERSION="$VER" CI_RUN="$GITHUB_RUN_NUMBER" COMMIT="$GITHUB_SHA" \
+            WINDOWS_URL="$BASE/$X64" WINDOWS_SHA256="$SHA" \
             WINDOWS_ARM64_URL="$A64_URL" WINDOWS_ARM64_SHA256="$A64_SHA" \
-            NOTES_URL="https://github.com/gunu3371/RubyFunk/releases" \
+            NOTES_URL="https://github.com/$REPO/releases" \
             bash scripts/ci/publish-update-manifest.sh
 
-  # Republish the winget REST source on unom-1 once the release above carries its manifests.
-  #
-  # A separate Linux job, not another step in `package`: the deploy actions are Docker-based and do
-  # not run on a Windows runner. `needs: package` also gives the ordering that matters — build-data
-  # reads the manifests from the release, so it must not run before they are attached.
+  # Deploy the catalogue after the release carries this package's manifests.
   winget-source:
     needs: package
-    if: startsWith(gitea.ref, 'refs/tags/v')
+    if: startsWith(gitea.ref, 'refs/tags/v') && vars.RUBYFUNK_WINGET_URL != ''
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      # build-data re-derives the WHOLE catalogue from the releases rather than appending this one,
-      # so the result cannot drift and re-running any tag reproduces it byte for byte.
-      - name: Build + test the source catalogue
-        working-directory: packaging/winget/server
+      - name: Wait for the client winget manifests
+        env:
+          GH_TOKEN: ${{ secrets.RUBYFUNK_RELEASE_TOKEN }}
         run: |
-          set -euo pipefail
+          : "${GH_TOKEN:?set RUBYFUNK_RELEASE_TOKEN}"
+          tag=$(jq -nr --arg tag "$GITHUB_REF_NAME" '$tag | @uri')
+          release="https://api.github.com/repos/gunu3371/RubyFunk/releases/tags/$tag"
+          for attempt in $(seq 1 80); do
+            if curl -fsS -H "Authorization: Bearer $GH_TOKEN" "$release" \
+              | jq -e '.assets | any(.name == "gunu3371.RubyFunkClient.yaml")' >/dev/null; then
+              exit 0
+            fi
+            sleep 30
+          done
+          echo "client winget manifests missing from GitHub release $GITHUB_REF_NAME" >&2
+          exit 1
+
+      - name: Build and test the source catalogue
+        working-directory: packaging/winget/server
+        env:
+          GH_TOKEN: ${{ secrets.RUBYFUNK_RELEASE_TOKEN }}
+        run: |
           npm ci --ignore-scripts --no-audit --no-fund
           node build-data.mjs --out data/data.json
-          # A wrong response SHAPE does not fail loudly — winget just reports "no package found".
-          # Gate on the suite before anything reaches the box.
           node test.mjs
 
-      # Content only. server.mjs/handler.mjs/compose land via deploy-services.yml, matching how the
-      # flatpak repo's content and config deploy on separate paths.
-      - name: Ship the catalogue to unom-1 and verify it is served
+      - name: Deploy the source catalogue
+        uses: appleboy/scp-action@917f8b81dfc1ccd331fef9e2d61bdc6c8be94634 # v0.1.7
+        with:
+          host: ${{ secrets.RUBYFUNK_WINGET_SSH_HOST }}
+          username: ${{ secrets.RUBYFUNK_WINGET_SSH_USER }}
+          port: ${{ secrets.RUBYFUNK_WINGET_SSH_PORT }}
+          key: ${{ secrets.RUBYFUNK_WINGET_SSH_KEY }}
+          fingerprint: ${{ secrets.RUBYFUNK_WINGET_SSH_FINGERPRINT }}
+          source: packaging/winget/server/data/data.json
+          target: ${{ vars.RUBYFUNK_WINGET_DEPLOY_PATH }}
+          strip_components: 4
+          overwrite: true
+
+      - name: Verify the served catalogue
         env:
-          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
-          DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
-          DEPLOY_PORT: ${{ secrets.DEPLOY_PORT }}
-          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
-          DEPLOY_KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
-          REF_NAME: ${{ gitea.ref_name }}
+          SOURCE_URL: ${{ vars.RUBYFUNK_WINGET_URL }}
+          REF_NAME: ${{ github.ref_name }}
         run: |
-          VERSION="${REF_NAME#v}"
-          # The version is an argument to a remote shell: tag characters only.
-          case "$VERSION" in '' | *[!0-9A-Za-z.+-]*) echo "unexpected tag $REF_NAME" >&2; exit 1 ;; esac
-          . scripts/ci/unom1-ssh.sh
-          $SSH "$DEST" 'mkdir -p ~/unom-winget/data'
-          $SCP packaging/winget/server/data/data.json "$DEST:unom-winget/data/"
-          # No restart: server.mjs reloads on mtime change. Fails the release unless the new
-          # catalogue is the one being served.
-          $SSH "$DEST" "bash -s -- $VERSION" <<'EOF'
-          set -eu
-          curl -fsS http://127.0.0.1:3240/healthz
-          echo
-          curl -fsS -X POST http://127.0.0.1:3240/manifestSearch \
-            -H 'content-type: application/json' -d '{"FetchAllManifests":true}' \
-            | grep -qF "$1" \
-            || { echo "served catalogue does not contain $1"; exit 1; }
-          echo "winget source serving $1"
-          EOF
+          case "$SOURCE_URL" in https://*) ;; *) echo "set an HTTPS RUBYFUNK_WINGET_URL"; exit 1 ;; esac
+          set -o pipefail
+          version="${REF_NAME#v}"
+          for package in RubyFunkHost RubyFunkClient; do
+            curl -fsS --retry 4 --retry-all-errors --get --data-urlencode "Version=$version" \
+              "${SOURCE_URL%/}/packageManifests/gunu3371.$package" \
+              | jq -es --arg version "$version" \
+                  'length == 1 and any(.[0].Data.Versions[]; .PackageVersion == $version)' >/dev/null
+          done

@@ -5,17 +5,17 @@ no browser, so the App Store shows the policy itself on the device. The field is
 tvOS platform, localisable per language, and ships with the next version like any other metadata.
 Apple documents no character limit; `check-limits.py` holds it under 4000 like a description.
 
-Paste the block for each language into **App Information → Privacy Policy for Apple TV**. It is
+Fill in the RubyFunk controller and privacy contact before pasting each block into **App Information → Privacy Policy for Apple TV**. It is
 the short form of [`privacy-app-addendum.md`](privacy-app-addendum.md): the app collects nothing,
 so it says so, plus the controller and complaint line a standalone policy needs. Keep the two in
 step.
 
-## Deutsch (1136)
+## Deutsch
 
 ```
 Datenschutzerklärung für RubyFunk auf Apple TV
 
-Verantwortlicher: Enrico Bühler, unom, Schroffenstraße 44, 78628 Rottweil, Deutschland. E-Mail: enrico.buehler@unom.io
+Verantwortlicher: [Name und Anschrift]. E-Mail: [Kontakt für Datenschutzfragen]
 
 Die App erhebt keine personenbezogenen Daten. Es gibt kein Konto, kein Tracking, keine Analyse-, Werbe- oder Absturzbericht-Bibliotheken, und es werden keine Daten an uns oder an Dritte übermittelt.
 
@@ -23,17 +23,17 @@ RubyFunk verbindet Ihr Apple TV direkt mit einem Host-Rechner, den Sie selbst be
 
 Hosts, Einstellungen und der Schlüssel, mit dem sich Ihr Apple TV gegenüber einem gekoppelten Host ausweist, bleiben auf dem Gerät und werden mit der App gelöscht.
 
-Da wir nichts über Sie speichern, gibt es bei uns nichts einzusehen, zu berichtigen oder zu löschen. Fragen: enrico.buehler@unom.io. Beschwerden: Landesbeauftragter für den Datenschutz und die Informationsfreiheit Baden-Württemberg (Art. 77 DSGVO).
+Da wir nichts über Sie speichern, gibt es bei uns nichts einzusehen, zu berichtigen oder zu löschen. Beschwerden: [Zuständige Aufsichtsbehörde].
 
-Vollständige Fassung: unom.io/legal/privacy#rubyfunk-apps. Stand: 5. November 2026
+Vollständige Fassung: https://github.com/gunu3371/RubyFunk/blob/main/clients/apple/store/privacy-app-addendum.md#text-to-append--deutsch. Stand: [Datum]
 ```
 
-## English (1029)
+## English
 
 ```
 Privacy Policy for RubyFunk on Apple TV
 
-Controller: Enrico Bühler, unom, Schroffenstraße 44, 78628 Rottweil, Germany. Email: enrico.buehler@unom.io
+Controller: [Name and address]. Email: [Privacy contact]
 
 The app collects no personal data. There is no account, no tracking, no analytics, advertising, or crash-reporting library, and no data is sent to us or to any third party.
 
@@ -41,7 +41,7 @@ RubyFunk connects your Apple TV directly to a host machine you run yourself. Vid
 
 Hosts, settings, and the key your Apple TV uses to identify itself to a paired host stay on the device and are deleted with the app.
 
-Since we store nothing about you, there is nothing held by us to access, correct, or delete. Questions: enrico.buehler@unom.io. Complaints: State Commissioner for Data Protection and Freedom of Information of Baden-Württemberg (Art. 77 GDPR).
+Since we store nothing about you, there is nothing held by us to access, correct, or delete. Complaints: [Relevant supervisory authority].
 
-Full policy: unom.io/en/legal/privacy#rubyfunk-apps. Last updated: 5 November 2026
+Full policy: https://github.com/gunu3371/RubyFunk/blob/main/clients/apple/store/privacy-app-addendum.md#text-to-append--english. Last updated: [Date]
 ```

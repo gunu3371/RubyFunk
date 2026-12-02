@@ -1,5 +1,4 @@
-# Publish the plugin framework (@rubyfunk/plugin-kit) to the Gitea npm registry
-# (https://git.unom.io/api/packages/unom/npm/).
+# Publish the plugin framework (@rubyfunk/plugin-kit) to the RubyFunk npm registry
 #
 # Trigger: push a tag `plugin-kit-vX.Y.Z` (must equal plugin-kit/package.json "version"),
 # or run manually. Versions independently of the app's `v*` and the SDK's `sdk-v*` tags.
@@ -7,7 +6,7 @@
 # The kit's devDependency on @rubyfunk/host is `file:../sdk`, so the SDK's dist must be
 # built BEFORE the kit's `bun install` copies it.
 #
-# Auth: REGISTRY_TOKEN — the same repo Actions secret sdk-publish.yml uses.
+# Publishing uses RUBYFUNK_NPM_REGISTRY and RUBYFUNK_NPM_TOKEN.
 name: plugin-kit-publish
 # One pending run per workflow+ref: a newer push supersedes the queued/running one and cancels
 # it (a canary only needs the latest commit; each release tag is its own ref so tag runs never
@@ -93,21 +92,43 @@ jobs:
           PKG="$(node -p "require('./package.json').version")"
           test "$TAG" = "$PKG" || { echo "tag $GITHUB_REF_NAME does not match package version $PKG"; exit 1; }
 
+      - name: Configure the RubyFunk npm registry
+        working-directory: plugin-kit
+        env:
+          NPM_REGISTRY: ${{ vars.RUBYFUNK_NPM_REGISTRY }}
+        run: |
+          node <<'JS'
+          const fs = require("node:fs");
+          const registry = new URL(process.env.NPM_REGISTRY);
+          if (registry.protocol !== "https:" || registry.username || registry.password ||
+              registry.search || registry.hash || decodeURIComponent(registry.pathname).toLowerCase()
+                .split("/").includes("unom")) {
+            throw new Error("set RUBYFUNK_NPM_REGISTRY to a fork-owned HTTPS npm registry");
+          }
+          registry.pathname = registry.pathname.replace(/\/+$/, "") + "/";
+          const pkg = JSON.parse(fs.readFileSync("package.json", "utf8"));
+          pkg.publishConfig = { ...pkg.publishConfig, registry: registry.href };
+          fs.writeFileSync("package.json", JSON.stringify(pkg, null, 2) + "\n");
+          const auth = registry.href.slice(registry.protocol.length);
+          fs.writeFileSync(".npmrc",
+            `@rubyfunk:registry=${registry.href}\n${auth}:_authToken=\${NODE_AUTH_TOKEN}\n`);
+          fs.appendFileSync(process.env.GITHUB_ENV, `NPM_REGISTRY=${registry.href}\n`);
+          JS
+
       # A version published by hand must not turn the tag's lane red: the registry refuses a
       # second upload of the same version, so skip it instead.
       - name: Skip a version the registry already serves
         id: published
         working-directory: plugin-kit
         run: |
-          if bun -e 'const p = require("./package.json"); (async () => { const r = await fetch("https://git.unom.io/api/packages/unom/npm/" + encodeURIComponent(p.name)); if (!r.ok) process.exit(1); const d = await r.json(); process.exit(d.versions && d.versions[p.version] ? 0 : 1); })()'; then
+          if node -e 'const p = require("./package.json"); (async () => { const r = await fetch(process.env.NPM_REGISTRY + encodeURIComponent(p.name)); if (!r.ok) process.exit(1); const d = await r.json(); process.exit(d.versions && d.versions[p.version] ? 0 : 1); })()'; then
             echo "skip=true" >> "$GITHUB_OUTPUT"
           fi
-      - name: Publish to Gitea registry
+      - name: Publish to the RubyFunk npm registry
         if: steps.published.outputs.skip != 'true'
         working-directory: plugin-kit
         env:
-          NODE_AUTH_TOKEN: ${{ secrets.REGISTRY_TOKEN }}
+          NODE_AUTH_TOKEN: ${{ secrets.RUBYFUNK_NPM_TOKEN }}
         run: |
-          test -n "$NODE_AUTH_TOKEN" || { echo "REGISTRY_TOKEN secret is empty"; exit 1; }
-          printf '//git.unom.io/api/packages/unom/npm/:_authToken=%s\n' "$NODE_AUTH_TOKEN" >> .npmrc
+          test -n "$NODE_AUTH_TOKEN" || { echo "RUBYFUNK_NPM_TOKEN secret is empty"; exit 1; }
           bun publish

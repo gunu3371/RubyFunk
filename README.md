@@ -30,9 +30,8 @@ monitors.
 [Support matrix](https://docs.punktfunk.unom.io/docs/support-matrix) (what works where) ·
 [Roadmap](https://improve.unom.io/p/punktfunk/roadmap)
 
-💬 [Discord](https://discord.gg/wzEGg9y45z) · [r/Punktfunk](https://www.reddit.com/r/Punktfunk/)
-
-🐛 Bugs and ideas go on **[improve unom](https://improve.unom.io/p/punktfunk)**, where you can vote and follow them.
+[RubyFunk issues](https://github.com/gunu3371/RubyFunk/issues) · Upstream community on
+[Discord](https://discord.gg/wzEGg9y45z) and [r/Punktfunk](https://www.reddit.com/r/Punktfunk/).
 
 🔒 Vulnerabilities go privately to **security@punktfunk.com**, not to an issue — [SECURITY.md](SECURITY.md).
 
@@ -64,13 +63,22 @@ monitors.
 
 ## Install RubyFunk
 
-Use matching host and client builds from this revision. See the platform build instructions
+Download the host and client for your platform from [RubyFunk releases](https://github.com/gunu3371/RubyFunk/releases).
+On Windows, run the matching `rubyfunk-host-setup-*.exe` from the release.
+
+To build the host from source, clone RubyFunk.
+
+```sh
+git clone https://github.com/gunu3371/RubyFunk.git
+cd RubyFunk
+```
+
+Follow the [build guide](docs-site/content/docs/developers/build-from-source.md) or the packaging instructions
 for [Windows](packaging/windows/README.md), [macOS](packaging/macos/README.md) and
-[Linux](packaging/README.md). The native [Apple](clients/apple/README.md),
-[Android](clients/android/README.md), [Windows](clients/windows/README.md) and
+[Linux](packaging/README.md). Use the same revision for the host and client. The native
+[Apple](clients/apple/README.md), [Android](clients/android/README.md), [Windows](clients/windows/README.md) and
 [Linux](clients/linux/README.md) clients each have their own build instructions.
 
-Published fork artifacts appear on the [RubyFunk releases page](https://github.com/gunu3371/RubyFunk/releases).
 See [install compatibility](docs/identifiers.md#install-compatibility) for the identities that
 change when moving from Punktfunk. Native clients discover RubyFunk hosts over mDNS and pair
 with a one-time PIN. Moonlight clients connect through the optional GameStream plane.

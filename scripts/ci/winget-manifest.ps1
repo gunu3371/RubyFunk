@@ -14,10 +14,10 @@
 # The client's two architectures come from windows-client.yml: -Package RubyFunkClient and
 # -Arm64InstallerPath fill the template's `Architecture: arm64` entry.
 #
-# Emits: <OutDir>/unom.<Package>.yaml
-#        <OutDir>/unom.<Package>.installer.yaml
-#        <OutDir>/unom.<Package>.locale.en-US.yaml
-#        <OutDir>/unom.<Package>.locale.<locale>.yaml for every other locale template
+# Emits: <OutDir>/gunu3371.<Package>.yaml
+#        <OutDir>/gunu3371.<Package>.installer.yaml
+#        <OutDir>/gunu3371.<Package>.locale.en-US.yaml
+#        <OutDir>/gunu3371.<Package>.locale.<locale>.yaml for every other locale template
 [CmdletBinding()]
 param(
     [Parameter(Mandatory = $true)][string]$Version,
@@ -34,7 +34,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 
-$id = "unom.$Package"
+$id = "gunu3371.$Package"
 $TemplateDir = (Resolve-Path $TemplateDir).Path
 
 # One hash and URL per architecture; each Installers entry takes its own.
@@ -77,7 +77,7 @@ foreach ($f in $files) {
     })
     # The release-notes link is per-version and lives outside the anchored keys above.
     $text = [regex]::Replace($text, '(?m)^ReleaseNotesUrl:.*$',
-        "ReleaseNotesUrl: https://github.com/gunu3371/RubyFunk/blob/v$Version/docs/releases/v$Version.md")
+        "ReleaseNotesUrl: https://github.com/gunu3371/RubyFunk/releases/tag/v$Version")
 
     $dest = Join-Path $OutDir $f
     # UTF-8 *without* BOM: winget's YAML parser rejects a BOM'd manifest.

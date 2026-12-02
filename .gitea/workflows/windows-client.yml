@@ -58,15 +58,12 @@
 #   rubyfunk-client-windows_<arch>-portable.zip — the same file set, no installer
 #   rubyfunk-client-windows_<arch>.msix — kept for Microsoft Store compatibility
 #
-# Registry (public, unom org): https://git.unom.io/unom/-/packages  (generic group)
 # Packaging internals: clients/windows/packaging/README.md.
-# winget: on a stable tag the `winget` job attaches the manifests for both installers, and
-# `winget-source` republishes the REST source (packaging/winget/server).
+# The winget job attaches both client manifests for the host workflow to deploy.
 #
 # Versioning — single project version; MSIX requires a strictly 4-part numeric version, so:
 #   vX.Y.Z tag -> X.Y.Z.0  (THE release; any -rc/+meta pre-release suffix is dropped for MSIX).
-#                Published to the generic registry + the stable `latest/` alias + attached to the
-#                unified Gitea Release alongside every other platform's artifact.
+#                Published to the generic registry + the stable `latest/` alias + attached to the GitHub release.
 #   main push / dispatch -> <major>.<next-minor>.<run_number>.0  (canary; base is one minor ahead
 #                of the latest stable tag via scripts/ci/pf-version.ps1, run number climbs).
 # Both arches share the version; artifacts are arch-suffixed (..._x64.msix / ..._arm64.msix).
@@ -155,8 +152,9 @@ on:
 # C1069 disk/temp exhaustion documented in windows-host.yml, so sccache-for-MSVC is its own
 # change, to be made with a measurement.
 env:
-  REGISTRY: git.unom.io
-  OWNER: unom
+  REGISTRY: ${{ vars.RUBYFUNK_PACKAGE_REGISTRY }}
+  OWNER: ${{ vars.RUBYFUNK_PACKAGE_OWNER }}
+  REGISTRY_USER: ${{ vars.RUBYFUNK_PACKAGE_USER }}
   PKG: rubyfunk-client-windows
   RUSTC_WRAPPER: sccache
   SCCACHE_BUCKET: unom-ci-sccache
@@ -358,19 +356,14 @@ jobs:
         if: github.event_name != 'pull_request'
         shell: pwsh
         env:
-          # Azure Artifact Signing (formerly Trusted Signing) — takes precedence over MSIX_CERT_*
-          # when all three are set. Not secret: an account/profile name and a regional endpoint,
-          # inert without the credentials below. The profile's verified subject is also the MSIX
-          # manifest Publisher; pack-msix.ps1 reads the signature back and fails on a mismatch.
-          AZURE_CODESIGNING_ENDPOINT: https://neu.codesigning.azure.net/
-          AZURE_CODESIGNING_ACCOUNT: unomsigning
-          AZURE_CODESIGNING_PROFILE: unom-io
-          # Service principal 'rubyfunk-ci-signing', holding ONLY the Artifact Signing Certificate
-          # Profile Signer role, scoped to the unom-io profile — it can sign and nothing else.
+          AZURE_CODESIGNING_ENDPOINT: ${{ vars.RUBYFUNK_SIGN_ENDPOINT }}
+          AZURE_CODESIGNING_ACCOUNT: ${{ vars.RUBYFUNK_SIGN_ACCOUNT }}
+          AZURE_CODESIGNING_PROFILE: ${{ secrets.WIN_SIGN_PROFILE }}
           AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
           AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
           AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
           # Legacy self-signed path, kept as the fallback for builds without Azure access.
+          RUBYFUNK_MSIX_PUBLISHER: ${{ vars.RUBYFUNK_MSIX_PUBLISHER }}
           MSIX_CERT_PFX_B64: ${{ secrets.MSIX_CERT_PFX_B64 }}
           MSIX_CERT_PASSWORD: ${{ secrets.MSIX_CERT_PASSWORD }}
         run: |
@@ -387,9 +380,9 @@ jobs:
         if: github.event_name != 'pull_request'
         shell: pwsh
         env:
-          AZURE_CODESIGNING_ENDPOINT: https://neu.codesigning.azure.net/
-          AZURE_CODESIGNING_ACCOUNT: unomsigning
-          AZURE_CODESIGNING_PROFILE: unom-io
+          AZURE_CODESIGNING_ENDPOINT: ${{ vars.RUBYFUNK_SIGN_ENDPOINT }}
+          AZURE_CODESIGNING_ACCOUNT: ${{ vars.RUBYFUNK_SIGN_ACCOUNT }}
+          AZURE_CODESIGNING_PROFILE: ${{ secrets.WIN_SIGN_PROFILE }}
           AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
           AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
           AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
@@ -430,8 +423,13 @@ jobs:
         if: github.event_name != 'pull_request'
         shell: pwsh
         env:
-          REGISTRY_TOKEN: ${{ secrets.REGISTRY_TOKEN }}
+          REGISTRY_TOKEN: ${{ secrets.RUBYFUNK_PACKAGE_TOKEN }}
         run: |
+          if ($env:REGISTRY -notmatch '^[A-Za-z0-9.-]+(:[0-9]+)?$' -or
+              $env:OWNER -notmatch '^[a-z0-9_-]+$' -or $env:OWNER -eq 'unom' -or
+              -not $env:REGISTRY_USER -or -not $env:REGISTRY_TOKEN) {
+            throw "configure the RubyFunk package registry, owner, user and token"
+          }
           $PSNativeCommandUseErrorActionPreference = $false
           $base = "https://$($env:REGISTRY)/api/packages/$($env:OWNER)/generic/$($env:PKG)"
           # stable release -> `latest/` alias; canary main build -> `canary/` alias.
@@ -452,7 +450,7 @@ jobs:
             # re-run re-publishing the identical artifact must be tolerated as a no-op. (The channel
             # alias below is delete-then-reuploaded and never 409s.) No curl -f, so we can read the
             # status code instead of aborting on it.
-            $code = [int](curl.exe -sS -o NUL -w "%{http_code}" --user "enricobuehler:$($env:REGISTRY_TOKEN)" --upload-file "$f" "$url")
+            $code = [int](curl.exe -sS -o NUL -w "%{http_code}" --user "$($env:REGISTRY_USER):$($env:REGISTRY_TOKEN)" --upload-file "$f" "$url")
             if ($LASTEXITCODE -ne 0) { throw "upload failed (curl exit $LASTEXITCODE): $url" }
             if ($code -eq 409) { Write-Output "already published (409, immutable): $url"; return }
             if ($code -lt 200 -or $code -ge 300) { throw "upload failed (HTTP $code): $url" }
@@ -464,25 +462,45 @@ jobs:
             Put $f "$base/$($env:MSIX_VERSION)/$name"
             # 2) channel alias (delete-then-reupload; the generic registry 409s on an existing file)
             $an = $aliasNames["$f"]
-            curl.exe -fsS -o NUL --user "enricobuehler:$($env:REGISTRY_TOKEN)" -X DELETE "$base/$alias/$an" 2>$null
+            curl.exe -fsS -o NUL --user "$($env:REGISTRY_USER):$($env:REGISTRY_TOKEN)" -X DELETE "$base/$alias/$an" 2>$null
             Put $f "$base/$alias/$an"
           }
 
-      # On a real release, also attach the installer + portable zip + MSIX (+ its .cer) to the
-      # unified Gitea Release. Both arch legs attach to the same release concurrently — the
-      # helper's create-or-fetch handles the race, and x64/arm64 filenames differ so the assets
-      # don't collide.
-      - name: Attach client artifacts to the Gitea release (stable tags only)
+      - name: Attach client artifacts to the GitHub release
         if: startsWith(gitea.ref, 'refs/tags/v')
         shell: pwsh
         env:
-          GITEA_TOKEN: ${{ secrets.REGISTRY_TOKEN }}
+          GH_REPO: github.com/gunu3371/RubyFunk
+          GH_TOKEN: ${{ secrets.RUBYFUNK_RELEASE_TOKEN }}
         run: |
-          . scripts/ci/gitea-release.ps1
-          $rid = Ensure-GiteaRelease -Tag $env:GITHUB_REF_NAME -Name $env:GITHUB_REF_NAME -Prerelease 'auto'
-          foreach ($f in @($env:CLIENT_SETUP_PATH, $env:CLIENT_ZIP_PATH, $env:MSIX_PATH, $env:MSIX_CER_PATH)) {
-            if ($f -and (Test-Path $f)) { Upsert-GiteaAsset -ReleaseId $rid -File $f }
+          if (-not $env:GH_TOKEN) { throw "set RUBYFUNK_RELEASE_TOKEN" }
+          $tag = $env:GITHUB_REF_NAME
+          gh release view $tag *> $null
+          if ($LASTEXITCODE) {
+            $flags = @('--verify-tag', '--title', $tag)
+            $notes = Join-Path 'docs/releases' "$tag.md"
+            if (Test-Path -LiteralPath $notes) { $flags += @('--notes-file', $notes) }
+            else { $flags += '--generate-notes' }
+            if ($tag -match '-') { $flags += '--prerelease' }
+            gh release create $tag @flags
+            if ($LASTEXITCODE) {
+              gh release view $tag *> $null
+              if ($LASTEXITCODE) { throw "open GitHub release $tag" }
+            }
           }
+          $files = @($env:CLIENT_SETUP_PATH, $env:CLIENT_ZIP_PATH, $env:MSIX_PATH, $env:MSIX_CER_PATH) |
+            Where-Object { $_ -and (Test-Path $_) }
+          $checksums = Join-Path $env:RUNNER_TEMP "rubyfunk-sums-$([guid]::NewGuid())"
+          New-Item -ItemType Directory -Path $checksums | Out-Null
+          $sidecars = foreach ($file in $files) {
+            $name = Split-Path $file -Leaf
+            $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $file).Hash.ToLowerInvariant()
+            $path = Join-Path $checksums "$name.sha256"
+            [IO.File]::WriteAllText($path, "$hash  $name`n")
+            $path
+          }
+          gh release upload $tag @files @sidecars --clobber
+          if ($LASTEXITCODE) { throw "upload client files to GitHub release $tag" }
 
   # winget manifests for the release the two client legs just attached. A job of its own: one
   # manifest lists both architectures and each matrix leg holds only its own installer. It hashes
@@ -500,81 +518,28 @@ jobs:
       - name: Emit + attach winget manifests
         shell: pwsh
         env:
-          GITEA_TOKEN: ${{ secrets.REGISTRY_TOKEN }}
+          GH_REPO: github.com/gunu3371/RubyFunk
+          GH_TOKEN: ${{ secrets.RUBYFUNK_RELEASE_TOKEN }}
         run: |
-          $ProgressPreference = 'SilentlyContinue'
-          . scripts/ci/gitea-release.ps1
           $tag = $env:GITHUB_REF_NAME
-          $rid = Ensure-GiteaRelease -Tag $tag -Name $tag -Prerelease 'auto'
-          $api = "$($env:GITHUB_SERVER_URL)/api/v1/repos/$($env:GITHUB_REPOSITORY)/releases/$rid/assets"
-          $h = @{ Authorization = "token $($env:GITEA_TOKEN)" }
-          $in = Join-Path $env:RUNNER_TEMP 'winget-in'
-          New-Item -ItemType Directory -Force -Path $in | Out-Null
+          $work = Join-Path $env:RUNNER_TEMP "winget-client-$([guid]::NewGuid())"
+          New-Item -ItemType Directory -Path $work | Out-Null
           $setup = @{}
-          # From a variable, so the pipe walks the assets: piped straight on, the response is one array.
-          $assets = Invoke-RestMethod -Uri $api -Headers $h
           foreach ($arch in 'x64', 'arm64') {
-            # `*_<arch>.exe` skips the `.sha256` sidecar next to each asset.
-            $asset = @($assets | Where-Object { $_.name -like "rubyfunk-client-setup-*_$arch.exe" })
+            $pattern = "rubyfunk-client-setup-*_$arch.exe"
+            gh release download $tag --dir $work --pattern $pattern
+            if ($LASTEXITCODE) { throw "download $arch client installer from GitHub release $tag" }
+            $asset = @(Get-ChildItem $work -Filter $pattern)
             if ($asset.Count -ne 1) { throw "expected one $arch client installer on $tag, found $($asset.Count)" }
-            $setup[$arch] = Join-Path $in $asset[0].name
-            Invoke-WebRequest -Uri $asset[0].browser_download_url -Headers $h -OutFile $setup[$arch]
+            $setup[$arch] = $asset[0].FullName
           }
-          $out = Join-Path $env:RUNNER_TEMP 'winget-out'
+          $out = Join-Path $work 'manifests'
           & scripts/ci/winget-manifest.ps1 -Package RubyFunkClient -Version ($tag -replace '^v', '') `
             -InstallerPath $setup['x64'] -Arm64InstallerPath $setup['arm64'] -OutDir $out
-          foreach ($f in (Get-ChildItem $out -Filter *.yaml)) {
-            Upsert-GiteaAsset -ReleaseId $rid -File $f.FullName
-          }
-
-  # Republish the winget REST source once the release carries the client manifests.
-  # windows-host.yml's winget-source job does not wait for this workflow, so it can run first and
-  # miss them. Both jobs rebuild the whole catalogue from the releases; the verify step fails if
-  # the other one's upload landed last.
-  winget-source:
-    needs: winget
-    if: startsWith(gitea.ref, 'refs/tags/v')
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Build + test the source catalogue
-        working-directory: packaging/winget/server
-        run: |
-          set -euo pipefail
-          npm install --no-audit --no-fund
-          node build-data.mjs --out data/data.json
-          node test.mjs
-
-      - name: Ship the catalogue to unom-1
-        uses: appleboy/scp-action@917f8b81dfc1ccd331fef9e2d61bdc6c8be94634 # v0.1.7
-        with:
-          host: ${{ secrets.DEPLOY_HOST }}
-          username: ${{ secrets.DEPLOY_USER }}
-          port: ${{ secrets.DEPLOY_PORT }}
-          key: ${{ secrets.DEPLOY_SSH_KEY }}
-          source: "packaging/winget/server/data/data.json"
-          target: "~/unom-winget/data"
-          strip_components: 4
-          overwrite: true
-
-      # No restart: server.mjs reloads on mtime change. A 404 here means the served catalogue
-      # lacks this version of the client.
-      - name: Verify the served catalogue
-        uses: appleboy/ssh-action@0ff4204d59e8e51228ff73bce53f80d53301dee2 # v1.2.5
-        with:
-          host: ${{ secrets.DEPLOY_HOST }}
-          username: ${{ secrets.DEPLOY_USER }}
-          port: ${{ secrets.DEPLOY_PORT }}
-          key: ${{ secrets.DEPLOY_SSH_KEY }}
-          script: |
-            set -euo pipefail
-            curl -fsS http://127.0.0.1:3240/healthz
-            echo
-            curl -fsS -o /dev/null "http://127.0.0.1:3240/packageManifests/unom.PunktfunkClient?Version=${GITHUB_REF_NAME#v}"
-            echo "winget source serving the client ${GITHUB_REF_NAME#v}"
-          # `envs:` forwards the runner's variable into the remote shell, as in windows-host.yml.
-          envs: GITHUB_REF_NAME
-        env:
-          GITHUB_REF_NAME: ${{ gitea.ref_name }}
+          $versionManifest = 'gunu3371.RubyFunkClient.yaml'
+          $files = (Get-ChildItem $out -Filter *.yaml | Where-Object Name -ne $versionManifest).FullName
+          gh release upload $tag @files --clobber
+          if ($LASTEXITCODE) { throw "upload client winget manifests to GitHub release $tag" }
+          # The host deploy job waits for the version manifest.
+          gh release upload $tag (Join-Path $out $versionManifest) --clobber
+          if ($LASTEXITCODE) { throw "upload client winget version manifest to GitHub release $tag" }

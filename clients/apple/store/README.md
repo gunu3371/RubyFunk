@@ -27,10 +27,8 @@ few lines diverge where the German idiom does not carry.
 1. **A Mac cannot be a host.** The brief suggested Mac copy could cover "running as a host/server
    or client on Mac". There is no macOS host — `rubyfunk-host` has no macOS capture, virtual
    display, or encode backend. The macOS copy is client-only and says so explicitly.
-2. **The existing privacy policy is website-only.** It covers server logs, Plausible, and a
-   language cookie, and never mentions the apps. Linking it unchanged from App Store Connect is
-   the kind of thing that draws a reviewer's attention to analytics that have nothing to do with
-   the app. See `privacy-app-addendum.md` for the text to append.
+2. **Use the RubyFunk app privacy text.** See `privacy-app-addendum.md` and fill in the fork’s
+   privacy contact and controller in `privacy-tvos.md` before submitting tvOS metadata.
 3. **App Review notes cap at 4000 characters**, not the unlimited field the brief implied. The
    template is 3919 and fits.
 
@@ -39,8 +37,8 @@ few lines diverge where the German idiom does not carry.
 Everything asserted in the copy was checked against the source rather than the marketing site:
 
 - Hardware decode, HDR/4:4:4, controller and input support — the
-  [support matrix](https://docs.punktfunk.unom.io/docs/support-matrix) and
-  [client settings](https://docs.punktfunk.unom.io/docs/client-settings), which own those claims
+  [support matrix](https://github.com/gunu3371/RubyFunk/blob/main/docs-site/content/docs/%28reference%29/support-matrix.md) and
+  [client settings](https://github.com/gunu3371/RubyFunk/blob/main/docs-site/content/docs/%28reference%29/client-settings.md), which own those claims
 - Entitlements and their justifications — `Config/RubyFunk.entitlements`,
   `Config/RubyFunk-macOS.entitlements` (both carry detailed rationale comments)
 - Background audio mode and its 2.5.4 constraints — `Config/Info.plist`

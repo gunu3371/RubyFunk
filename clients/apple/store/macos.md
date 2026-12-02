@@ -29,7 +29,7 @@ Dein Gaming-PC im Fenster oder im Vollbild, in der exakten Auflösung deines Dis
 
 ## Promotional Text (EN) — max 170 characters
 
-### Primary (161)
+### Primary (160)
 
 ```
 New: per-host presets — one Mac, several gaming PCs, each with its own settings. Plus AV1 hardware decoding on M3 and later, HDR, and full 4:4:4 for crisp text.
@@ -80,7 +80,7 @@ Ein gestuftes Overlay zeigt Bildrate, Bitrate und Latenz – über zwei Maschine
 
 WAS DU BRAUCHST
 
-Einen RubyFunk-Host auf einem Linux-PC oder auf Windows 11 (22H2 oder neuer) im selben Netzwerk. Der Host ist quelloffen (MIT/Apache-2.0) und kostenlos – Anleitungen und Quellcode findest du auf rubyfunk.unom.io. Diese App ist der Client: ein Mac kann derzeit nicht selbst Host sein.
+Einen RubyFunk-Host auf einem Linux-PC oder auf Windows 11 (22H2 oder neuer) im selben Netzwerk. Der Host ist quelloffen (MIT/Apache-2.0) und kostenlos – Anleitungen und Quellcode findest du auf https://github.com/gunu3371/RubyFunk. Diese App ist der Client: ein Mac kann derzeit nicht selbst Host sein.
 
 Kein Konto. Keine Cloud. Keine Telemetrie. Die App erfasst keine Daten über dich.
 ```
@@ -124,7 +124,7 @@ A tiered overlay shows frame rate, bitrate, and latency — corrected for clock 
 
 WHAT YOU NEED
 
-A RubyFunk host on a Linux PC or on Windows 11 (22H2 or later) on the same network. The host is open source (MIT/Apache-2.0) and free — guides and source at rubyfunk.unom.io. This app is the client: a Mac cannot currently act as a host.
+A RubyFunk host on a Linux PC or on Windows 11 (22H2 or later) on the same network. The host is open source (MIT/Apache-2.0) and free — guides and source at https://github.com/gunu3371/RubyFunk. This app is the client: a Mac cannot currently act as a host.
 
 No account. No cloud. No telemetry. This app collects no data about you.
 ```

@@ -10,22 +10,9 @@
   No FFmpeg DLLs and no FFmpeg LGPL notice (design/client-native-decode.md §6): the client
   decodes natively (pf-vkdecode / pf-dxvadec / openh264+rav1d) and link-imports no libav*.
 
-  Signing cert precedence:
-    0. Azure Artifact Signing (formerly Trusted Signing) when AZURE_CODESIGNING_ENDPOINT/_ACCOUNT/
-       _PROFILE are all set. HSM-backed, so there is no .pfx and nothing to export: the chain is
-       publicly trusted, so no .cer is produced and MSIX_CER_PATH stays unset.
-    1. -PfxBase64 / -PfxPassword  (a real or shared code-signing cert, e.g. from CI secrets) — the
-       cert's subject DN MUST match -Publisher (which is stamped into the manifest Identity).
-    2. otherwise an EPHEMERAL self-signed code-signing cert with subject = -Publisher is generated
-       in-process. The package installs only where that cert is trusted, so the matching public
-       .cer is exported next to the .msix for the user to import (Trusted People) before install.
-       This fallback is for canary/CI/dev ONLY: on a v* tag build a missing cert is a hard failure
-       (-RequireSignedCert), never a silent downgrade to a throwaway cert.
-
-  WHICHEVER mode runs, the signed .msix is read back and its signer subject compared to -Publisher;
-  a mismatch fails the build. MSIX package identity is Name + Publisher, so a publisher that does
-  not match the signer is not a cosmetic problem — Add-AppxPackage rejects the package outright,
-  and it would only be discovered by a user trying to install the release.
+  Provide a RubyFunk Azure Artifact Signing profile or code-signing PFX. The PFX can
+  come from -PfxPath or -PfxBase64, and its subject must match the manifest publisher.
+  Local test builds can request a temporary signing certificate with -RequireSignedCert false.
 
   Run on the Windows runner (or the dev VM) with the MSVC/Windows SDK present.
 
@@ -42,7 +29,8 @@ param(
     [ValidateSet('x64', 'arm64')][string]$Arch = 'x64',                 # package ProcessorArchitecture + artifact suffix
     [string]$OutDir = (Join-Path $TargetDir 'msix'),
     # The manifest publisher must match the signing certificate subject.
-    [string]$Publisher = "CN=gunu3371",
+    [string]$Publisher = $(if ($env:RUBYFUNK_MSIX_PUBLISHER) { $env:RUBYFUNK_MSIX_PUBLISHER } else { 'CN=gunu3371' }),
+    [string]$PfxPath = $env:RUBYFUNK_MSIX_PFX_PATH,
     [string]$PfxBase64 = $env:MSIX_CERT_PFX_B64,                        # optional: base64 of a code-signing .pfx
     [string]$PfxPassword = $env:MSIX_CERT_PASSWORD,
     # Azure Artifact Signing. All three select it, ahead of any .pfx. Credentials arrive through the
@@ -52,8 +40,8 @@ param(
     [string]$AzureAccount = $env:AZURE_CODESIGNING_ACCOUNT,             # signing account name
     [string]$AzureProfile = $env:AZURE_CODESIGNING_PROFILE,             # certificate profile name
     [string]$AzureDlib = $env:AZURE_CODESIGNING_DLIB,                   # path to Azure.CodeSigning.Dlib.dll
-    # 'auto' (default) = required iff this is a v* tag build; 'true'/'false' to force. See below.
-    [ValidateSet('auto', 'true', 'false')][string]$RequireSignedCert = 'auto'
+    # Allow a temporary local test certificate only by explicit opt-in.
+    [ValidateSet('auto', 'true', 'false')][string]$RequireSignedCert = 'true'
 )
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
@@ -63,6 +51,14 @@ trap { Remove-SigningPfx; break }
 
 if ($Version -notmatch '^\d+\.\d+\.\d+\.\d+$') {
     throw "Version must be 4-part numeric (Major.Minor.Build.Revision); got '$Version'."
+}
+
+if ($Publisher -match '(^|,\s*)CN="?unom"?(,|$)') {
+    throw "set the RubyFunk MSIX publisher"
+}
+if ($PfxPath) {
+    if ($PfxBase64) { throw "configure a single MSIX PFX source" }
+    $PfxBase64 = [Convert]::ToBase64String([IO.File]::ReadAllBytes((Resolve-Path -LiteralPath $PfxPath).Path))
 }
 
 $here = Split-Path -Parent $MyInvocation.MyCommand.Path
@@ -188,14 +184,22 @@ Move-Item $priOut (Join-Path $layout 'resources.pri') -Force
 Write-Host "layout assembled at $layout :"
 Get-ChildItem $layout -Recurse -File | ForEach-Object { "  $($_.FullName.Substring($layout.Length + 1))" }
 
-# --- sign the binaries, pack, sign the package (signing.ps1: Azure, then MSIX_CERT_PFX_B64, then ephemeral) ---
-# The .pfx modes export the .cer users import once (Trusted People); a stable .pfx keeps that import
-# good across upgrades. Azure emits none, so MSIX_CER_PATH stays unset.
+# PFX signing exports the certificate that users import into Trusted People.
 New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
 $cerPath = Join-Path $OutDir "rubyfunk-client-windows_${Version}_${Arch}.cer"
 $signing = Resolve-SigningMode -OutDir $OutDir -Publisher $Publisher -FriendlyName 'rubyfunk MSIX (self-signed)' `
     -PfxBase64 $PfxBase64 -PfxPassword $PfxPassword -AzureEndpoint $AzureEndpoint -AzureAccount $AzureAccount `
     -AzureProfile $AzureProfile -AzureDlib $AzureDlib -RequireSignedCert $RequireSignedCert -CerPath $cerPath
+if ($signing.Mode -ne 'azure') {
+    $cert = [System.Security.Cryptography.X509Certificates.X509Certificate2]::new($cerPath)
+    try {
+        if ($cert.Subject -ne $Publisher) {
+            throw "MSIX signing certificate subject '$($cert.Subject)' must match publisher '$Publisher'"
+        }
+    } finally {
+        $cert.Dispose()
+    }
+}
 # Each exe and SDL3.dll carries its own signature. The package signature vouches for them only
 # inside the package; the firewall, Defender and the portable build read the file. Signed before
 # makeappx, which hashes every file into the block map.

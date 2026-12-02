@@ -124,7 +124,7 @@ WHAT THIS APP IS
 
 RubyFunk is a low-latency game- and desktop-streaming client. It streams from a "host" the user
 installs on their own gaming PC (Linux, or Windows 11 22H2+), over their own network. The host is
-separate open-source software we publish at https://git.unom.io/unom/punktfunk; it is not sold,
+separate open-source software we publish at https://github.com/gunu3371/RubyFunk; it is not sold,
 and this app has no purchases.
 
 HOW TO REVIEW IT: THE BUILT-IN DEMO HOST
@@ -166,5 +166,5 @@ No account, no sign-in, no in-app purchase. The app collects no personal data: n
 tracking, advertising or crash-reporting SDKs, and no connection to any server of ours. Device
 identity is a keychain keypair used only to authenticate to the user's own host.
 
-Privacy policy: https://unom.io/en/legal/privacy#punktfunk-apps
+Privacy policy: https://github.com/gunu3371/RubyFunk/blob/main/clients/apple/store/privacy-app-addendum.md#text-to-append--english
 ```

@@ -185,10 +185,10 @@ function Sign-File {
         $ts = 'http://timestamp.digicert.com'
     }
     if (-not $Package) {
-        # UAC names a signed file by /d. The exe's own FileDescription stays the one source.
+        # UAC takes the display name from /d. Use the file description.
         $desc = (Get-Item $Path).VersionInfo.FileDescription
         if ($desc) { $signArgs += @('/d', $desc) }
-        $signArgs += @('/du', 'https://punktfunk.unom.io')
+        $signArgs += @('/du', 'https://github.com/gunu3371/RubyFunk')
     }
     $signtool = $Signing.Signtool
     & $signtool ($signArgs + @('/tr', $ts, '/td', 'SHA256', $Path))

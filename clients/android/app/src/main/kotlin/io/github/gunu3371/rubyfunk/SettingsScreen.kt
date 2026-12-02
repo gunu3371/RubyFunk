@@ -762,15 +762,16 @@ private fun GeneralSettings(s: Settings, update: (String, Settings) -> Unit, onR
                     ?.let { " " + stringResource(R.string.player_stats_verbosity_cycle_touch_hint, it) }.orEmpty(),
         ) { v -> update("stats_verbosity", s.copy(statsVerbosity = v)) }
         DeviceScopeOnly {
+            val statsDocsUrl = "https://github.com/gunu3371/RubyFunk/blob/main/docs-site/content/docs/(guide)/(streaming)/stats.md"
             ClickableRow(
                 title = stringResource(R.string.player_stats_docs_link),
-                subtitle = "docs.rubyfunk.unom.io/docs/stats",
+                subtitle = statsDocsUrl.removePrefix("https://"),
             ) {
                 runCatching {
                     context.startActivity(
                         android.content.Intent(
                             android.content.Intent.ACTION_VIEW,
-                            android.net.Uri.parse("https://docs.punktfunk.unom.io/docs/stats"),
+                            android.net.Uri.parse(statsDocsUrl),
                         ),
                     )
                 }

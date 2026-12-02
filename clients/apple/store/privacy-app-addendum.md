@@ -1,27 +1,7 @@
 # Privacy — what to link from App Store Connect
 
-## The situation
-
-You already have a privacy policy at **rubyfunk.unom.io/legal/privacy**. It is good, current
-(Stand: 28. Juni 2026), and localised DE/EN. But it is a **website** privacy policy: it covers
-server log files, Plausible Analytics on `analytics.unom.io`, the `PARAGLIDE_LOCALE` cookie, and
-self-hosted fonts. It does not mention the apps at all.
-
-That is a problem for App Store Connect in two directions:
-
-1. Apple requires the linked policy to describe **the app's** data practices. A reviewer following
-   the link finds a page about a website.
-2. It reads as *contradicting* a "Data Not Collected" declaration. The page prominently describes
-   analytics and a cookie. A reviewer who skims it sees "Reichweitenmessung mit Plausible
-   Analytics" and has every reason to question the App Privacy answers.
-
-**Recommendation:** keep the existing page and append an app-specific section to it (the text
-below), so one URL covers both. The alternative — a separate `/legal/privacy-apps` route — also
-works, but one URL is less to keep in sync.
-
-The page is CMS-driven (`src/routes/legal/privacy.tsx` renders Payload `RichText` blocks from the
-`pages` collection, slug `legal/privacy`, tenant `rubyfunk`), so this is a CMS edit rather than a
-code change.
+Use the app policy text below in the privacy policy linked from App Store Connect.
+The [RubyFunk repository](https://github.com/gunu3371/RubyFunk) hosts this draft.
 
 ## Confirming the "collects no data" framing
 
@@ -33,8 +13,8 @@ Checked against the source rather than taken on trust, and it holds:
   haptics code (rumble amplitude), and one the English word "plausible" in a comment.
 - **No outbound calls to us.** The only `URLSession` use is `LibraryClient`, fetching cover art
   **from the paired host**, over a TLS session that pins the host's own certificate. The only
-  external URLs anywhere in the Swift sources are three UI links the user can tap: the docs site,
-  the source on `git.unom.io`, and the Discord invite.
+  external URLs anywhere in the Swift sources are three UI links the user can tap: RubyFunk documentation,
+  source and issue tracker.
 - **No account system.** Identity is a client keypair in the device keychain
   (`keychain-access-groups`, `ClientIdentityStore`); pairing is SPAKE2 with a PIN, host-to-device.
 - **Data stays on device.** Saved hosts and settings live in a shared `UserDefaults` suite
@@ -95,7 +75,7 @@ stating in the policy text anyway, because they are true and pre-empt questions:
 > **Der Host.** Der RubyFunk-Host ist quelloffene Software, die Sie selbst auf Ihrem eigenen
 > Rechner betreiben. Welche Daten dabei anfallen – etwa lokale Protokolldateien –, bleibt
 > vollständig unter Ihrer Kontrolle; wir erhalten davon nichts. Der Quellcode ist unter
-> git.unom.io/github/gunu3371/rubyfunk einsehbar.
+> https://github.com/gunu3371/RubyFunk einsehbar.
 
 ---
 
@@ -135,7 +115,7 @@ stating in the policy text anyway, because they are true and pre-empt questions:
 >
 > **The host.** The RubyFunk host is open source software that you run on your own machine. Any
 > data it produces — local log files, for instance — remains entirely under your control, and none
-> of it reaches us. The source is available at git.unom.io/github/gunu3371/rubyfunk.
+> of it reaches us. The source is available at https://github.com/gunu3371/RubyFunk.
 
 ---
 

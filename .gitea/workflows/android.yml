@@ -415,38 +415,43 @@ jobs:
           if-no-files-found: ignore
           retention-days: 30
 
-      # Publish BEFORE the Play upload so artifacts land even while the Play step is still failing.
-      # Generic registry is public for reads — matches windows-client.yml / deb.yml (REGISTRY_TOKEN, user enricobuehler).
-      # main = canary store + `canary/` sideload alias; a `vX.Y.Z` tag = `latest/` alias + attached
-      # to the unified Gitea Release. The native symbols share each APK's version, so the cleanup
-      # rules keep them exactly as long.
+      # Publish sideload artifacts before submitting the AAB to Play.
       - name: Publish to generic registry + attach to Gitea release
         if: >-
           (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.publish == 'true'))
           && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+          && github.repository != 'unom/punktfunk'
         env:
-          REGISTRY: git.unom.io
-          OWNER: unom
+          REGISTRY: ${{ vars.RUBYFUNK_PACKAGE_REGISTRY }}
+          OWNER: ${{ vars.RUBYFUNK_PACKAGE_OWNER }}
+          REGISTRY_USER: ${{ vars.RUBYFUNK_PACKAGE_USER }}
           PKG: rubyfunk-android
           VERSION: ${{ github.run_number }}
-          REGISTRY_TOKEN: ${{ secrets.REGISTRY_TOKEN }}
+          REGISTRY_TOKEN: ${{ secrets.RUBYFUNK_PACKAGE_TOKEN }}
           GITEA_TOKEN: ${{ secrets.REGISTRY_TOKEN }}
         run: |
           AAB=clients/android/app/build/outputs/bundle/release/app-release.aab
           APK=clients/android/app/build/outputs/apk/release/app-release.apk
           SYMS=clients/android/app/build/outputs/native-debug-symbols/release/native-debug-symbols.zip
+          : "${REGISTRY:?set RUBYFUNK_PACKAGE_REGISTRY}" "${OWNER:?set RUBYFUNK_PACKAGE_OWNER}"
+          : "${REGISTRY_USER:?set RUBYFUNK_PACKAGE_USER}" "${REGISTRY_TOKEN:?set RUBYFUNK_PACKAGE_TOKEN}"
+          printf '%s\n' "$REGISTRY" | grep -Eq '^[A-Za-z0-9.-]+(:[0-9]+)?$'
+          printf '%s\n' "$OWNER" | grep -Eiq '^[a-z0-9_-]+$'
+          if printf '%s\n' "$OWNER" | grep -Eiq '^unom$'; then
+            echo "::error::set a fork-owned package namespace"; exit 1
+          fi
           base="https://$REGISTRY/api/packages/$OWNER/generic/$PKG"
           # 1) immutable, run-number-versioned store (sideload + provenance)
-          curl -fsS --user "enricobuehler:$REGISTRY_TOKEN" --upload-file "$AAB" "$base/$VERSION/rubyfunk-android-r$VERSION.aab"
-          curl -fsS --user "enricobuehler:$REGISTRY_TOKEN" --upload-file "$APK" "$base/$VERSION/rubyfunk-android-r$VERSION.apk"
-          curl -fsS --user "enricobuehler:$REGISTRY_TOKEN" --upload-file "$SYMS" "$base/$VERSION/rubyfunk-android-r$VERSION-native-symbols.zip"
+          curl -fsS --user "$REGISTRY_USER:$REGISTRY_TOKEN" --upload-file "$AAB" "$base/$VERSION/rubyfunk-android-r$VERSION.aab"
+          curl -fsS --user "$REGISTRY_USER:$REGISTRY_TOKEN" --upload-file "$APK" "$base/$VERSION/rubyfunk-android-r$VERSION.apk"
+          curl -fsS --user "$REGISTRY_USER:$REGISTRY_TOKEN" --upload-file "$SYMS" "$base/$VERSION/rubyfunk-android-r$VERSION-native-symbols.zip"
           echo "published store version $VERSION (versionCode)"
           # 2) channel alias for a predictable sideload URL: stable -> latest/, canary -> canary/
           case "$GITHUB_REF" in refs/tags/v*) ALIAS=latest ;; *) ALIAS=canary ;; esac
-          curl -fsS -o /dev/null --user "enricobuehler:$REGISTRY_TOKEN" -X DELETE "$base/$ALIAS/rubyfunk-android.apk" || true
-          curl -fsS --user "enricobuehler:$REGISTRY_TOKEN" --upload-file "$APK" "$base/$ALIAS/rubyfunk-android.apk"
-          curl -fsS -o /dev/null --user "enricobuehler:$REGISTRY_TOKEN" -X DELETE "$base/$ALIAS/rubyfunk-android-native-symbols.zip" || true
-          curl -fsS --user "enricobuehler:$REGISTRY_TOKEN" --upload-file "$SYMS" "$base/$ALIAS/rubyfunk-android-native-symbols.zip"
+          curl -fsS -o /dev/null --user "$REGISTRY_USER:$REGISTRY_TOKEN" -X DELETE "$base/$ALIAS/rubyfunk-android.apk" || true
+          curl -fsS --user "$REGISTRY_USER:$REGISTRY_TOKEN" --upload-file "$APK" "$base/$ALIAS/rubyfunk-android.apk"
+          curl -fsS -o /dev/null --user "$REGISTRY_USER:$REGISTRY_TOKEN" -X DELETE "$base/$ALIAS/rubyfunk-android-native-symbols.zip" || true
+          curl -fsS --user "$REGISTRY_USER:$REGISTRY_TOKEN" --upload-file "$SYMS" "$base/$ALIAS/rubyfunk-android-native-symbols.zip"
           echo "sideload alias: $base/$ALIAS/rubyfunk-android.apk"
           # 3) on a real release, attach the .aab + .apk + symbols to the unified Gitea Release (X.Y.Z names)
           case "$GITHUB_REF" in

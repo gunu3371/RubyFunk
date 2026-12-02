@@ -70,9 +70,8 @@
 #   security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k <login-pw> \
 #     ~/Library/Keychains/login.keychain-db
 #
-# Apple secrets: only ASC_API_KEY_P8 / ASC_API_KEY_ID / ASC_API_ISSUER_ID (App Store
-# Connect API key — notarization, TestFlight upload, automatic-signing profile fetch). The
-# registry and Gitea-release steps use REGISTRY_TOKEN.
+# APPLE_TEAM_ID selects the RubyFunk signing team. The ASC API key signs into App Store Connect.
+# The DMG package registry uses RUBYFUNK_PACKAGE_* credentials. Gitea releases use REGISTRY_TOKEN.
 #
 # Needs a RELEASE Xcode on the runner (App Store rejects beta-SDK builds); the workflow
 # picks the first non-beta /Applications/Xcode*.app and only falls back to a beta with a
@@ -328,10 +327,15 @@ jobs:
     runs-on: macos-arm64
     timeout-minutes: 120
     env:
-      TEAM_ID: F4H37KF6WC
+      TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
       PROJECT: clients/apple/RubyFunk.xcodeproj
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Require the RubyFunk signing team
+        run: |
+          printf '%s' "$TEAM_ID" | grep -Eq '^[A-Z0-9]{10}$' \
+            || { echo "::error::set APPLE_TEAM_ID to the RubyFunk Apple Developer team ID"; exit 1; }
 
       - name: Select release Xcode
         run: |
@@ -464,37 +468,47 @@ jobs:
           sed "s/\$(AppIdentifierPrefix)/${TEAM_ID}./g" \
             clients/apple/Config/RubyFunk-macOS.entitlements > "$RESOLVED"
 
-          # keychain-access-groups is a MANAGED (restricted) entitlement: App Sandbox and the
-          # network/device keys are self-asserted for Developer ID, but a keychain access group
-          # must be AUTHORIZED by an embedded provisioning profile. Without one, AMFI refuses to
-          # spawn the sandboxed process at launch — "Launchd job spawn failed" (POSIX errno 163),
-          # SIGKILL before main() — even though the bundle is validly signed and notarized. Embed
-          # a "Developer ID" distribution profile for io.github.gunu3371.rubyfunk (Keychain Sharing) so its
-          # entitlements authorize the access group, exactly like the App Store build's profile
-          # does. Located by profile Name among the profiles installed on the runner (see header).
-          DEVID_PROFILE_NAME="RubyFunk macOS Developer ID"
+          # The profile authorizes the sandboxed app's keychain access group.
           PROFILE_SRC=""
           for p in "$HOME/Library/Developer/Xcode/UserData/Provisioning Profiles/"*.provisionprofile \
                    "$HOME/Library/MobileDevice/Provisioning Profiles/"*.provisionprofile; do
             [ -e "$p" ] || continue
-            NAME=$(security cms -D -i "$p" 2>/dev/null | plutil -extract Name raw - 2>/dev/null || true)
-            [ "$NAME" = "$DEVID_PROFILE_NAME" ] && PROFILE_SRC="$p" && break
+            if security cms -D -i "$p" 2>/dev/null | python3 -c '
+          import datetime, plistlib, sys
+          try:
+              profile = plistlib.loads(sys.stdin.buffer.read())
+          except (ValueError, plistlib.InvalidFileException):
+              sys.exit(1)
+          team = sys.argv[1]
+          app_id = team + ".io.github.gunu3371.rubyfunk"
+          entitlements = profile.get("Entitlements", {})
+          sys.exit(not (
+              profile.get("Name") == "RubyFunk macOS Developer ID"
+              and team in profile.get("TeamIdentifier", [])
+              and entitlements.get("com.apple.application-identifier") == app_id
+              and any(group in (app_id, team + ".*")
+                      for group in entitlements.get("keychain-access-groups", []))
+              and profile.get("ExpirationDate", datetime.datetime.min) > datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
+          ))
+          ' "$TEAM_ID"; then
+              PROFILE_SRC="$p"
+              break
+            fi
           done
           if [ -n "$PROFILE_SRC" ]; then
-            # Must land BEFORE codesign so it's sealed into the bundle.
             cp "$PROFILE_SRC" "$APP/Contents/embedded.provisionprofile"
             echo "embedded Developer ID profile: $PROFILE_SRC"
           else
-            # Fallback so a missing/expired profile NEVER reships the errno-163 brick: drop the
-            # managed entitlement and let ClientIdentityStore fall back to the legacy file keychain
-            # (its errSecMissingEntitlement path). Degraded (one Keychain prompt) but launchable.
-            echo "::warning::Developer ID profile '$DEVID_PROFILE_NAME' not installed on the runner — stripping keychain-access-groups so the DMG still launches (legacy file keychain). Create it in the Apple portal + install it on the runner to restore the no-prompt data-protection keychain."
-            /usr/libexec/PlistBuddy -c "Delete :keychain-access-groups" "$RESOLVED" 2>/dev/null || true
+            echo "::warning::no valid RubyFunk Developer ID profile for the configured team; using the file keychain"
+            /usr/libexec/PlistBuddy -c "Delete :keychain-access-groups" "$RESOLVED"
           fi
 
+          IDENTITY=$(security find-identity -v -p codesigning | awk -v team="$TEAM_ID" '
+            /"Developer ID Application:/ && index($0, " (" team ")\"") { print $2; exit }
+          ')
+          [ -n "$IDENTITY" ] || { echo "::error::install a Developer ID Application certificate for APPLE_TEAM_ID"; exit 1; }
           codesign --force --options runtime --timestamp \
-            --entitlements "$RESOLVED" \
-            --sign "Developer ID Application" "$APP"
+            --entitlements "$RESOLVED" --sign "$IDENTITY" "$APP"
           codesign --verify --strict --verbose=2 "$APP"
           # As macos-host.yml: notarize and staple the app, so a copy dragged out of the image
           # opens offline, then sign, notarize and staple the image.
@@ -506,13 +520,13 @@ jobs:
           ln -s /Applications "$STAGE/Applications"
           DMG="$RUNNER_TEMP/RubyFunk-$VERSION.dmg"
           hdiutil create -volname "RubyFunk" -srcfolder "$STAGE" -ov -format UDZO "$DMG"
-          codesign --force --timestamp --sign "Developer ID Application" "$DMG"
+          codesign --force --timestamp --sign "$IDENTITY" "$DMG"
           codesign --verify --strict --verbose=2 "$DMG"
           sh packaging/macos/notarize.sh "$DMG"
           echo "DMG=$DMG" >> "$GITHUB_ENV"
 
       - name: Attach DMG to the Gitea release (stable tags only)
-        if: startsWith(gitea.ref, 'refs/tags/v')
+        if: startsWith(gitea.ref, 'refs/tags/v') && github.repository != 'unom/punktfunk'
         env:
           GITEA_TOKEN: ${{ secrets.REGISTRY_TOKEN }}
         run: |
@@ -526,11 +540,21 @@ jobs:
         # dispatch fills canary/ only. Aliases delete-then-reupload, as in windows-client.yml.
         if: startsWith(gitea.ref, 'refs/tags/v') || inputs.dmg == 'true'
         env:
-          REGISTRY_TOKEN: ${{ secrets.REGISTRY_TOKEN }}
+          REGISTRY: ${{ vars.RUBYFUNK_PACKAGE_REGISTRY }}
+          OWNER: ${{ vars.RUBYFUNK_PACKAGE_OWNER }}
+          REGISTRY_USER: ${{ vars.RUBYFUNK_PACKAGE_USER }}
+          REGISTRY_TOKEN: ${{ secrets.RUBYFUNK_PACKAGE_TOKEN }}
         run: |
-          BASE="https://git.unom.io/api/packages/unom/generic/rubyfunk-client-macos"
+          : "${REGISTRY:?set RUBYFUNK_PACKAGE_REGISTRY}" "${OWNER:?set RUBYFUNK_PACKAGE_OWNER}"
+          : "${REGISTRY_USER:?set RUBYFUNK_PACKAGE_USER}" "${REGISTRY_TOKEN:?set RUBYFUNK_PACKAGE_TOKEN}"
+          printf '%s\n' "$REGISTRY" | grep -Eq '^[A-Za-z0-9.-]+(:[0-9]+)?$'
+          printf '%s\n' "$OWNER" | grep -Eiq '^[a-z0-9_-]+$'
+          if printf '%s\n' "$OWNER" | grep -Eiq '^unom$'; then
+            echo "::error::set a fork-owned package namespace"; exit 1
+          fi
+          BASE="https://$REGISTRY/api/packages/$OWNER/generic/rubyfunk-client-macos"
           put() {
-            code=$(curl -sS -o /dev/null -w '%{http_code}' --user "enricobuehler:$REGISTRY_TOKEN" --upload-file "$1" "$2")
+            code=$(curl -sS -o /dev/null -w '%{http_code}' --user "$REGISTRY_USER:$REGISTRY_TOKEN" --upload-file "$1" "$2")
             case "$code" in
               2*|409) echo "published ($code): $2" ;;
               *) echo "upload failed (HTTP $code): $2"; exit 1 ;;
@@ -541,7 +565,7 @@ jobs:
             # A branch build carries the NEXT minor as its version — that path is the release's.
             *) ALIAS=canary ;;
           esac
-          curl -sS -o /dev/null --user "enricobuehler:$REGISTRY_TOKEN" -X DELETE "$BASE/$ALIAS/RubyFunk.dmg" || true
+          curl -sS -o /dev/null --user "$REGISTRY_USER:$REGISTRY_TOKEN" -X DELETE "$BASE/$ALIAS/RubyFunk.dmg" || true
           put "$DMG" "$BASE/$ALIAS/RubyFunk.dmg"
 
       - name: macOS App Store — archive + upload to TestFlight

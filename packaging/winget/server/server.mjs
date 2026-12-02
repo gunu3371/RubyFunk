@@ -1,14 +1,4 @@
-// HTTP front for the winget REST source. Runs on unom-1 under a stock `oven/bun` image with this
-// file and the data bind-mounted — same shape as the flatpak server (stock caddy:2-alpine + a
-// bind-mounted Caddyfile), so there is no image to build, publish or pull.
-//
-// Plain HTTP on :3240. Caddy on the same box terminates TLS for winget.rubyfunk.unom.io and
-// reverse-proxies here — that TLS is not optional decoration: `winget source add` refuses anything
-// but HTTPS with a publicly trusted certificate.
-//
-// Zero dependencies on purpose. The catalogue is a generated JSON file; parsing YAML and talking to
-// Gitea is build-data.mjs's job, which runs in CI. Nothing here needs node_modules, so the deploy
-// is two files and `docker compose up -d`.
+// Serve the generated winget catalogue over HTTP behind an HTTPS reverse proxy.
 import { readFileSync, statSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";

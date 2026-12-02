@@ -176,7 +176,7 @@ extension SettingsView {
         String(localized: L10n.playerAdvancedStatsHint)
     }
 
-    static let statsDocsURL = URL(string: "https://docs.punktfunk.unom.io/docs/stats")!
+    static let statsDocsURL = URL(string: "https://github.com/gunu3371/RubyFunk/blob/main/docs-site/content/docs/(guide)/(streaming)/stats.md")!
 
     // MARK: - Controllers
 

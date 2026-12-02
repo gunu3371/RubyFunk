@@ -26,7 +26,7 @@ fn start_in_help() -> String {
     }
 }
 
-/// General: session, console, statistics.
+/// Builds the session, console and statistics settings rows.
 pub(super) fn general_section(cx: &Cx) -> Vec<View> {
     let Cx {
         scope,
@@ -73,10 +73,10 @@ pub(super) fn general_section(cx: &Cx) -> Vec<View> {
     let advanced_toggle = setting_toggle(cx, scope, "advanced_stats", s.advanced_stats, |s, on| {
         s.advanced_stats = on
     });
-    // Explorer hands a URL to the default browser; best-effort, like About's log folder.
+    // Explorer opens the documentation in the default browser.
     let stats_docs_button = button(client::player_stats_docs_link()).on_click(|| {
         let _ = std::process::Command::new("explorer.exe")
-            .arg("https://docs.punktfunk.unom.io/docs/stats")
+            .arg("https://github.com/gunu3371/RubyFunk/blob/main/docs-site/content/docs/(guide)/(streaming)/stats.md")
             .spawn();
     });
 
